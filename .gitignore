@@ -1,0 +1,6 @@
+build/
+build-teste/
+*.apk
+*.keystore
+*.jks
+.env

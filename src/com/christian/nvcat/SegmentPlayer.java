@@ -1,0 +1,825 @@
+package com.christian.nvcat;
+
+import android.media.MediaCodec;
+import android.media.MediaExtractor;
+import android.content.Context;
+import android.media.MediaFormat;
+import android.net.Uri;
+import android.os.Handler;
+import android.os.Looper;
+import android.view.Surface;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.InputStream;
+import java.nio.ByteBuffer;
+
+// Player proprio de segmentos (v0.21): MediaExtractor + MediaCodec
+// direto na Surface, o mesmo decoder que ja funciona no ao vivo.
+// O MediaPlayer recusava os segmentos H.265 da camera (erro
+// 1/-2147483648, tela preta); aqui a gente controla csd, busca,
+// velocidade e erro com registro detalhado. Se o arquivo nao
+// validar, tenta reparar (SegmentRepair) uma vez e reproduz.
+public class SegmentPlayer {
+    public interface Listener {
+        void onPrepared(long durationMs, int width, int height);
+        // v0.38: pre-roll sem IDR (decodificando sem exibir).
+        void onPreparing(boolean preparing);
+        void onError(String friendly);
+        void onCompletion();
+    }
+
+    private final File file;
+    private final Context ctx;
+    private final Uri uri;
+    private final Surface surface;
+    private final Listener listener;
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private volatile boolean stopFlag = false;
+    private volatile boolean paused = false;
+    private volatile boolean playing = false;
+    private volatile float speed = 1f;
+    private volatile long durationUs = 0;
+    private volatile long positionUs = 0;
+    private volatile long seekToUs = -1;
+    // v0.27: segmento ainda gravando (.part fMP4): ao alcancar o
+    // ultimo fragmento inteiro, relê o arquivo e continua nos
+    // fragmentos novos; quando fecha, termina e o auto-avanco
+    // da tela entra no proximo segmento.
+    private volatile boolean followGrow = false;
+    private Thread thread;
+
+    public SegmentPlayer(File file, Surface surface, Listener listener) {
+        this(null, file, null, surface, listener);
+    }
+
+    // Segmento na pasta publica Download/Gravações NV-CAT: reproduz pelo Uri
+    // do MediaStore (o Android pode negar leitura direta do caminho
+    // mesmo sendo arquivo do proprio app).
+    public SegmentPlayer(Context ctx, File file, Uri uri, Surface surface,
+                         Listener listener) {
+        this.ctx = ctx == null ? null : ctx.getApplicationContext();
+        this.file = file;
+        this.uri = uri;
+        this.surface = surface;
+        this.listener = listener;
+    }
+
+    public void start() {
+        if (thread != null) return;
+        thread = new Thread(new Runnable() {
+            @Override public void run() { runLoop(); }
+        }, "nvcat-segment-player");
+        thread.start();
+    }
+
+    public void pause() { paused = true; }
+    public void resume() { paused = false; }
+    public boolean isPlaying() { return playing && !paused; }
+    public boolean isPaused() { return paused; }
+    public void setSpeed(float s) { speed = Math.max(0.1f, s); }
+    public long durationMs() { return durationUs / 1000; }
+    public long positionMs() { return positionUs / 1000; }
+    public void seekToMs(long ms) { seekToUs = Math.max(0, ms * 1000); }
+    public void setFollowGrow(boolean follow) { followGrow = follow; }
+    public boolean isFollowingGrow() { return followGrow; }
+
+    public void release() {
+        stopFlag = true;
+        paused = false;
+        if (thread != null) {
+            try { thread.join(1500); } catch (Exception ignored) {}
+            thread = null;
+        }
+        playing = false;
+    }
+
+    private void postError(final String msg) {
+        ui.post(new Runnable() {
+            @Override public void run() { listener.onError(msg); }
+        });
+    }
+
+    private void runLoop() {
+        // v0.26: fragmentado toca pelo leitor proprio (amostras dos
+        // moof/mdat inteiros; cauda interrompida ignorada). Nao
+        // depende do MediaExtractor aceitar fMP4 nem da duracao
+        // zerada do moov.
+        try {
+            byte[] data = readSegmentBytes();
+            if (data != null) {
+                Fmp4.Info info = Fmp4.parse(data);
+                if (info.fragmented) {
+                    if (info.playable()) { runFmp4(data, info); return; }
+                    DiagLog.log("Playback fragmentado sem fragmento inteiro: "
+                            + info.detail());
+                    postError("Este segmento foi interrompido antes do "
+                            + "primeiro fragmento. Tente o próximo.");
+                    return;
+                }
+            }
+        } catch (Exception e) {
+            DiagLog.log("Playback leitura fragmentado falhou, tentando "
+                    + "extractor: " + e);
+        }
+        MediaExtractor ex = null;
+        MediaCodec codec = null;
+        try {
+            if (uri != null && ctx != null && !file.canRead()) {
+                DiagLog.log("Playback pasta publica via MediaStore: "
+                        + file.getName());
+            } else {
+            SegmentRepair.Result v = SegmentRepair.validate(file);
+            DiagLog.log("Playback valida " + file.getName() + ": " + v.ok + " (" + v.detail + ")");
+            if (!v.ok) {
+                DiagLog.log("Playback tentando reparar " + file.getName() + "…");
+                SegmentRepair.Result r = SegmentRepair.repair(file);
+                DiagLog.log("Playback reparo: " + r.ok + " (" + r.detail + ")");
+                if (!r.ok) {
+                    postError("Este segmento está incompleto e não consegui reparar. "
+                            + "Tente o próximo segmento.");
+                    return;
+                }
+            }
+            }
+            ex = new MediaExtractor();
+            if (uri != null && ctx != null && !file.canRead())
+                ex.setDataSource(ctx, uri, null);
+            else
+                ex.setDataSource(file.getAbsolutePath());
+            int track = -1;
+            for (int i = 0; i < ex.getTrackCount(); i++) {
+                String mime = ex.getTrackFormat(i).getString(MediaFormat.KEY_MIME);
+                if (mime != null && mime.startsWith("video/")) { track = i; break; }
+            }
+            if (track < 0) { postError("Segmento sem vídeo. Tente o próximo."); return; }
+            ex.selectTrack(track);
+            MediaFormat fmt = ex.getTrackFormat(track);
+            String mime = fmt.getString(MediaFormat.KEY_MIME);
+            durationUs = fmt.containsKey(MediaFormat.KEY_DURATION)
+                    ? fmt.getLong(MediaFormat.KEY_DURATION) : 0;
+            final int w = fmt.containsKey(MediaFormat.KEY_WIDTH)
+                    ? fmt.getInteger(MediaFormat.KEY_WIDTH) : 0;
+            final int h = fmt.containsKey(MediaFormat.KEY_HEIGHT)
+                    ? fmt.getInteger(MediaFormat.KEY_HEIGHT) : 0;
+            DiagLog.log("Playback " + file.getName() + ": " + mime + " " + w + "x" + h
+                    + " dur=" + (durationUs / 1000000) + "s");
+            codec = MediaCodec.createDecoderByType(mime);
+            codec.configure(fmt, surface, null, 0);
+            codec.start();
+            playing = true;
+            // v0.43: overlay ate o primeiro quadro decodificado.
+            postPreparing(true);
+            final long[] prepSince = {System.currentTimeMillis()};
+            final boolean[] prepDone = {false};
+            ui.post(new Runnable() {
+                @Override public void run() {
+                    listener.onPrepared(durationUs / 1000, w, h);
+                }
+            });
+
+            ByteBuffer[] inBufs = codec.getInputBuffers();
+            MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+            boolean inputDone = false;
+            boolean outputDone = false;
+            long paceBasePts = -1;
+            long paceBaseWall = 0;
+            long lastOutputMs = System.currentTimeMillis();
+            while (!stopFlag && !outputDone) {
+                if (seekToUs >= 0) {
+                    long target = seekToUs;
+                    seekToUs = -1;
+                    ex.seekTo(target, MediaExtractor.SEEK_TO_PREVIOUS_SYNC);
+                    codec.flush();
+                    inputDone = false;
+                    paceBasePts = -1;
+                    positionUs = target;
+                    DiagLog.log("Playback busca -> " + (target / 1000000) + "s");
+                }
+                if (paused) {
+                    paceBasePts = -1;
+                    sleepQuiet(40);
+                    continue;
+                }
+                if (!inputDone) {
+                    int inIdx = codec.dequeueInputBuffer(10000);
+                    if (inIdx >= 0) {
+                        ByteBuffer buf = inBufs[inIdx];
+                        buf.clear();
+                        int n = ex.readSampleData(buf, 0);
+                        if (n < 0) {
+                            codec.queueInputBuffer(inIdx, 0, 0, 0,
+                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                            inputDone = true;
+                        } else {
+                            long pts = ex.getSampleTime();
+                            int flags = (ex.getSampleFlags()
+                                    & MediaExtractor.SAMPLE_FLAG_SYNC) != 0
+                                    ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0;
+                            codec.queueInputBuffer(inIdx, 0, n, pts, flags);
+                            ex.advance();
+                        }
+                    }
+                }
+                int outIdx = codec.dequeueOutputBuffer(info, 10000);
+                if (inputDone && outIdx < 0
+                        && System.currentTimeMillis() - lastOutputMs > 2000) {
+                    // Decoder (MTK) nem sempre entrega o buffer EOS:
+                    // sem isso o fim nunca avisava e o auto-avanco
+                    // pro proximo segmento nao acontecia (v0.25).
+                    DiagLog.log("Playback fim por drenagem (sem EOS) em "
+                            + file.getName());
+                    outputDone = true;
+                }
+                if (!prepDone[0] && System.currentTimeMillis()
+                        - prepSince[0] > 6000) {
+                    prepDone[0] = true;
+                    postPreparing(false);
+                    DiagLog.log("Playback overlay liberado por timeout "
+                            + "(extractor, sem quadro em 6s)");
+                }
+                if (outIdx >= 0) {
+                    lastOutputMs = System.currentTimeMillis();
+                    if (!prepDone[0]
+                            && (info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) == 0) {
+                        prepDone[0] = true;
+                        postPreparing(false);
+                        DiagLog.log("Playback primeiro quadro (extractor) pts="
+                                + (info.presentationTimeUs / 1000) + "ms");
+                    }
+                    if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                        outputDone = true;
+                    } else {
+                        positionUs = info.presentationTimeUs;
+                        // ritmo: espera o relogio alcancar o PTS/velocidade
+                        if (paceBasePts < 0) {
+                            paceBasePts = info.presentationTimeUs;
+                            paceBaseWall = System.nanoTime();
+                        } else {
+                            long shouldMs = (long) ((info.presentationTimeUs - paceBasePts)
+                                    / 1000.0 / speed);
+                            long elapsedMs = (System.nanoTime() - paceBaseWall) / 1000000;
+                            long wait = shouldMs - elapsedMs;
+                            while (wait > 2 && !stopFlag && !paused && seekToUs < 0) {
+                                sleepQuiet(Math.min(wait, 30));
+                                elapsedMs = (System.nanoTime() - paceBaseWall) / 1000000;
+                                wait = shouldMs - elapsedMs;
+                            }
+                            if (paused || seekToUs >= 0) paceBasePts = -1;
+                        }
+                    }
+                    codec.releaseOutputBuffer(outIdx, true);
+                }
+            }
+            playing = false;
+            if (!stopFlag) {
+                ui.post(new Runnable() {
+                    @Override public void run() { listener.onCompletion(); }
+                });
+            }
+        } catch (Exception e) {
+            playing = false;
+            DiagLog.log("Playback erro em " + file.getName() + ": " + e);
+            if (!stopFlag) postError("Não consegui reproduzir este segmento. "
+                    + "Ele pode estar incompleto; tente o próximo.");
+        } finally {
+            try { if (codec != null) { codec.stop(); codec.release(); } }
+            catch (Exception ignored) {}
+            try { if (ex != null) ex.release(); } catch (Exception ignored) {}
+        }
+    }
+
+    private byte[] readSegmentBytes() throws Exception {
+        if (file != null && file.canRead()) return Fmp4.readAll(file);
+        if (uri != null && ctx != null) {
+            InputStream in = ctx.getContentResolver().openInputStream(uri);
+            if (in == null) return null;
+            try {
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                byte[] buf = new byte[65536];
+                int n;
+                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                return out.toByteArray();
+            } finally { in.close(); }
+        }
+        return null;
+    }
+
+    // v0.38: segmento H.264 sem IDR de verdade (camera 4,
+    // intra-refresh): nenhum quadro e ponto limpo de entrada.
+    // Buscar no sync falso caia no meio da recuperacao = tela
+    // verde. A saida e pre-decodificar ~20s antes do alvo
+    // (incluindo a cauda do segmento anterior) descartando a
+    // saida, igual ao ao vivo continuo que funciona.
+    private static final long PREROLL_US = 20000000L;
+
+    // v0.39: toda reproducao H.264 loga a decisao e sempre
+    // pre-decodifica. v0.40: a contagem de IDR e a varredura
+    // ESTRITA do Fmp4 (AVCC exato + cabecalho de slice valido):
+    // a anterior contou 17 "IDR" num segmento sem nenhum
+    // (chave=0), o pre-roll nao segurou e a tela verde voltou.
+
+    private static class PreFrame {
+        byte[] annexB; long ptsUs;
+        PreFrame(byte[] a, long p) { annexB = a; ptsUs = p; }
+    }
+
+    // v0.42: PTS das amostras H.264 dessa camera tem anomalias
+    // (campo: busca a 31s achou so 28 quadros em "18s"). O tempo
+    // confiavel e o indice: ~15fps, duracao/amostras limitado.
+    private static void normalizeIndexTiming(Fmp4.Info info) {
+        if (info == null || info.samples.isEmpty()) return;
+        long nominal = info.durationUs / info.samples.size();
+        if (nominal < 40000 || nominal > 85000) nominal = 66666;
+        for (int i = 0; i < info.samples.size(); i++)
+            info.samples.get(i).ptsUs = i * nominal;
+        info.durationUs = info.samples.size() * nominal;
+    }
+
+    private static long segmentStartMs(String name) {
+        try {
+            String n = name.replace(".mp4.part", "").replace(".mp4", "");
+            java.text.SimpleDateFormat f =
+                    new java.text.SimpleDateFormat("yyyy-MM-dd_HH-mm-ss",
+                            java.util.Locale.US);
+            f.setLenient(false);
+            return f.parse(n).getTime();
+        } catch (Exception e) { return -1; }
+    }
+
+    // Cauda do segmento anterior (mesma pasta, nome menor mais
+    // recente) para o pre-roll quando o alvo esta no comeco.
+    private java.util.List<PreFrame> previousTail(long needUs) {
+        java.util.List<PreFrame> out = new java.util.ArrayList<PreFrame>();
+        try {
+            String cur = file == null ? "" : file.getName();
+            String curBase = cur.endsWith(".part")
+                    ? cur.substring(0, cur.length() - 5) : cur;
+            // Canal pela pasta (canalNN_...): a cauda tem que ser
+            // da MESMA camera, nunca de outro canal.
+            String chanDir = "";
+            String path = file == null ? "" : file.getAbsolutePath();
+            for (String part : path.split("/"))
+                if (part.startsWith("canal")) chanDir = part;
+            File bestLocal = null;
+            File parent = file == null ? null : file.getParentFile();
+            File[] kids = parent == null ? null : parent.listFiles();
+            if (kids != null) for (File k : kids) {
+                String n = k.getName();
+                if (!n.endsWith(".mp4") && !n.endsWith(".mp4.part"))
+                    continue;
+                String nb = n.endsWith(".part")
+                        ? n.substring(0, n.length() - 5) : n;
+                if (nb.compareTo(curBase) >= 0) continue;
+                if (bestLocal == null || nb.compareTo(
+                        bestLocal.getName().replace(".part", "")) > 0)
+                    bestLocal = k;
+            }
+            // v0.39: o segmento fechado e publicado e o local
+            // apagado -- a v0.38 so olhava a pasta local e nunca
+            // achava o anterior. Busca tambem na pasta publica.
+            PublicStorage.Entry bestPub = null;
+            if (ctx != null) {
+                for (PublicStorage.Entry e
+                        : PublicStorage.querySegments(ctx)) {
+                    if (!chanDir.isEmpty()
+                            && !e.relPath.contains("/" + chanDir + "/"))
+                        continue;
+                    if (e.name.compareTo(curBase) >= 0) continue;
+                    if (bestPub == null
+                            || e.name.compareTo(bestPub.name) > 0)
+                        bestPub = e;
+                }
+            }
+            byte[] d = null;
+            String srcName = null;
+            boolean pubNewer = bestPub != null && (bestLocal == null
+                    || bestPub.name.compareTo(bestLocal.getName()
+                            .replace(".part", "")) > 0);
+            if (pubNewer) {
+                srcName = bestPub.name;
+                InputStream in = ctx.getContentResolver()
+                        .openInputStream(bestPub.uri);
+                if (in != null) {
+                    try {
+                        ByteArrayOutputStream bos =
+                                new ByteArrayOutputStream();
+                        byte[] buf = new byte[65536];
+                        int n;
+                        while ((n = in.read(buf)) > 0)
+                            bos.write(buf, 0, n);
+                        d = bos.toByteArray();
+                    } finally { in.close(); }
+                }
+            } else if (bestLocal != null && bestLocal.canRead()) {
+                srcName = bestLocal.getName();
+                d = Fmp4.readAll(bestLocal);
+            }
+            if (d == null) {
+                DiagLog.log("Playback pre-roll anterior indisponivel: "
+                        + "nenhum segmento anterior de " + chanDir
+                        + " antes de " + curBase
+                        + " (local=" + (bestLocal == null ? "nenhum"
+                                : bestLocal.getName())
+                        + ", publico=" + (bestPub == null ? "nenhum"
+                                : bestPub.name) + ")");
+                return out;
+            }
+            Fmp4.Info pi = Fmp4.parse(d);
+            // v0.42: cauda so vale se CONTIGUA (fim do anterior a
+            // <=3s do inicio deste). Campo: cauda de 20min antes
+            // contaminou o intra-refresh e a tela nasceu verde.
+            long curStart = segmentStartMs(curBase);
+            long prevStart = segmentStartMs(srcName);
+            if (pi.playable()) {
+                Fmp4.fixBrokenTiming(pi);
+                normalizeIndexTiming(pi);
+            }
+            long gapMs = (curStart < 0 || prevStart < 0) ? Long.MAX_VALUE
+                    : curStart - (prevStart + pi.durationUs / 1000);
+            if (gapMs > 3000 || gapMs < -3000) {
+                DiagLog.log("Playback pre-roll anterior recusado: "
+                        + srcName + " nao e contiguo a " + curBase
+                        + " (gap=" + (gapMs == Long.MAX_VALUE
+                                ? "desconhecido" : (gapMs / 1000) + "s")
+                        + "); decodificando so deste segmento.");
+                return out;
+            }
+            if (!pi.playable() || pi.hevc) {
+                DiagLog.log("Playback pre-roll anterior indisponivel: "
+                        + srcName + " playable=" + pi.playable()
+                        + " hevc=" + pi.hevc);
+                return out;
+            }
+            long from = pi.durationUs - needUs;
+            for (Fmp4.Sample sm : pi.samples) {
+                if (sm.ptsUs < from) continue;
+                byte[] f = Fmp4.sampleToAnnexB(d, sm, false);
+                if (f.length > 0)
+                    out.add(new PreFrame(f, sm.ptsUs - pi.durationUs));
+            }
+            DiagLog.log("Playback pre-roll: cauda de " + srcName
+                    + " (" + out.size() + " quadros, "
+                    + (needUs / 1000000) + "s pedidos)");
+        } catch (Exception e) {
+            DiagLog.log("Playback pre-roll anterior falhou: " + e);
+        }
+        return out;
+    }
+
+    private void postPreparing(final boolean preparing) {
+        ui.post(new Runnable() {
+            @Override public void run() {
+                listener.onPreparing(preparing);
+            }
+        });
+    }
+
+    private void runFmp4(byte[] dataIn, Fmp4.Info infoIn) {
+        byte[] data = dataIn;
+        Fmp4.Info info = infoIn;
+        // v0.31: segmento ja gravado com relogio quebrado (961
+        // amostras dur=1s) toca/busca pelo PTS sintetizado por
+        // indice; arquivo na pasta publica nao precisa ser tocado.
+        if (Fmp4.fixBrokenTiming(info))
+            DiagLog.log("Playback timing reindexado em memoria: "
+                    + file.getName() + " durCorrigida="
+                    + (info.durationUs / 1000000) + "s amostras="
+                    + info.samples.size());
+        MediaCodec codec = null;
+        try {
+            durationUs = info.durationUs;
+            final int w = info.width, h = info.height;
+            DiagLog.log("Playback " + file.getName() + ": " + info.detail());
+            String mime = info.hevc ? "video/hevc" : "video/avc";
+            MediaFormat fmt = MediaFormat.createVideoFormat(mime, w, h);
+            if (info.csd != null)
+                fmt.setByteBuffer("csd-0", ByteBuffer.wrap(info.csd));
+            codec = MediaCodec.createDecoderByType(mime);
+            codec.configure(fmt, surface, null, 0);
+            codec.start();
+            playing = true;
+            ui.post(new Runnable() {
+                @Override public void run() {
+                    listener.onPrepared(durationUs / 1000, w, h);
+                }
+            });
+            if (!info.hevc) {
+                normalizeIndexTiming(info);
+                durationUs = info.durationUs;
+            }
+            HevcConfig cfg = HevcConfig.configFromAnnexB(info.csd, info.hevc);
+            java.util.List<Long> idrPts = Fmp4.trueKeyframePts(data, info);
+            boolean noIdr = !info.hevc && idrPts.isEmpty();
+            // v0.39: decisao forcada e logada em TODA reproducao
+            // H.264; pre-roll sempre (do ultimo IDR antes do alvo
+            // ou de 20s antes, o que for mais tarde).
+            if (!info.hevc)
+                DiagLog.log("Playback decisao H.264 " + file.getName()
+                        + ": IDR=" + idrPts.size() + " amostras="
+                        + info.samples.size() + " dur="
+                        + (info.durationUs / 1000000)
+                        + "s -> pre-roll forcado de ate "
+                        + (PREROLL_US / 1000000) + "s"
+                        + (noIdr ? " (sem IDR, intra-refresh)" : "")
+                        + ", overlay ate imagem pronta."
+                        + Fmp4.lastKeyframeScanDetail);
+            java.util.List<PreFrame> preroll =
+                    new java.util.ArrayList<PreFrame>();
+            int prerollIdx = 0;
+            long renderFromUs = Long.MIN_VALUE;
+            // v0.43: overlay nasce visivel na tela e SO o H.264
+            // avisava pra tirar -- H.265 ficava preso em
+            // "Preparando imagem..." mesmo decodificando. Agora
+            // vale pra todo codec: sai no primeiro quadro
+            // exibido (ou timeout de seguranca com log).
+            boolean preparing = true;
+            long preparingSince = System.currentTimeMillis();
+            postPreparing(true);
+            int silentFed = 0, silentDecoded = 0;
+            int totalFed = 0, totalDecoded = 0;
+            MediaCodec.BufferInfo outInfo = new MediaCodec.BufferInfo();
+            int index = 0;
+            if (!info.hevc && seekToUs < 0) seekToUs = 0;
+            boolean inputDone = false;
+            boolean outputDone = false;
+            long paceBasePts = -1;
+            long paceBaseWall = 0;
+            long lastOutputMs = System.currentTimeMillis();
+            while (!stopFlag && !outputDone) {
+                if (seekToUs >= 0) {
+                    long target = seekToUs;
+                    seekToUs = -1;
+                    preroll.clear();
+                    prerollIdx = 0;
+                    renderFromUs = Long.MIN_VALUE;
+                    if (!info.hevc) {
+                        // v0.42: sem IDR, decodifica em silencio
+                        // desde o INICIO do segmento (segmentos de
+                        // 60s; avanco rapido sem ritmo) ate o alvo,
+                        // com a cauda do anterior SO se contigua e
+                        // o alvo estiver nos primeiros 20s. Com IDR
+                        // de verdade, parte do ultimo IDR <= alvo.
+                        // Overlay so sai quando o quadro do alvo
+                        // (ou posterior, se faltou pre-roll) sai do
+                        // decoder -- nunca por relogio.
+                        long from = 0;
+                        if (!noIdr) {
+                            for (long idr : idrPts)
+                                if (idr <= target && idr > from) from = idr;
+                        }
+                        if (target < PREROLL_US && from == 0)
+                            preroll.addAll(previousTail(PREROLL_US - target));
+                        index = 0;
+                        for (int i = 0; i < info.samples.size(); i++) {
+                            Fmp4.Sample sm = info.samples.get(i);
+                            if (sm.ptsUs < from) continue;
+                            if (sm.ptsUs < target) {
+                                byte[] f = Fmp4.sampleToAnnexB(
+                                        data, sm, info.hevc);
+                                if (f.length > 0)
+                                    preroll.add(new PreFrame(f, sm.ptsUs));
+                                index = i + 1;
+                            } else break;
+                        }
+                        if (index >= info.samples.size())
+                            index = info.samples.size() - 1;
+                        long prerollSpanUs = preroll.isEmpty() ? 0
+                                : target - preroll.get(0).ptsUs;
+                        renderFromUs = target;
+                        if (noIdr && prerollSpanUs < PREROLL_US)
+                            renderFromUs = target
+                                    + (PREROLL_US - prerollSpanUs);
+                        silentFed = 0;
+                        silentDecoded = 0;
+                        preparing = true;
+                        preparingSince = System.currentTimeMillis();
+                        postPreparing(true);
+                        DiagLog.log("Playback busca H.264 -> "
+                                + (target / 1000000) + "s: decodificando "
+                                + preroll.size() + " quadros em silencio ("
+                                + (prerollSpanUs / 1000000)
+                                + "s de pre-roll), amostra " + index
+                                + ", exibir a partir de "
+                                + (renderFromUs / 1000000) + "s"
+                                + (renderFromUs > target
+                                        ? " (pre-roll curto: segurando "
+                                                + "overlay)" : ""));
+                    } else {
+                        // v0.43: busca H.265 parte do keyframe
+                        // verdadeiro (NAL 16-21) anterior ao alvo e
+                        // decodifica em silencio ate o alvo; exibir
+                        // so do alvo em diante.
+                        int targetIdx = info.samples.size() - 1;
+                        for (int i = 0; i < info.samples.size(); i++)
+                            if (info.samples.get(i).ptsUs >= target) {
+                                targetIdx = i; break;
+                            }
+                        int keyIdx = 0;
+                        for (int ki : Fmp4.lastKeyframeIndices)
+                            if (ki <= targetIdx) keyIdx = ki;
+                        for (int i = keyIdx; i < targetIdx; i++) {
+                            Fmp4.Sample sm = info.samples.get(i);
+                            byte[] f = Fmp4.sampleToAnnexB(data, sm, true);
+                            if (f.length > 0)
+                                preroll.add(new PreFrame(f, sm.ptsUs));
+                        }
+                        index = targetIdx;
+                        renderFromUs = target;
+                        silentFed = 0;
+                        silentDecoded = 0;
+                        preparing = true;
+                        preparingSince = System.currentTimeMillis();
+                        postPreparing(true);
+                        DiagLog.log("Playback busca H.265 -> "
+                                + (target / 1000000) + "s: keyframe amostra "
+                                + keyIdx + " ("
+                                + (info.samples.get(keyIdx).ptsUs / 1000000)
+                                + "s, flagKey="
+                                + info.samples.get(keyIdx).key
+                                + "), silencio=" + preroll.size()
+                                + " quadros, amostra alvo " + index
+                                + ", keyframes=" + idrPts.size());
+                    }
+                    codec.flush();
+                    inputDone = false;
+                    paceBasePts = -1;
+                    positionUs = Math.max(0, target);
+                    lastOutputMs = System.currentTimeMillis();
+                }
+                if (preparing && System.currentTimeMillis()
+                        - preparingSince > 8000) {
+                    preparing = false;
+                    renderFromUs = Long.MIN_VALUE;
+                    postPreparing(false);
+                    DiagLog.log("Playback overlay liberado por timeout "
+                            + "(8s sem quadro exibivel; alimentados="
+                            + totalFed + " decodificados=" + totalDecoded
+                            + " silencio=" + silentFed + "/"
+                            + silentDecoded + ")");
+                }
+                if (paused) {
+                    paceBasePts = -1;
+                    sleepQuiet(40);
+                    continue;
+                }
+                if (!inputDone && index >= info.samples.size() && followGrow) {
+                    // Borda ao vivo do segmento aberto: espera o
+                    // proximo fragmento fechar (~2s) e relê. Se o
+                    // .part sumiu, o segmento fechou: tenta o .mp4
+                    // irmao; se ja publicou e apagou o local,
+                    // encerra e a tela avanca pela lista nova.
+                    sleepQuiet(400);
+                    File src = file;
+                    if (!src.exists()) {
+                        String n = file.getName();
+                        File closed = n.endsWith(".part")
+                                ? new File(file.getParentFile(),
+                                        n.substring(0, n.length() - 5))
+                                : null;
+                        if (closed != null && closed.exists()) src = closed;
+                        else followGrow = false;
+                    }
+                    if (followGrow) {
+                        try {
+                            byte[] grown = Fmp4.readAll(src);
+                            Fmp4.Info gi = Fmp4.parse(grown);
+                            if (gi.playable()
+                                    && gi.samples.size() > info.samples.size()) {
+                                Fmp4.fixBrokenTiming(gi);
+                                if (!gi.hevc) normalizeIndexTiming(gi);
+                                data = grown;
+                                info = gi;
+                                durationUs = info.durationUs;
+                                // v0.40: IDR recalculado no segmento
+                                // que cresceu (a decisao inicial era
+                                // sobre os primeiros fragmentos).
+                                idrPts = Fmp4.trueKeyframePts(data, info);
+                                noIdr = !info.hevc && idrPts.isEmpty();
+                                DiagLog.log("Playback gravando agora: "
+                                        + info.fragments + " fragmentos, dur="
+                                        + (durationUs / 1000000) + "s");
+                            } else if (!file.exists()
+                                    && src.getName().endsWith(".mp4")) {
+                                followGrow = false; // fechado e ja lido inteiro
+                            }
+                        } catch (Exception e) {
+                            DiagLog.log("Playback reler segmento aberto: " + e);
+                        }
+                    }
+                }
+                if (!inputDone
+                        && !(followGrow && index >= info.samples.size())) {
+                    int inIdx = codec.dequeueInputBuffer(10000);
+                    if (inIdx >= 0) {
+                        if (index >= info.samples.size()
+                                && prerollIdx >= preroll.size()) {
+                            codec.queueInputBuffer(inIdx, 0, 0, 0,
+                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                            inputDone = true;
+                        } else if (prerollIdx < preroll.size()) {
+                            silentFed++;
+                            totalFed++;
+                            PreFrame pf = preroll.get(prerollIdx++);
+                            byte[] pfBytes = prerollIdx == 1
+                                    ? cfg.keyFrameWithConfig(pf.annexB,
+                                            info.hevc)
+                                    : pf.annexB;
+                            ByteBuffer buf = codec.getInputBuffer(inIdx);
+                            buf.clear();
+                            buf.put(pfBytes);
+                            codec.queueInputBuffer(inIdx, 0,
+                                    pfBytes.length, pf.ptsUs, 0);
+                        } else {
+                            Fmp4.Sample sm = info.samples.get(index);
+                            byte[] frame = Fmp4.sampleToAnnexB(data, sm, info.hevc);
+                            if (sm.key)
+                                frame = cfg.keyFrameWithConfig(frame, info.hevc);
+                            ByteBuffer buf = codec.getInputBuffer(inIdx);
+                            buf.clear();
+                            buf.put(frame);
+                            totalFed++;
+                            codec.queueInputBuffer(inIdx, 0, frame.length,
+                                    sm.ptsUs, sm.key
+                                            ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0);
+                            index++;
+                        }
+                    }
+                }
+                int outIdx = codec.dequeueOutputBuffer(outInfo, 10000);
+                if (inputDone && outIdx < 0
+                        && System.currentTimeMillis() - lastOutputMs > 2000) {
+                    DiagLog.log("Playback fim fragmentado por drenagem em "
+                            + file.getName());
+                    outputDone = true;
+                }
+                if (outIdx >= 0) {
+                    lastOutputMs = System.currentTimeMillis();
+                    if ((outInfo.flags
+                            & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                        outputDone = true;
+                    } else if (outInfo.presentationTimeUs < renderFromUs) {
+                        // Pre-roll: decodifica sem exibir nem ritmar.
+                        silentDecoded++;
+                        totalDecoded++;
+                        codec.releaseOutputBuffer(outIdx, false);
+                        continue;
+                    } else {
+                        totalDecoded++;
+                        if (preparing) {
+                            preparing = false;
+                            renderFromUs = Long.MIN_VALUE;
+                            postPreparing(false);
+                            DiagLog.log("Playback imagem preparada em "
+                                    + (outInfo.presentationTimeUs
+                                            / 1000000) + "s (silencio: "
+                                    + silentFed + " alimentados, "
+                                    + silentDecoded + " decodificados; total "
+                                    + totalFed + " alimentados, "
+                                    + totalDecoded + " decodificados)");
+                        }
+                        positionUs = outInfo.presentationTimeUs;
+                        if (paceBasePts < 0) {
+                            paceBasePts = outInfo.presentationTimeUs;
+                            paceBaseWall = System.nanoTime();
+                        } else {
+                            long shouldMs = (long) ((outInfo.presentationTimeUs
+                                    - paceBasePts) / 1000.0 / speed);
+                            long elapsedMs = (System.nanoTime() - paceBaseWall)
+                                    / 1000000;
+                            long wait = shouldMs - elapsedMs;
+                            while (wait > 2 && !stopFlag && !paused
+                                    && seekToUs < 0) {
+                                sleepQuiet(Math.min(wait, 30));
+                                elapsedMs = (System.nanoTime() - paceBaseWall)
+                                        / 1000000;
+                                wait = shouldMs - elapsedMs;
+                            }
+                            if (paused || seekToUs >= 0) paceBasePts = -1;
+                        }
+                    }
+                    codec.releaseOutputBuffer(outIdx, true);
+                }
+            }
+            playing = false;
+            if (!stopFlag) {
+                ui.post(new Runnable() {
+                    @Override public void run() { listener.onCompletion(); }
+                });
+            }
+        } catch (Exception e) {
+            playing = false;
+            DiagLog.log("Playback fragmentado erro em " + file.getName()
+                    + ": " + e);
+            if (!stopFlag) postError("Não consegui reproduzir este segmento. "
+                    + "Ele pode estar incompleto; tente o próximo.");
+        } finally {
+            try { if (codec != null) { codec.stop(); codec.release(); } }
+            catch (Exception ignored) {}
+        }
+    }
+
+    private static void sleepQuiet(long ms) {
+        try { Thread.sleep(ms); } catch (Exception ignored) {}
+    }
+}

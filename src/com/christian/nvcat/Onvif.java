@@ -1,0 +1,703 @@
+package com.christian.nvcat;
+
+import android.content.Context;
+import android.net.wifi.WifiManager;
+
+import java.io.BufferedInputStream;
+import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.DatagramPacket;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.MulticastSocket;
+import java.net.NetworkInterface;
+import java.util.Collections;
+import java.util.Enumeration;
+import java.net.Socket;
+import java.nio.charset.Charset;
+import java.security.MessageDigest;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Date;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.TimeZone;
+import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+// ONVIF enxuto: descoberta (WS-Discovery + varredura gentil), PTZ SOAP
+// (ContinuousMove/Stop) e diagnostico de identidade.
+// A prova de senha continua sendo o DESCRIBE RTSP 200 (CamRecorder);
+// resposta ONVIF da Yoosee nao valida WS-Security, entao nao prova nada.
+public class Onvif {
+
+    public interface DiscoverCallback {
+        void onFound(List<String> ips);
+        void onLog(String line);
+    }
+
+    // ---------- Descoberta ----------
+    public static void discover(final Context ctx, final String knownIp,
+                                final DiscoverCallback cb) {
+        new Thread(new Runnable() {
+            @Override public void run() {
+                LinkedHashSet<String> found = new LinkedHashSet<String>();
+                // 1) WS-Discovery multicast
+                try {
+                    DiagLog.log("Descoberta iniciada knownIp=" + knownIp);
+                    cb.onLog("WS-Discovery (multicast 239.255.255.250:3702)...");
+                    List<String> ws = wsDiscovery(ctx);
+                    found.addAll(ws);
+                    cb.onLog("WS-Discovery: " + ws.size() + " resposta(s).");
+                } catch (Exception e) {
+                    cb.onLog("WS-Discovery falhou: " + e.getMessage());
+                }
+                // 2) Varredura gentil da sub-rede /24 (portas 5000 e 554)
+                String prefix = subnetPrefix(ctx, knownIp);
+                if (prefix != null) {
+                    cb.onLog("Varredura gentil em " + prefix + "0/24 (ONVIF 5000 / RTSP 554)...");
+                    List<String> sweep = sweep(prefix);
+                    found.addAll(sweep);
+                    cb.onLog("Varredura: " + sweep.size() + " aparelho(s) com porta de camera.");
+                } else {
+                    cb.onLog("Sem IP conhecido para deduzir a sub-rede; conecte no Wi-Fi da casa.");
+                }
+                cb.onFound(new ArrayList<String>(found));
+            }
+        }).start();
+    }
+
+    public static String localIp(Context ctx) {
+        // NetworkInterface nao exige permissao de localizacao no Android moderno;
+        // WifiManager.getConnectionInfo() devolve 0/redigido sem ela (causa provavel
+        // da descoberta vazia na v0.3/v0.4).
+        try {
+            Enumeration<NetworkInterface> ifs = NetworkInterface.getNetworkInterfaces();
+            for (NetworkInterface ni : Collections.list(ifs)) {
+                if (!ni.isUp() || ni.isLoopback()) continue;
+                Enumeration<InetAddress> addrs = ni.getInetAddresses();
+                for (InetAddress a : Collections.list(addrs)) {
+                    String h = a.getHostAddress();
+                    if (h != null && h.matches("\\d+\\.\\d+\\.\\d+\\.\\d+")
+                            && !h.startsWith("127.") && !h.startsWith("169.254."))
+                        return h;
+                }
+            }
+        } catch (Exception e) { DiagLog.log("localIp NetworkInterface: " + e); }
+        try {
+            WifiManager wm = (WifiManager) ctx.getApplicationContext()
+                    .getSystemService(Context.WIFI_SERVICE);
+            int ip = wm.getConnectionInfo().getIpAddress();
+            if (ip != 0) return (ip & 0xff) + "." + ((ip >> 8) & 0xff) + "."
+                    + ((ip >> 16) & 0xff) + "." + ((ip >> 24) & 0xff);
+            int gw = wm.getDhcpInfo().gateway;
+            if (gw != 0) return (gw & 0xff) + "." + ((gw >> 8) & 0xff) + "."
+                    + ((gw >> 16) & 0xff) + "." + ((gw >> 24) & 0xff);
+        } catch (Exception e) { DiagLog.log("localIp WifiManager: " + e); }
+        return "";
+    }
+    private static String subnetPrefix(Context ctx, String knownIp) {
+        if (knownIp != null && knownIp.matches("\\d+\\.\\d+\\.\\d+\\.\\d+"))
+            return knownIp.substring(0, knownIp.lastIndexOf('.') + 1);
+        String ip = localIp(ctx);
+        DiagLog.log("Descoberta: IP local=" + ip);
+        if (!ip.isEmpty()) return ip.substring(0, ip.lastIndexOf('.') + 1);
+        return null;
+    }
+
+    private static List<String> wsDiscovery(Context ctx) throws Exception {
+        LinkedHashSet<String> ips = new LinkedHashSet<String>();
+        WifiManager wm = (WifiManager) ctx.getApplicationContext()
+                .getSystemService(Context.WIFI_SERVICE);
+        WifiManager.MulticastLock lock = null;
+        MulticastSocket socket = null;
+        try {
+            if (wm != null) {
+                lock = wm.createMulticastLock("nvcat-discovery");
+                lock.setReferenceCounted(false);
+                lock.acquire();
+            }
+            String uuid = UUID.randomUUID().toString();
+            String probe = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                    + "<e:Envelope xmlns:e=\"http://www.w3.org/2003/05/soap-envelope\""
+                    + " xmlns:w=\"http://schemas.xmlsoap.org/ws/2004/08/addressing\""
+                    + " xmlns:d=\"http://schemas.xmlsoap.org/ws/2005/04/discovery\""
+                    + " xmlns:dn=\"http://www.onvif.org/ver10/network/wsdl\">"
+                    + "<e:Header><w:MessageID>uuid:" + uuid + "</w:MessageID>"
+                    + "<w:To e:mustUnderstand=\"true\">urn:schemas-xmlsoap-org:ws:2005:04:discovery</w:To>"
+                    + "<w:Action e:mustUnderstand=\"true\">http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</w:Action>"
+                    + "</e:Header><e:Body><d:Probe><d:Types>dn:NetworkVideoTransmitter</d:Types>"
+                    + "</d:Probe></e:Body></e:Envelope>";
+            byte[] data = probe.getBytes("UTF-8");
+            InetAddress group = InetAddress.getByName("239.255.255.250");
+            socket = new MulticastSocket();
+            socket.setSoTimeout(2500);
+            socket.send(new DatagramPacket(data, data.length, group, 3702));
+            byte[] buf = new byte[8192];
+            long end = System.currentTimeMillis() + 3000;
+            while (System.currentTimeMillis() < end) {
+                try {
+                    DatagramPacket p = new DatagramPacket(buf, buf.length);
+                    socket.receive(p);
+                    String xml = new String(p.getData(), 0, p.getLength(), "UTF-8");
+                    Matcher m = Pattern.compile("(\\d+\\.\\d+\\.\\d+\\.\\d+)").matcher(xml);
+                    while (m.find()) ips.add(m.group(1));
+                    if (p.getAddress() != null) ips.add(p.getAddress().getHostAddress());
+                } catch (Exception timeout) {
+                    break;
+                }
+            }
+        } finally {
+            if (socket != null) socket.close();
+            if (lock != null && lock.isHeld()) lock.release();
+        }
+        return new ArrayList<String>(ips);
+    }
+
+    private static List<String> sweep(final String prefix) {
+        final LinkedHashSet<String> hits = new LinkedHashSet<String>();
+        ExecutorService pool = Executors.newFixedThreadPool(16);
+        for (int i = 1; i < 255; i++) {
+            final String ip = prefix + i;
+            pool.execute(new Runnable() {
+                @Override public void run() {
+                    if (tcpOpen(ip, 5000, 350) || tcpOpen(ip, 554, 350)) {
+                        synchronized (hits) { hits.add(ip); }
+                    }
+                }
+            });
+        }
+        pool.shutdown();
+        try { pool.awaitTermination(20, TimeUnit.SECONDS); } catch (Exception ignored) {}
+        return new ArrayList<String>(hits);
+    }
+
+    static boolean tcpOpen(String ip, int port, int timeoutMs) {
+        Socket s = new Socket();
+        try {
+            s.connect(new InetSocketAddress(ip, port), timeoutMs);
+            return true;
+        } catch (Exception e) {
+            return false;
+        } finally {
+            try { s.close(); } catch (Exception ignored) {}
+        }
+    }
+
+    // ---------- Diagnostico de identidade ----------
+    // Retorna texto legivel: MAC (interface ativa), serial, forca.
+    public static String diagnose(String ip, String user, String pass, String storedMac) {
+        StringBuilder sb = new StringBuilder();
+        boolean onvifOpen = tcpOpen(ip, 5000, 1200);
+        boolean rtspOpen = tcpOpen(ip, 554, 1200);
+        sb.append("ONVIF 5000: ").append(onvifOpen ? "aberta" : "fechada/recusada").append("\n");
+        sb.append("RTSP 554: ").append(rtspOpen ? "aberta" : "fechada/recusada").append("\n");
+        if (!onvifOpen && !rtspOpen) {
+            sb.append("Camera nao responde localmente (pode estar so na nuvem/P2P, "
+                    + "como a Frente Vovo). Ative RTSP/ONVIF/NVR no app da camera.");
+            return sb.toString();
+        }
+        CamRecorder.Fingerprint fp = CamRecorder.fingerprintCamera(ip, user, pass, 5000);
+        sb.append("MAC lido (interface ativa): ")
+                .append(fp.mac.isEmpty() ? "nao lido" : fp.mac).append("\n");
+        if (!fp.serial.isEmpty()) sb.append("Serial: ").append(fp.serial).append("\n");
+        if (!fp.model.isEmpty() || !fp.manufacturer.isEmpty())
+            sb.append("Modelo: ").append(fp.manufacturer).append(" ").append(fp.model)
+                    .append(fp.firmware.isEmpty() ? "" : " fw " + fp.firmware).append("\n");
+        if (fp.mac.isEmpty())
+            sb.append("Por que o MAC esta vazio: ").append(fp.diag).append("\n");
+        if (storedMac != null && !storedMac.isEmpty()) {
+            sb.append("MAC registrado no canal: ").append(storedMac).append("\n");
+            if (!fp.mac.isEmpty() && fp.mac.equalsIgnoreCase(storedMac))
+                sb.append("Identidade: FORTE (MAC confere; prova final e o DESCRIBE 200).");
+            else if (fp.mac.isEmpty())
+                sb.append("Identidade: NAO CONFIRMADA (MAC nao lido) — canal fica offline.");
+            else
+                sb.append("Identidade: OUTRA CAMERA (MAC diferente) — canal fica offline, "
+                        + "nunca grava a camera errada.");
+        } else {
+            sb.append(fp.mac.isEmpty()
+                    ? "Identidade: FRACA (sem MAC; primeira vinculacao so pela senha)."
+                    : "Identidade: MEDIA (MAC lido; sera registrado apos a prova de senha).");
+        }
+        return sb.toString();
+    }
+
+    // ---------- PTZ ----------
+    // v0.14: caixa postal de comando unico. Segurar gera renovacoes,
+    // mas nunca fila: so o movimento mais recente importa, Stop tem
+    // prioridade absoluta e a conexao HTTP fica aberta (keep-alive)
+    // entre comandos, eliminando handshake TCP a cada toque.
+    public interface PtzCallback { void onResult(boolean ok, String message); }
+
+    private static String profileToken = null;
+    private static String ptzUrl = null;
+    private static String ptzCacheKey = "";
+
+    private static class PtzCommand {
+        final int kind; // 0 prewarm, 1 move, 2 stop
+        final String ip; final int port; final String user; final String pass;
+        final float pan; final float tilt; final float zoom;
+        final PtzCallback cb; final long queuedAt;
+        PtzCommand(int kind, String ip, int port, String user, String pass,
+                   float pan, float tilt, float zoom, PtzCallback cb) {
+            this.kind = kind; this.ip = ip; this.port = port;
+            this.user = user; this.pass = pass;
+            this.pan = pan; this.tilt = tilt; this.zoom = zoom;
+            this.cb = cb; this.queuedAt = System.currentTimeMillis();
+        }
+    }
+
+    private static final Object PTZ_LOCK = new Object();
+    private static PtzCommand pendingMove = null;
+    private static PtzCommand pendingStop = null;
+    private static PtzCommand pendingPrewarm = null;
+    private static Thread ptzWorker = null;
+    private static long ptzCoalesced = 0;
+    private static long ptzSent = 0;
+    private static String lastPtzOkState = "";
+
+    // Conexao persistente (so a thread PTZ toca nestes campos).
+    private static Socket ptzSocket = null;
+    private static BufferedInputStream ptzIn = null;
+    private static OutputStream ptzOut = null;
+    private static String ptzSocketKey = "";
+
+    private static String friendlyPtzError(Exception e) {
+        String m = e.getMessage() == null ? "" : e.getMessage();
+        if (m.contains("timed out") || m.contains("Timeout"))
+            return "a camera nao respondeu ao PTZ a tempo (timeout). Tente segurar de novo.";
+        if (m.contains("refused") || m.contains("ECONNREFUSED"))
+            return "a camera recusou a conexao PTZ (porta ONVIF fechada?).";
+        if (m.contains("perfil ONVIF"))
+            return "perfil PTZ nao encontrado nesta camera.";
+        return "falha no PTZ: " + m;
+    }
+
+    private static void enqueuePtz(PtzCommand cmd) {
+        synchronized (PTZ_LOCK) {
+            if (cmd.kind == 2) {
+                if (pendingMove != null) ptzCoalesced++;
+                pendingMove = null;
+                pendingStop = cmd;
+            } else if (cmd.kind == 1) {
+                if (pendingMove != null) ptzCoalesced++;
+                pendingMove = cmd;
+            } else {
+                pendingPrewarm = cmd;
+            }
+            if (ptzWorker == null) {
+                ptzWorker = new Thread(new Runnable() {
+                    @Override public void run() { ptzLoop(); }
+                }, "nvcat-ptz");
+                ptzWorker.setDaemon(true);
+                ptzWorker.start();
+            }
+            PTZ_LOCK.notifyAll();
+        }
+    }
+
+    private static void ptzLoop() {
+        while (true) {
+            PtzCommand cmd;
+            synchronized (PTZ_LOCK) {
+                while (pendingStop == null && pendingMove == null
+                        && pendingPrewarm == null) {
+                    try { PTZ_LOCK.wait(); } catch (InterruptedException ignored) {}
+                }
+                if (pendingStop != null) { cmd = pendingStop; pendingStop = null; }
+                else if (pendingMove != null) { cmd = pendingMove; pendingMove = null; }
+                else { cmd = pendingPrewarm; pendingPrewarm = null; }
+            }
+            executePtz(cmd);
+        }
+    }
+
+    private static void executePtz(PtzCommand cmd) {
+        long started = System.currentTimeMillis();
+        try {
+            ensureProfile(cmd.ip, cmd.port, cmd.user, cmd.pass);
+            if (cmd.kind == 0) {
+                // v0.41: prewarm so resolve o perfil. Socket ocioso
+                // aberto era morto pela camera e ocupava o unico
+                // slot ONVIF dela (EOF repetido no log 13/12 12:21).
+                closePtzSocket();
+                DiagLog.log("PTZ prewarm ok " + cmd.ip
+                        + " perfil pronto em "
+                        + (System.currentTimeMillis() - started)
+                        + "ms (conexao nova por comando)");
+                return;
+            }
+            String body;
+            if (cmd.kind == 1) {
+                body = "<tptz:ContinuousMove><tptz:ProfileToken>" + profileToken
+                        + "</tptz:ProfileToken><tptz:Velocity>"
+                        + "<tt:PanTilt x=\"" + fmt(cmd.pan) + "\" y=\"" + fmt(cmd.tilt) + "\"/>"
+                        + "<tt:Zoom x=\"" + fmt(cmd.zoom) + "\"/></tptz:Velocity>"
+                        + "<tptz:Timeout>PT2S</tptz:Timeout></tptz:ContinuousMove>";
+            } else {
+                body = "<tptz:Stop><tptz:ProfileToken>" + profileToken
+                        + "</tptz:ProfileToken><tptz:PanTilt>true</tptz:PanTilt>"
+                        + "<tptz:Zoom>true</tptz:Zoom></tptz:Stop>";
+            }
+            String resp;
+            try {
+                resp = ptzSoapFresh(ptzUrl, cmd.user, cmd.pass, body);
+            } catch (Exception first) {
+                // EOF/timeout: conexao nova apos respiro curto e
+                // repete o comando atual uma unica vez.
+                DiagLog.log("PTZ " + (cmd.kind == 2 ? "stop" : "move")
+                        + " falhou (" + first + "); repetindo em "
+                        + "conexao nova.");
+                try { Thread.sleep(200); } catch (Exception ignored) {}
+                resp = ptzSoapFresh(ptzUrl, cmd.user, cmd.pass, body);
+            }
+            long took = System.currentTimeMillis() - started;
+            long queued = started - cmd.queuedAt;
+            ptzSent++;
+            boolean fault = resp.contains("Fault");
+            if (fault) {
+                profileToken = null; ptzCacheKey = "";
+                closePtzSocket();
+            }
+            if (cmd.kind == 2 || ptzSent == 1 || ptzSent % 20 == 0 || fault) {
+                DiagLog.log("PTZ " + (cmd.kind == 2 ? "stop" : "move")
+                        + " latencia=" + took + "ms fila=" + queued
+                        + "ms enviados=" + ptzSent
+                        + " coalescidos=" + ptzCoalesced
+                        + (fault ? " FAULT" : " ok"));
+            }
+            String state = fault ? "fault" : (cmd.kind == 2 ? "parado" : "movendo");
+            if (cmd.cb != null && (fault || cmd.kind == 2
+                    || !state.equals(lastPtzOkState))) {
+                cmd.cb.onResult(!fault, fault
+                        ? "PTZ recusado pela camera (Fault ONVIF)."
+                        : (cmd.kind == 2 ? "PTZ parado." : "PTZ movendo."));
+            }
+            lastPtzOkState = state;
+        } catch (Exception e) {
+            closePtzSocket();
+            DiagLog.log("PTZ erro kind=" + cmd.kind + " latencia="
+                    + (System.currentTimeMillis() - started) + "ms: " + e);
+            lastPtzOkState = "erro";
+            if (cmd.cb != null) cmd.cb.onResult(false, friendlyPtzError(e));
+        }
+    }
+
+    private static String fmt(float v) {
+        return String.format(Locale.US, "%.2f", v);
+    }
+
+    public static void ptzPrewarm(String ip, int onvifPort, String user, String pass) {
+        enqueuePtz(new PtzCommand(0, ip, onvifPort, user, pass, 0, 0, 0, null));
+    }
+
+    public static void ptzMove(String ip, int onvifPort, String user, String pass,
+                               float pan, float tilt, float zoom, PtzCallback cb) {
+        enqueuePtz(new PtzCommand(1, ip, onvifPort, user, pass, pan, tilt, zoom, cb));
+    }
+
+    public static void ptzStop(String ip, int onvifPort, String user, String pass,
+                               PtzCallback cb) {
+        enqueuePtz(new PtzCommand(2, ip, onvifPort, user, pass, 0, 0, 0, cb));
+    }
+
+    private static void closePtzSocket() {
+        try { if (ptzSocket != null) ptzSocket.close(); } catch (Exception ignored) {}
+        ptzSocket = null; ptzIn = null; ptzOut = null; ptzSocketKey = "";
+    }
+
+    private static void openPtzSocket(String url) throws Exception {
+        java.net.URL u = new java.net.URL(url);
+        int port = u.getPort() < 0 ? 80 : u.getPort();
+        String key = u.getHost() + ":" + port;
+        if (ptzSocket != null && ptzSocket.isConnected() && !ptzSocket.isClosed()
+                && key.equals(ptzSocketKey)) return;
+        closePtzSocket();
+        ptzSocket = new Socket();
+        ptzSocket.setTcpNoDelay(true);
+        ptzSocket.connect(new InetSocketAddress(u.getHost(), port), 700);
+        ptzSocket.setSoTimeout(900);
+        ptzIn = new BufferedInputStream(ptzSocket.getInputStream());
+        ptzOut = ptzSocket.getOutputStream();
+        ptzSocketKey = key;
+    }
+
+    // v0.41: um socket novo por comando PTZ, fechado no fim
+    // (Connection: close). O keep-alive persistente morria entre
+    // gestos e todo Stop seguinte caia em EOF, mesmo com retry,
+    // porque a camera so aceita uma conexao ONVIF por vez.
+    // Renovacao do gesto e a cada 700ms: handshake LAN e barato.
+    private static String ptzSoapFresh(String url, String user, String pass,
+                                       String body) throws Exception {
+        closePtzSocket();
+        java.net.URL u = new java.net.URL(url);
+        int port = u.getPort() < 0 ? 80 : u.getPort();
+        Socket s = new Socket();
+        try {
+            s.setTcpNoDelay(true);
+            s.connect(new InetSocketAddress(u.getHost(), port), 900);
+            s.setSoTimeout(1500);
+            byte[] payload = soapEnvelope(user, pass, body).getBytes("UTF-8");
+            String path = u.getPath() == null || u.getPath().isEmpty()
+                    ? "/" : u.getPath();
+            String head = "POST " + path + " HTTP/1.1\r\nHost: "
+                    + u.getHost() + ":" + port
+                    + "\r\nContent-Type: application/soap+xml; charset=utf-8"
+                    + "\r\nContent-Length: " + payload.length
+                    + "\r\nConnection: close\r\n\r\n";
+            OutputStream out = s.getOutputStream();
+            out.write(head.getBytes("UTF-8"));
+            out.write(payload);
+            out.flush();
+            String resp = readHttpResponse(
+                    new BufferedInputStream(s.getInputStream()));
+            if (resp == null || resp.trim().isEmpty())
+                throw new java.io.EOFException("resposta PTZ vazia");
+            return resp;
+        } finally {
+            try { s.close(); } catch (Exception ignored) {}
+        }
+    }
+
+    private static String readHttpResponse(BufferedInputStream in) throws Exception {
+        ByteArrayOutputStream header = new ByteArrayOutputStream();
+        int matched = 0;
+        int b;
+        while ((b = in.read()) >= 0) {
+            header.write(b);
+            if ((matched == 0 || matched == 2) && b == '\r') matched++;
+            else if ((matched == 1 || matched == 3) && b == '\n') matched++;
+            else matched = b == '\r' ? 1 : 0;
+            if (matched == 4) break;
+            if (header.size() > 16384) throw new Exception("cabecalho HTTP grande demais");
+        }
+        if (header.size() == 0) throw new java.io.EOFException("conexao PTZ fechada");
+        String head = new String(header.toByteArray(), "UTF-8");
+        String lower = head.toLowerCase(Locale.US);
+        ByteArrayOutputStream body = new ByteArrayOutputStream();
+        if (lower.contains("transfer-encoding: chunked")) {
+            while (true) {
+                String line = readLine(in);
+                if (line == null) break;
+                int size = Integer.parseInt(line.trim().split(";")[0], 16);
+                if (size <= 0) {
+                    // trailers ate linha vazia
+                    String t;
+                    while ((t = readLine(in)) != null && t.length() > 0) {}
+                    break;
+                }
+                copyExact(in, body, size);
+                readLine(in); // CRLF do chunk
+            }
+        } else {
+            int len = -1;
+            Matcher m = Pattern.compile("content-length:\\s*(\\d+)").matcher(lower);
+            if (m.find()) len = Integer.parseInt(m.group(1));
+            if (len >= 0) copyExact(in, body, len);
+            else {
+                byte[] buf = new byte[4096];
+                int n;
+                while ((n = in.read(buf)) > 0) body.write(buf, 0, n);
+                closePtzSocket();
+            }
+        }
+        if (lower.contains("connection: close")) closePtzSocket();
+        return head + new String(body.toByteArray(), "UTF-8");
+    }
+
+    private static String readLine(BufferedInputStream in) throws Exception {
+        ByteArrayOutputStream line = new ByteArrayOutputStream();
+        int b;
+        boolean any = false;
+        while ((b = in.read()) >= 0) {
+            any = true;
+            if (b == '\n') break;
+            if (b != '\r') line.write(b);
+        }
+        return any ? new String(line.toByteArray(), "UTF-8") : null;
+    }
+
+    private static void copyExact(BufferedInputStream in, ByteArrayOutputStream out,
+                                  int count) throws Exception {
+        byte[] buf = new byte[Math.min(4096, Math.max(1, count))];
+        int left = count;
+        while (left > 0) {
+            int n = in.read(buf, 0, Math.min(buf.length, left));
+            if (n < 0) throw new java.io.EOFException("resposta PTZ incompleta");
+            out.write(buf, 0, n);
+            left -= n;
+        }
+    }
+
+    private static synchronized void ensureProfile(String ip, int port, String user, String pass)
+            throws Exception {
+        String deviceUrl = "http://" + ip + ":" + port + "/onvif/device_service";
+        String key = ip + ":" + port;
+        if (profileToken != null && ptzUrl != null && key.equals(ptzCacheKey)) return;
+        ptzCacheKey = key;
+        profileToken = null;
+        // Capacidades: acha o endereco do servico PTZ (ou usa padrao).
+        ptzUrl = "http://" + ip + ":" + port + "/onvif/ptz_service";
+        try {
+            String caps = soap(deviceUrl, user, pass,
+                    "<tds:GetCapabilities><tds:Category>All</tds:Category></tds:GetCapabilities>");
+            Matcher m = Pattern.compile("(?s)<[^>]*PTZ[^>]*>.*?<[^>]*XAddr[^>]*>([^<]+)<")
+                    .matcher(caps);
+            if (m.find()) ptzUrl = m.group(1).trim();
+        } catch (Exception ignored) {}
+        String mediaUrl = "http://" + ip + ":" + port + "/onvif/media_service";
+        String profiles = soap(mediaUrl, user, pass, "<trt:GetProfiles/>");
+        DiagLog.log("PTZ GetProfiles " + ip + ": " + CamRecorder.summarizeOnvif(profiles));
+        // Prefere o perfil que declara PTZConfiguration; o primeiro token
+        // pode ser de um perfil sem PTZ (a camera ignora/recusa o comando).
+        Matcher blocks = Pattern.compile(
+                "(?s)<[^>]*Profiles[^>]*token=\"([^\"]+)\"[^>]*>(.*?)</[^>]*Profiles>")
+                .matcher(profiles);
+        String first = null;
+        while (blocks.find()) {
+            if (first == null) first = blocks.group(1);
+            if (blocks.group(2).contains("PTZConfiguration")) {
+                profileToken = blocks.group(1);
+                break;
+            }
+        }
+        if (profileToken == null) {
+            Matcher pm = Pattern.compile("token=\"([^\"]+)\"").matcher(profiles);
+            if (pm.find()) profileToken = pm.group(1);
+            else if (first != null) profileToken = first;
+        }
+        if (profileToken == null)
+            throw new Exception("perfil ONVIF nao encontrado (PTZ indisponivel?)");
+        DiagLog.log("PTZ perfil=" + profileToken + " url=" + ptzUrl);
+    }
+
+    // v0.35: pede quadro-chave (SetSynchronizationPoint) em todos
+    // os perfis de midia. Camera 4: substream H.264 sem IDR por
+    // 85+ quadros; algumas firmwares so mandam IDR sob pedido.
+    // Best-effort em thread propria: fault/erro so vai para o log,
+    // nunca trava o ao vivo (o fallback para o principal cobre).
+    public static void requestKeyframe(final String ip, final int port,
+                                       final String user, final String pass,
+                                       final String label) {
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    String mediaUrl = "http://" + ip + ":" + port
+                            + "/onvif/media_service";
+                    String profiles = soap(mediaUrl, user, pass,
+                            "<trt:GetProfiles/>");
+                    java.util.Set<String> tokens =
+                            new java.util.LinkedHashSet<String>();
+                    Matcher m = Pattern.compile(
+                            "<[^>]*Profiles[^>]*token=\"([^\"]+)\"")
+                            .matcher(profiles);
+                    while (m.find()) tokens.add(m.group(1));
+                    if (tokens.isEmpty()) {
+                        DiagLog.log(label + " ONVIF SetSynchronizationPoint: "
+                                + "nenhum perfil de midia encontrado.");
+                        return;
+                    }
+                    for (String token : tokens) {
+                        try {
+                            String resp = soap(mediaUrl, user, pass,
+                                    "<trt:SetSynchronizationPoint>"
+                                    + "<trt:ProfileToken>" + escape(token)
+                                    + "</trt:ProfileToken>"
+                                    + "</trt:SetSynchronizationPoint>");
+                            boolean fault = resp.contains("Fault");
+                            DiagLog.log(label
+                                    + " ONVIF SetSynchronizationPoint perfil="
+                                    + token + (fault
+                                            ? " recusado (fault)"
+                                            : " aceito"));
+                        } catch (Exception e) {
+                            DiagLog.log(label
+                                    + " ONVIF SetSynchronizationPoint perfil="
+                                    + token + " erro: " + e.getMessage());
+                        }
+                    }
+                } catch (Exception e) {
+                    DiagLog.log(label + " ONVIF SetSynchronizationPoint "
+                            + "indisponivel: " + e.getMessage());
+                }
+            }
+        }).start();
+    }
+
+    // SOAP com WS-Security UsernameToken digest (Yoosee aceita sem validar,
+    // mas mandamos correto mesmo assim).
+    static String soapEnvelope(String user, String pass, String body) throws Exception {
+        String created = utcNow();
+        byte[] nonce = new byte[16];
+        new java.security.SecureRandom().nextBytes(nonce);
+        MessageDigest sha1 = MessageDigest.getInstance("SHA-1");
+        sha1.update(nonce);
+        sha1.update(created.getBytes("UTF-8"));
+        sha1.update(pass.getBytes("UTF-8"));
+        String digest = android.util.Base64.encodeToString(sha1.digest(),
+                android.util.Base64.NO_WRAP);
+        String nonceB64 = android.util.Base64.encodeToString(nonce,
+                android.util.Base64.NO_WRAP);
+        String env = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                + "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\""
+                + " xmlns:tds=\"http://www.onvif.org/ver10/device/wsdl\""
+                + " xmlns:trt=\"http://www.onvif.org/ver10/media/wsdl\""
+                + " xmlns:tptz=\"http://www.onvif.org/ver20/ptz/wsdl\""
+                + " xmlns:tt=\"http://www.onvif.org/ver10/schema\">"
+                + "<s:Header><Security s:mustUnderstand=\"1\""
+                + " xmlns=\"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd\">"
+                + "<UsernameToken><Username>" + escape(user) + "</Username>"
+                + "<Password Type=\"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-username-token-profile-1.0#PasswordDigest\">"
+                + digest + "</Password>"
+                + "<Nonce EncodingType=\"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-soap-message-security-1.0#Base64Binary\">"
+                + nonceB64 + "</Nonce>"
+                + "<Created xmlns=\"http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd\">"
+                + created + "</Created></UsernameToken></Security></s:Header>"
+                + "<s:Body>" + body + "</s:Body></s:Envelope>";
+        return env;
+    }
+
+    static String soap(String url, String user, String pass, String body) throws Exception {
+        String env = soapEnvelope(user, pass, body);
+        java.net.URL u = new java.net.URL(url);
+        Socket s = new Socket();
+        s.connect(new InetSocketAddress(u.getHost(), u.getPort() < 0 ? 80 : u.getPort()), 900);
+        s.setSoTimeout(1100);
+        byte[] payload = env.getBytes("UTF-8");
+        OutputStream out = s.getOutputStream();
+        String head = "POST " + u.getPath() + " HTTP/1.1\r\nHost: " + u.getHost() + ":"
+                + (u.getPort() < 0 ? 80 : u.getPort())
+                + "\r\nContent-Type: application/soap+xml; charset=utf-8"
+                + "\r\nContent-Length: " + payload.length
+                + "\r\nConnection: close\r\n\r\n";
+        out.write(head.getBytes("UTF-8"));
+        out.write(payload);
+        out.flush();
+        BufferedReader br = new BufferedReader(
+                new InputStreamReader(s.getInputStream(), Charset.forName("UTF-8")));
+        StringBuilder sb = new StringBuilder();
+        char[] buf = new char[4096];
+        int n;
+        while ((n = br.read(buf)) > 0) sb.append(buf, 0, n);
+        s.close();
+        return sb.toString();
+    }
+
+    private static String utcNow() {
+        SimpleDateFormat f = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US);
+        f.setTimeZone(TimeZone.getTimeZone("UTC"));
+        return f.format(new Date());
+    }
+
+    private static String escape(String s) {
+        return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
+    }
+}
