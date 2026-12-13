@@ -280,6 +280,12 @@ public class MainActivity extends Activity {
         if (!isTv()) return;
         if (has) unclipParents(v);
         v.animate().cancel();
+        if (MemProfile.low()) {
+            // Pouca RAM: seletor instantaneo, sem sombra/elevation.
+            float s = has ? 1.03f : 1f;
+            v.setScaleX(s); v.setScaleY(s); v.setElevation(0);
+            return;
+        }
         v.animate().scaleX(has ? scale : 1f).scaleY(has ? scale : 1f)
                 .setDuration(140).start();
         v.setElevation(has ? dp(10) : 0);
@@ -512,6 +518,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
+        MemProfile.init(this);
         DiagLog.log("NV-CAT v" + appVersion() + " abriu. Android " + android.os.Build.VERSION.RELEASE
                 + " sdk=" + android.os.Build.VERSION.SDK_INT
                 + " aparelho=" + android.os.Build.MODEL);
@@ -567,6 +574,17 @@ public class MainActivity extends Activity {
         super.onDestroy();
     }
 
+    @Override public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        MemProfile.logHeap("onTrimMemory nivel=" + level);
+        if (level >= TRIM_MEMORY_RUNNING_LOW) {
+            // Solta caches leves; decoders da grade sao liberados
+            // ao sair da tela (stopLivePlayers) e celulas acima
+            // do teto nem criam decoder.
+            tvFocusMemory.clear();
+        }
+    }
+
     @Override protected void onResume() {
         super.onResume();
         // Voltou da tela de permissao de instalacao com download
@@ -600,10 +618,14 @@ public class MainActivity extends Activity {
         cp.bottomMargin = dp(48);
         root.addView(credits, cp);
         setContentView(root);
-        logo.setAlpha(0f); logo.setScaleX(0.92f); logo.setScaleY(0.92f);
-        logo.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(900).start();
-        credits.setAlpha(0f);
-        credits.animate().alpha(1f).setStartDelay(450).setDuration(700).start();
+        if (MemProfile.low()) {
+            logo.setAlpha(1f); credits.setAlpha(1f);
+        } else {
+            logo.setAlpha(0f); logo.setScaleX(0.92f); logo.setScaleY(0.92f);
+            logo.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(900).start();
+            credits.setAlpha(0f);
+            credits.animate().alpha(1f).setStartDelay(450).setDuration(700).start();
+        }
         handler.postDelayed(new Runnable() {
             @Override public void run() {
                 if (isFinishing()) return;
@@ -1326,7 +1348,7 @@ public class MainActivity extends Activity {
     // Logo do cabecalho clicavel + verificacao silenciosa 1x/dia.
     // Janela no estilo aprovado: card branco arredondado, logo,
     // pilula versao/tamanho, caixa "O que ha de novo", botoes
-    // Atualizar mais tarde (cinza) / Atualizar agora (preto).
+    // Atualizar depois (cinza) / Atualizar agora (preto).
     private static final String UPDATE_API =
             "https://api.github.com/repos/thianmatos/NV-CAT/releases/latest";
 
@@ -1450,7 +1472,7 @@ public class MainActivity extends Activity {
         final Button again = pillButton("Baixar novamente",
                 Color.rgb(237, 242, 247), Color.rgb(17, 24, 39));
         again.setTextSize(isTv() ? 16 : 14);
-        final Button later = pillButton("Mais tarde",
+        final Button later = pillButton("Depois",
                 Color.rgb(237, 242, 247), Color.rgb(17, 24, 39));
         later.setTextSize(isTv() ? 16 : 14);
         LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(
@@ -1697,7 +1719,7 @@ public class MainActivity extends Activity {
 
         LinearLayout buttons = new LinearLayout(this);
         buttons.setOrientation(LinearLayout.HORIZONTAL);
-        final Button later = pillButton("Atualizar mais tarde",
+        final Button later = pillButton("Atualizar depois",
                 Color.rgb(237, 242, 247), Color.rgb(17, 24, 39));
         later.setTextSize(isTv() ? 17 : 15);
         final Button now = pillButton("Atualizar agora",
@@ -2291,7 +2313,9 @@ public class MainActivity extends Activity {
         GridLayout grid = new GridLayout(this);
         grid.setColumnCount(isTv() ? 2 : (channels.size() > 1 ? 2 : 1));
         content.addView(grid, matchWrap(16));
+        int gridIndex = 0;
         for (final int ch : channels) {
+            gridIndex++;
             LinearLayout cell = cardBox(card());
             cell.setPadding(dp(8), dp(8), dp(8), dp(8));
             FrameLayout frame = new FrameLayout(this);
@@ -2305,7 +2329,12 @@ public class MainActivity extends Activity {
             if (gridMain) DiagLog.log("[canal " + (ch + 1)
                     + "] Grade direto no stream principal (substream "
                     + "sem quadro-chave da ultima vez).");
-            final LiveView player = startPlayer(ch, gridMain);
+            // TV v0.8 pouca RAM: acima do teto da faixa a celula
+            // nao cria decoder nem sessao (OK abre tela cheia).
+            final boolean overCap = isTv()
+                    && gridIndex > MemProfile.gridDecoders();
+            final LiveView player = overCap ? null
+                    : startPlayer(ch, gridMain && !MemProfile.low());
             // v0.35: vigia da grade a cada 500ms (antes: checagem
             // unica aos 9s; o Christian saia antes e nunca caia).
             // ~1,5s sem quadro-chave: pede sincronizacao ONVIF.
@@ -2318,7 +2347,7 @@ public class MainActivity extends Activity {
             final long gridWatchStart = System.currentTimeMillis();
             handler.postDelayed(new Runnable() {
                 @Override public void run() {
-                    if (screen != 1 || player.framesOut > 0) return;
+                    if (screen != 1 || player == null || player.framesOut > 0) return;
                     if (System.currentTimeMillis() - gridWatchStart > 30000)
                         return;
                     if (!syncAsked[0] && player.noKeyStuck(1500)) {
@@ -2353,7 +2382,7 @@ public class MainActivity extends Activity {
                     handler.postDelayed(this, 500);
                 }
             }, 500);
-            frame.addView(player, new FrameLayout.LayoutParams(
+            if (player != null) frame.addView(player, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, dp(isTv() ? Math.max(240, screenHeightDp() * 34 / 100) : 150)));
             TextView label = text(" " + chName(ch) + " ", 13, Color.WHITE, true);
             label.setSingleLine(true);
@@ -2370,7 +2399,9 @@ public class MainActivity extends Activity {
                 @Override public void run() {
                     if (screen != 1) return;
                     stateLabel.setText(" " + chName(ch) + " \u00b7 "
-                            + liveStatusText(ch, player) + " ");
+                            + (player == null
+                                ? "pausada (pouca RAM) \u00b7 OK abre"
+                                : liveStatusText(ch, player)) + " ");
                     handler.postDelayed(this, 500);
                 }
             }, 300);

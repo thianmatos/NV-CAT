@@ -2492,7 +2492,7 @@ public class CamRecorder {
         ByteArrayOutputStream fuBuffer = new ByteArrayOutputStream();
         List<byte[]> pendingNals = new ArrayList<>();
         long pendingTs = -1;
-        byte[] buf = new byte[65536];
+        byte[] buf = new byte[MemProfile.low() ? 16384 : 65536];
         long lastPacket = System.currentTimeMillis();
         long lastKeepalive = System.currentTimeMillis();
         boolean announced = false;
@@ -2543,8 +2543,8 @@ public class CamRecorder {
                             long first = jitter.firstKey();
                             boolean ready = expectedKey < 0
                                     || first == expectedKey
-                                    || jitter.size() >= 96
-                                    || System.currentTimeMillis() - jitterSince > 300;
+                                    || jitter.size() >= MemProfile.jitterPackets()
+                                    || System.currentTimeMillis() - jitterSince > MemProfile.jitterMs();
                             if (ready) {
                                 pktData = jitter.remove(first);
                                 pktLen = pktData.length;

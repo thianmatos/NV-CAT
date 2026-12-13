@@ -52,7 +52,8 @@ public class LiveView extends TextureView implements CamRecorder.FrameListener {
         byte[] data; boolean key; long pts;
         Queued(byte[] d, boolean k, long p) { data = d; key = k; pts = p; }
     }
-    private final ArrayBlockingQueue<Queued> queue = new ArrayBlockingQueue<Queued>(90);
+    private final ArrayBlockingQueue<Queued> queue =
+            new ArrayBlockingQueue<Queued>(MemProfile.frameQueue());
     private Thread pumpThread;
     public volatile long framesIn = 0;
     public volatile long framesOut = 0;

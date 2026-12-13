@@ -268,6 +268,7 @@ public class NvrService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        MemProfile.init(this);
         startForeground(1, buildNotification());
         try {
             PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
