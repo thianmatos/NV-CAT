@@ -1401,6 +1401,32 @@ public class CamRecorder {
         }
     }
 
+    // v0.47: auto-vinculacao — canal configurado sem MAC gravado
+    // (instalacao nova, dados limpos ou vinculo nunca capturado)
+    // vincula sozinho em segundo plano: leitura ONVIF do MAC +
+    // prova de senha DESCRIBE, sem exigir abrir o ao vivo. Nunca
+    // sobrescreve MAC existente nem adota MAC de outro canal.
+    static boolean autoBindMac(Context ctx, int channel, String ip,
+                               String user, String pass) {
+        if (ctx == null || ip == null || ip.isEmpty()) return false;
+        if (!storedMac(ctx, channel).isEmpty()) return true;
+        try {
+            ScanHit hit = tryCandidate(ctx, channel, ip, user, pass, null, false);
+            String verdict = adoptionVerdict(ctx, channel, "", hit);
+            if ("adopt".equals(verdict) && !hit.mac.isEmpty()) {
+                storeMac(ctx, channel, hit.mac);
+                DiagLog.log("[canal " + (channel + 1) + "] MAC " + hit.mac
+                        + " vinculado automaticamente (auto-vinculacao v0.47).");
+                return true;
+            }
+            DiagLog.log("[canal " + (channel + 1) + "] auto-vinculacao nao concluiu: "
+                    + verdict + " mac=" + (hit.mac.isEmpty() ? "(nao lido)" : hit.mac));
+        } catch (Exception e) {
+            DiagLog.log("[canal " + (channel + 1) + "] auto-vinculacao falhou: " + e);
+        }
+        return false;
+    }
+
     // Uma candidata: TCP 5000/554, impressao digital ONVIF e prova RTSP.
     // Nunca registra senha, Authorization, nonce ou URL com credenciais.
     private static ScanHit tryCandidate(Context ctx, int channel, String ip, String user, String pass,

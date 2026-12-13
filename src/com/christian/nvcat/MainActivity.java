@@ -1985,9 +1985,26 @@ public class MainActivity extends Activity {
         recordToggle.setTextColor(rec ? Color.WHITE : fg());
         setBtnIcon(recordToggle, R.drawable.ic_record, rec ? Color.WHITE : fg());
     }
+    private final java.util.Set<Integer> autoBindTried =
+            java.util.Collections.synchronizedSet(new java.util.HashSet<Integer>());
+    private void maybeAutoBind(final int ch) {
+        if (!chMac(ch).isEmpty() || chIp(ch).isEmpty()) return;
+        if (!autoBindTried.add(ch)) return;
+        new Thread(new Runnable() {
+            @Override public void run() {
+                boolean ok = CamRecorder.autoBindMac(
+                        getApplicationContext(), ch, chIp(ch), chUser(ch), chPass(ch));
+                if (!ok) autoBindTried.remove(ch);
+                runOnUiThread(new Runnable() {
+                    @Override public void run() { refreshHomeStats(); }
+                });
+            }
+        }).start();
+    }
     private void refreshHomeStats() {
         int recording = 0, online = 0;
         for (int ch : configuredChannels()) {
+            maybeAutoBind(ch);
             CamRecorder.Session s = CamRecorder.session(ch);
             if (channelOnline(ch)) online++;
             if (s.recordDesiredAlive()) recording++;
