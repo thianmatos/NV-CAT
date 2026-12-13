@@ -10,18 +10,26 @@ BT="$HOME/workspace/android-build/sdk-manual/build-tools/android-14"
 AJAR="$HOME/workspace/android-build/sdk-manual/platforms/android-33-ext5/android.jar"
 APP="$HOME/workspace/android-build/nv-cat"
 OUT="$APP/build-teste"
-APK="$HOME/workspace/your_files/NV-CAT Teste v0.46.apk"
+APK="$HOME/workspace/your_files/NV-CAT Teste v0.48.apk"
 rm -rf "$OUT"; mkdir -p "$OUT/classes" "$OUT/dex" "$OUT/gen"
 # Manifesto da variante: pacote .teste, rotulo NV-CAT Teste,
 # versao 0.44-teste/44, activity/service com nome completo
 # (as classes continuam em com.christian.nvcat).
-sed -e 's/package="com.christian.nvcat"/package="com.christian.nvcat.teste"/' \
-    -e 's/android:versionCode="44"/android:versionCode="46"/' \
-    -e 's/android:versionName="0.44"/android:versionName="0.46-teste"/' \
+sed -E -e 's/package="com.christian.nvcat"/package="com.christian.nvcat.teste"/' \
+    -e 's/android:versionCode="[0-9]+"/android:versionCode="48"/' \
+    -e 's/android:versionName="[^"]+"/android:versionName="0.48-teste"/' \
     -e 's/android:label="NV-CAT"/android:label="NV-CAT Teste"/' \
     -e 's/android:name=".MainActivity"/android:name="com.christian.nvcat.MainActivity"/' \
     -e 's/android:name=".NvrService"/android:name="com.christian.nvcat.NvrService"/' \
+    -e 's/android:name=".UpdateFileProvider"/android:name="com.christian.nvcat.UpdateFileProvider"/' \
+    -e 's/android:authorities="com.christian.nvcat.updatefiles"/android:authorities="com.christian.nvcat.teste.updatefiles"/' \
     "$APP/AndroidManifest.xml" > "$OUT/AndroidManifest.xml"
+# Falha alto se alguma substituicao nao aconteceu.
+for esperado in 'package="com.christian.nvcat.teste"' 'android:versionCode="48"' \
+    'android:versionName="0.48-teste"' 'android:label="NV-CAT Teste"' \
+    'android:authorities="com.christian.nvcat.teste.updatefiles"'; do
+  grep -qF "$esperado" "$OUT/AndroidManifest.xml" || { echo "ERRO: manifesto sem $esperado" >&2; exit 1; }
+done
 grep -E 'package=|versionCode|versionName|label=|activity|service' "$OUT/AndroidManifest.xml"
 "$BT/aapt2" compile --dir "$APP/res" -o "$OUT/res.zip"
 "$BT/aapt2" link -o "$OUT/app-unsigned.apk" -I "$AJAR" \

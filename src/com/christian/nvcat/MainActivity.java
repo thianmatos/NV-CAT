@@ -571,8 +571,8 @@ public class MainActivity extends Activity {
         super.onResume();
         // Voltou da tela de permissao de instalacao com download
         // pronto: abre o instalador.
-        if (pendingUpdateDownloadId > 0 && canInstallPackages())
-            launchUpdateInstaller(pendingUpdateDownloadId);
+        if (pendingUpdateFile != null && canInstallPackages())
+            launchUpdateInstaller();
     }
 
     // ---------- splash v0.2 (tamanho aprovado) ----------
@@ -1412,10 +1412,15 @@ public class MainActivity extends Activity {
                             String name = a.optString("name", "");
                             if (!name.toLowerCase(Locale.US).endsWith(".apk")) continue;
                             String lower = name.toLowerCase(Locale.US);
-                            int score = 0;
-                            if (isTv()) { if (lower.contains("tv")) score += 2; }
-                            else if (!lower.contains("tv")
-                                    && !lower.contains("teste")) score += 2;
+                            // Canal pelo pacote: TV so asset tv, Teste
+                            // so asset teste, oficial exclui os dois.
+                            String pkg = getPackageName();
+                            boolean isTvAsset = lower.contains("tv");
+                            boolean isTesteAsset = lower.contains("teste");
+                            if (pkg.endsWith(".tv")) { if (!isTvAsset) continue; }
+                            else if (pkg.endsWith(".teste")) { if (!isTesteAsset) continue; }
+                            else if (isTvAsset || isTesteAsset) continue;
+                            int score = 2;
                             if (score > bestScore) {
                                 bestScore = score;
                                 bestUrl = a.optString("browser_download_url", null);
@@ -1450,6 +1455,11 @@ public class MainActivity extends Activity {
                         if (compareVersions(latest, appVersion()) > 0
                                 && fUrl != null && !fUrl.isEmpty()) {
                             showUpdateDialog(latest, fSize, fBody, fUrl, fName);
+                        } else if (manual
+                                && compareVersions(latest, appVersion()) > 0) {
+                            DiagLog.log("Atualizacao: sem asset para o canal "
+                                    + getPackageName());
+                            toast("Ainda não há atualização publicada para esta versão.");
                         } else if (manual) {
                             toast("Você já está na versão mais recente");
                         }
@@ -1609,34 +1619,118 @@ public class MainActivity extends Activity {
         catch (Exception e) { return false; }
     }
 
-    private void startUpdateDownload(String url, String assetName) {
-        String name = (assetName == null || assetName.isEmpty())
+    // Download dentro do app (sem DownloadManager/pasta publica,
+    // que travava silencioso no Android novo): progresso em %,
+    // arquivo no cache e instalador via provedor proprio.
+    private java.io.File pendingUpdateFile;
+    private String pendingUpdateUrl = "";
+
+    private void startUpdateDownload(final String url, String assetName) {
+        final String name = (assetName == null || assetName.isEmpty())
                 ? "NV-CAT-atualizacao.apk" : assetName;
-        try {
-            DownloadManager dm = (DownloadManager)
-                    getSystemService(Context.DOWNLOAD_SERVICE);
-            DownloadManager.Request req =
-                    new DownloadManager.Request(Uri.parse(url));
-            req.setTitle("NV-CAT");
-            req.setDescription("Baixando atualização…");
-            req.setMimeType("application/vnd.android.package-archive");
-            req.setNotificationVisibility(
-                    DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
-            req.setDestinationInExternalPublicDir(
-                    Environment.DIRECTORY_DOWNLOADS, name);
-            pendingUpdateName = name;
-            pendingUpdateDownloadId = dm.enqueue(req);
-            DiagLog.log("Atualizacao: download iniciado id="
-                    + pendingUpdateDownloadId + " arquivo=" + name);
-            toast("Baixando atualização…");
-            if (!canInstallPackages()) requestInstallPermission();
-        } catch (Exception e) {
-            DiagLog.log("Atualizacao: download falhou: " + e);
-            toast("Não foi possível baixar a atualização.");
-            try {
-                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
-            } catch (Exception ignored) {}
-        }
+        pendingUpdateName = name;
+        pendingUpdateUrl = url;
+        DiagLog.log("Atualizacao: download no app iniciado arquivo=" + name);
+        final Dialog dialog = new Dialog(this);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        dialog.setCancelable(false);
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(rounded(Color.WHITE, 28));
+        card.setPadding(dp(28), dp(24), dp(28), dp(24));
+        TextView title = new TextView(this);
+        title.setText("Baixando atualização…");
+        title.setTextSize(20);
+        title.setTextColor(Color.rgb(17, 24, 39));
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        card.addView(title);
+        final TextView pct = new TextView(this);
+        pct.setText("0%");
+        pct.setTextSize(28);
+        pct.setTextColor(Color.rgb(17, 24, 39));
+        pct.setTypeface(Typeface.DEFAULT_BOLD);
+        pct.setGravity(Gravity.CENTER);
+        card.addView(pct, matchWrap(14));
+        final android.widget.ProgressBar bar =
+                new android.widget.ProgressBar(this, null,
+                        android.R.attr.progressBarStyleHorizontal);
+        bar.setMax(100);
+        card.addView(bar, matchWrap(10));
+        dialog.setContentView(card);
+        if (dialog.getWindow() != null)
+            dialog.getWindow().setBackgroundDrawable(
+                    new ColorDrawable(Color.TRANSPARENT));
+        dialog.show();
+        new Thread(new Runnable() {
+            @Override public void run() {
+                java.io.File out = null;
+                try {
+                    java.io.File dir = new java.io.File(getCacheDir(), "updates");
+                    if (!dir.exists()) dir.mkdirs();
+                    out = new java.io.File(dir, name);
+                    HttpURLConnection c = (HttpURLConnection)
+                            new URL(url).openConnection();
+                    c.setConnectTimeout(15000);
+                    c.setReadTimeout(30000);
+                    c.setInstanceFollowRedirects(true);
+                    c.setRequestProperty("User-Agent", "NV-CAT/" + appVersion());
+                    int codeHttp = c.getResponseCode();
+                    DiagLog.log("Atualizacao: HTTP " + codeHttp);
+                    if (codeHttp != 200) throw new Exception("HTTP " + codeHttp);
+                    long total = c.getContentLength();
+                    java.io.InputStream in = c.getInputStream();
+                    java.io.FileOutputStream fos =
+                            new java.io.FileOutputStream(out);
+                    byte[] buf = new byte[65536];
+                    long done = 0;
+                    int n, lastPct = -1;
+                    while ((n = in.read(buf)) > 0) {
+                        fos.write(buf, 0, n);
+                        done += n;
+                        final int p = total > 0
+                                ? (int) (done * 100 / total) : -1;
+                        final long doneNow = done;
+                        if (p != lastPct) {
+                            lastPct = p;
+                            handler.post(new Runnable() {
+                                @Override public void run() {
+                                    if (p >= 0) {
+                                        pct.setText(p + "%");
+                                        bar.setProgress(p);
+                                    } else {
+                                        pct.setText(formatSize(doneNow));
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    fos.close(); in.close();
+                    if (total > 0 && done != total)
+                        throw new Exception("tamanho " + done + "/" + total);
+                    DiagLog.log("Atualizacao: download concluido bytes=" + done);
+                    pendingUpdateFile = out;
+                    handler.post(new Runnable() {
+                        @Override public void run() {
+                            dialog.dismiss();
+                            if (canInstallPackages()) launchUpdateInstaller();
+                            else requestInstallPermission();
+                        }
+                    });
+                } catch (final Exception e) {
+                    DiagLog.log("Atualizacao: download falhou: " + e);
+                    handler.post(new Runnable() {
+                        @Override public void run() {
+                            dialog.dismiss();
+                            toast("Não foi possível baixar. Abrindo no navegador…");
+                            try {
+                                startActivity(new Intent(Intent.ACTION_VIEW,
+                                        Uri.parse(url)));
+                            } catch (Exception ignored) {}
+                        }
+                    });
+                }
+            }
+        }, "nvcat-update-download").start();
     }
 
     private void requestInstallPermission() {
@@ -1651,56 +1745,34 @@ public class MainActivity extends Activity {
     }
 
     private void registerUpdateReceiver() {
-        updateReceiver = new BroadcastReceiver() {
-            @Override public void onReceive(Context ctx, Intent intent) {
-                long id = intent.getLongExtra(
-                        DownloadManager.EXTRA_DOWNLOAD_ID, -1);
-                if (id != pendingUpdateDownloadId) return;
-                DiagLog.log("Atualizacao: download concluido id=" + id);
-                if (canInstallPackages()) launchUpdateInstaller(id);
-                else requestInstallPermission();
-            }
-        };
-        try {
-            registerReceiver(updateReceiver, new IntentFilter(
-                    DownloadManager.ACTION_DOWNLOAD_COMPLETE));
-        } catch (Exception e) {
-            DiagLog.log("Atualizacao: receiver: " + e);
-        }
+        // Sem DownloadManager nao ha receiver; mantido vazio.
+        updateReceiver = null;
     }
 
-    private void launchUpdateInstaller(long downloadId) {
+    private void launchUpdateInstaller() {
         try {
-            DownloadManager dm = (DownloadManager)
-                    getSystemService(Context.DOWNLOAD_SERVICE);
-            DownloadManager.Query q = new DownloadManager.Query();
-            q.setFilterById(downloadId);
-            Cursor cur = dm.query(q);
-            Uri uri = null;
-            int status = -1;
-            if (cur != null) {
-                if (cur.moveToFirst()) {
-                    status = cur.getInt(cur.getColumnIndex(
-                            DownloadManager.COLUMN_STATUS));
-                }
-                cur.close();
-            }
-            if (status != DownloadManager.STATUS_SUCCESSFUL) return;
-            uri = dm.getUriForDownloadedFile(downloadId);
-            if (uri == null) {
-                toast("Download concluído na pasta Downloads: "
-                        + pendingUpdateName);
+            if (pendingUpdateFile == null || !pendingUpdateFile.exists()) {
+                DiagLog.log("Atualizacao: instalador sem arquivo");
                 return;
             }
+            Uri uri = new Uri.Builder().scheme("content")
+                    .authority(getPackageName() + ".updatefiles")
+                    .appendPath(pendingUpdateFile.getName()).build();
             Intent i = new Intent(Intent.ACTION_VIEW);
             i.setDataAndType(uri, "application/vnd.android.package-archive");
             i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
                     | Intent.FLAG_ACTIVITY_NEW_TASK);
+            DiagLog.log("Atualizacao: abrindo instalador " + uri);
             startActivity(i);
-            pendingUpdateDownloadId = -1;
+            pendingUpdateFile = null;
         } catch (Exception e) {
-            DiagLog.log("Atualizacao: instalador: " + e);
-            toast("Download concluído na pasta Downloads: " + pendingUpdateName);
+            DiagLog.log("Atualizacao: instalador falhou: " + e
+                    + "; fallback navegador");
+            toast("Não foi possível abrir o instalador. Abrindo no navegador…");
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW,
+                        Uri.parse(pendingUpdateUrl)));
+            } catch (Exception ignored) {}
         }
     }
 
