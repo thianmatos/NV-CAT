@@ -10,14 +10,14 @@ BT="$HOME/workspace/android-build/sdk-manual/build-tools/android-14"
 AJAR="$HOME/workspace/android-build/sdk-manual/platforms/android-33-ext5/android.jar"
 APP="$HOME/workspace/android-build/nv-cat"
 OUT="$APP/build-teste"
-APK="$HOME/workspace/your_files/NV-CAT Teste v0.44.apk"
+APK="$HOME/workspace/your_files/NV-CAT Teste v0.46.apk"
 rm -rf "$OUT"; mkdir -p "$OUT/classes" "$OUT/dex" "$OUT/gen"
 # Manifesto da variante: pacote .teste, rotulo NV-CAT Teste,
 # versao 0.44-teste/44, activity/service com nome completo
 # (as classes continuam em com.christian.nvcat).
 sed -e 's/package="com.christian.nvcat"/package="com.christian.nvcat.teste"/' \
-    -e 's/android:versionCode="43"/android:versionCode="44"/' \
-    -e 's/android:versionName="0.43"/android:versionName="0.44-teste"/' \
+    -e 's/android:versionCode="44"/android:versionCode="46"/' \
+    -e 's/android:versionName="0.44"/android:versionName="0.46-teste"/' \
     -e 's/android:label="NV-CAT"/android:label="NV-CAT Teste"/' \
     -e 's/android:name=".MainActivity"/android:name="com.christian.nvcat.MainActivity"/' \
     -e 's/android:name=".NvrService"/android:name="com.christian.nvcat.NvrService"/' \

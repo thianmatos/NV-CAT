@@ -40,6 +40,7 @@ public class TimelineView extends View {
     private int textColor = Color.rgb(96, 112, 134);
     private int playheadColor = Color.rgb(23, 32, 48);
     private boolean scrubbing = false;
+    private boolean tvSelector = false;
     private boolean pinching = false;
     private final ScaleGestureDetector scaleDetector;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -89,6 +90,8 @@ public class TimelineView extends View {
     }
 
     public void setListener(Listener l) { listener = l; }
+    // TV v0.2: seletor cinza sombreado + zoom sutil ao focar.
+    public void setTvSelector(boolean tv) { tvSelector = tv; }
     public void setColors(int track, int fill, int live, int text, int head) {
         trackColor = track; fillColor = fill; liveColor = live;
         textColor = text; playheadColor = head;
@@ -186,8 +189,57 @@ public class TimelineView extends View {
         super.onDetachedFromWindow();
     }
 
+    @Override protected void onFocusChanged(boolean gain, int dir,
+            android.graphics.Rect prev) {
+        super.onFocusChanged(gain, dir, prev);
+        if (!gain) scrubbing = false;
+        if (tvSelector) {
+            if (gain) {
+                android.view.ViewParent parent = getParent();
+                while (parent instanceof android.view.ViewGroup) {
+                    ((android.view.ViewGroup) parent)
+                            .setClipChildren(false);
+                    ((android.view.ViewGroup) parent)
+                            .setClipToPadding(false);
+                    parent = parent.getParent();
+                }
+                // sem bringToFront: seletor nao reordena nada
+            }
+            animate().scaleX(gain ? 1.02f : 1f)
+                    .scaleY(gain ? 1.02f : 1f)
+                    .setDuration(140).start();
+            setElevation(gain ? 10 * getResources()
+                    .getDisplayMetrics().density : 0);
+        }
+        invalidate();
+    }
+
     @Override protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
+        if (isFocused() && tvSelector) {
+            // TV: contorno cinza sombreado (halo + fio cinza),
+            // sem a borda azul grossa.
+            float d = getResources().getDisplayMetrics().density;
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(7 * d);
+            paint.setColor(Color.argb(72, 110, 118, 130));
+            canvas.drawRoundRect(new RectF(4 * d, 4 * d,
+                    getWidth() - 4 * d, getHeight() - 4 * d),
+                    14 * d, 14 * d, paint);
+            paint.setStrokeWidth(2 * d);
+            paint.setColor(Color.rgb(96, 104, 116));
+            canvas.drawRoundRect(new RectF(4 * d, 4 * d,
+                    getWidth() - 4 * d, getHeight() - 4 * d),
+                    14 * d, 14 * d, paint);
+            paint.setStyle(Paint.Style.FILL);
+        } else if (isFocused()) {
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(6f);
+            paint.setColor(Color.rgb(23, 92, 180));
+            canvas.drawRoundRect(new RectF(3, 3, getWidth() - 3,
+                    getHeight() - 3), 24f, 24f, paint);
+            paint.setStyle(Paint.Style.FILL);
+        }
         float w = getWidth(), h = getHeight();
         if (w <= 0 || h <= 0) return;
         float density = getResources().getDisplayMetrics().density;
@@ -251,7 +303,7 @@ public class TimelineView extends View {
                 trackBottom + 4 * density, paint);
         paint.setStyle(Paint.Style.FILL);
         canvas.drawCircle(px, trackTop - 4 * density, 5 * density, paint);
-        if (isFocused()) {
+        if (isFocused() && !tvSelector) {
             paint.setStyle(Paint.Style.STROKE);
             paint.setStrokeWidth(2 * density);
             canvas.drawRoundRect(new RectF(density, density,
@@ -301,8 +353,13 @@ public class TimelineView extends View {
     // TV box / D-pad: esquerda/direita anda pelo relogio,
     // OK abre a reproducao no horario.
     @Override public boolean onKeyDown(int keyCode, KeyEvent e) {
-        long stepMs = Math.max(10000, windowDur / 60);
+        // Segurar acelera: passo x1/x2/x4/x8 conforme repete.
+        long mult = e.getRepeatCount() < 6 ? 1
+                : e.getRepeatCount() < 14 ? 2
+                : e.getRepeatCount() < 28 ? 4 : 8;
+        long stepMs = Math.max(10000, windowDur / 60) * mult;
         if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT) {
+            scrubbing = true;
             playhead = Math.max(dayStart, playhead - stepMs);
             keepPlayheadVisible();
             if (listener != null) listener.onScrub(playhead);
@@ -310,14 +367,17 @@ public class TimelineView extends View {
             return true;
         }
         if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) {
+            scrubbing = true;
             playhead = Math.min(dayStart + 24L * 3600000L, playhead + stepMs);
             keepPlayheadVisible();
             if (listener != null) listener.onScrub(playhead);
             invalidate();
             return true;
         }
-        if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER
-                || keyCode == KeyEvent.KEYCODE_ENTER) {
+        if ((keyCode == KeyEvent.KEYCODE_DPAD_CENTER
+                || keyCode == KeyEvent.KEYCODE_ENTER)
+                && e.getRepeatCount() == 0) {
+            scrubbing = false;
             if (listener != null) listener.onOpen(playhead);
             return true;
         }

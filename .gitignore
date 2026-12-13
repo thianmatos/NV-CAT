@@ -4,3 +4,4 @@ build-teste/
 *.keystore
 *.jks
 .env
+build-tv/

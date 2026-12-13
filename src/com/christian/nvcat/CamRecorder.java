@@ -488,6 +488,10 @@ public class CamRecorder {
         if (udp != null) {
             try { udp.close(); } catch (Exception ignored) {}
         }
+        Rtsp r = session.activeRtsp;
+        if (r != null && r.interleaved && r.socket != null) {
+            try { r.socket.close(); } catch (Exception ignored) {}
+        }
     }
 
     // Pedido de ao vivo (grade/tela cheia). Se o canal ja esta
@@ -1724,7 +1728,7 @@ public class CamRecorder {
         rtsp.socket = new Socket();
         rtsp.socket.connect(new java.net.InetSocketAddress(ip, port), timeoutMs);
         rtsp.socket.setSoTimeout(timeoutMs);
-        rtsp.reader = new BufferedReader(new InputStreamReader(rtsp.socket.getInputStream(), "UTF-8"));
+        rtsp.in = new java.io.BufferedInputStream(rtsp.socket.getInputStream(), 65536);
         rtsp.out = rtsp.socket.getOutputStream();
         return rtsp;
     }
@@ -2003,9 +2007,14 @@ public class CamRecorder {
         if (rtsp != null && rtsp.socket != null
                 && !rtsp.socket.isClosed()) {
             try {
-                rtsp.socket.setSoTimeout(700);
-                String resp = rtsp.request("TEARDOWN", url, null);
-                result = resp.split("\n")[0].trim();
+                if (rtsp.interleaved) {
+                    rtsp.sendOnly("TEARDOWN", url);
+                    result = "enviado (TCP interleaved)";
+                } else {
+                    rtsp.socket.setSoTimeout(700);
+                    String resp = rtsp.request("TEARDOWN", url, null);
+                    result = resp.split("\n")[0].trim();
+                }
             } catch (Exception e) {
                 result = "sem resposta (" + e.getMessage() + ")";
             }
@@ -2029,7 +2038,8 @@ public class CamRecorder {
     // ---------- RTSP ----------
     private static class Rtsp {
         Socket socket;
-        BufferedReader reader;
+        java.io.InputStream in;
+        boolean interleaved = false;
         OutputStream out;
         int cseq = 0;
         String session = "";
@@ -2048,12 +2058,12 @@ public class CamRecorder {
             sb.append("\r\n");
             out.write(sb.toString().getBytes("UTF-8"));
             out.flush();
-            String status = reader.readLine();
+            String status = readLineRaw();
             if (status == null) throw new Exception("Câmera fechou a conexão");
             StringBuilder headers = new StringBuilder(status).append("\n");
             int len = 0;
             String line;
-            while ((line = reader.readLine()) != null && !line.isEmpty()) {
+            while ((line = readLineRaw()) != null && !line.isEmpty()) {
                 headers.append(line).append("\n");
                 String low = line.toLowerCase(Locale.US);
                 if (low.startsWith("content-length:"))
@@ -2063,16 +2073,79 @@ public class CamRecorder {
             }
             String body = "";
             if (len > 0) {
-                char[] buf = new char[len];
+                byte[] buf = new byte[len];
                 int read = 0;
                 while (read < len) {
-                    int n = reader.read(buf, read, len - read);
+                    int n = in.read(buf, read, len - read);
                     if (n < 0) break;
                     read += n;
                 }
-                body = new String(buf, 0, read);
+                body = new String(buf, 0, read, "UTF-8");
             }
             return headers.toString() + "\n" + body;
+        }
+        String readLineRaw() throws Exception {
+            StringBuilder sb = new StringBuilder();
+            int c;
+            boolean any = false;
+            while ((c = in.read()) >= 0) {
+                any = true;
+                if (c == '\n') break;
+                if (c != '\r') sb.append((char) c);
+            }
+            if (!any) return null;
+            return sb.toString();
+        }
+        // TV v0.4: le um pacote RTP interleaved ($ canal len16).
+        // Respostas RTSP (keepalive) no meio do fluxo sao puladas.
+        byte[] readInterleaved() throws Exception {
+            while (true) {
+                int c = in.read();
+                if (c < 0) throw new Exception("Camera fechou a conexao TCP");
+                if (c == '$') {
+                    int ch = in.read();
+                    int hi = in.read(), lo = in.read();
+                    if (ch < 0 || hi < 0 || lo < 0)
+                        throw new Exception("Fluxo TCP truncado");
+                    int len = (hi << 8) | lo;
+                    byte[] pkt = new byte[len];
+                    int read = 0;
+                    while (read < len) {
+                        int n = in.read(pkt, read, len - read);
+                        if (n < 0) throw new Exception("Fluxo TCP truncado");
+                        read += n;
+                    }
+                    if (ch == 0) return pkt; // 1 = RTCP, ignora
+                } else if (c == 'R') {
+                    // resposta RTSP: consome ate linha vazia + body
+                    String first = "R" + readLineRaw();
+                    int len = 0; String line;
+                    while ((line = readLineRaw()) != null && !line.isEmpty()) {
+                        if (line.toLowerCase(Locale.US).startsWith("content-length:"))
+                            len = Integer.parseInt(line.substring(15).trim());
+                    }
+                    while (len > 0) {
+                        byte[] skip = new byte[Math.min(len, 4096)];
+                        int n = in.read(skip, 0, skip.length);
+                        if (n < 0) break;
+                        len -= n;
+                    }
+                }
+                // outros bytes: ressincroniza procurando $ ou R
+            }
+        }
+        void sendOnly(String method, String url) {
+            try {
+                cseq++;
+                StringBuilder sb = new StringBuilder();
+                sb.append(method).append(" ").append(url).append(" RTSP/1.0\r\n");
+                sb.append("CSeq: ").append(cseq).append("\r\n");
+                if (!session.isEmpty()) sb.append("Session: ").append(session).append("\r\n");
+                if (!authHeader.isEmpty()) sb.append("Authorization: ").append(authHeader).append("\r\n");
+                sb.append("\r\n");
+                out.write(sb.toString().getBytes("UTF-8"));
+                out.flush();
+            } catch (Exception ignored) {}
         }
     }
 
@@ -2294,9 +2367,39 @@ public class CamRecorder {
                     + "\", nonce=\"" + nonce + "\", uri=\"" + trackUrl
                     + "\", response=\"" + response + "\"";
         }
-        String setup = rtsp.request("SETUP", trackUrl,
-                "Transport: RTP/AVP/UDP;unicast;client_port=" + clientPort + "-" + (clientPort + 1) + "\r\n");
-        if (!setup.contains("200")) throw new Exception("SETUP recusado: " + setup.split("\n")[0]);
+        // TV v0.4: box fraca + Wi-Fi = perda UDP vira verde/roxo.
+        // Na TV o transporte padrao e TCP interleaved (confiavel,
+        // sem perda); UDP so como fallback se a camera recusar.
+        // Celular inalterado (UDP).
+        boolean tvBox = ctx != null && (ctx.getPackageName().endsWith(".tv")
+                || ctx.getPackageName().endsWith(".teste")); // TV + teste celular; oficial intacto
+        boolean useTcp = false;
+        String setup = null;
+        if (tvBox) {
+            try {
+                setup = rtsp.request("SETUP", trackUrl,
+                        "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n");
+                if (setup.contains("200")) {
+                    useTcp = true;
+                    rtsp.interleaved = true;
+                    log(session, "Transporte TV: TCP interleaved (sem perda UDP).");
+                } else {
+                    log(session, "SETUP TCP recusado (" + setup.split("\n")[0]
+                            + "); fallback UDP com jitter buffer.");
+                    setup = null;
+                }
+            } catch (Exception e) {
+                log(session, "SETUP TCP falhou (" + e.getMessage()
+                        + "); fallback UDP com jitter buffer.");
+                setup = null;
+            }
+        }
+        if (!useTcp) {
+            setup = rtsp.request("SETUP", trackUrl,
+                    "Transport: RTP/AVP/UDP;unicast;client_port=" + clientPort + "-" + (clientPort + 1) + "\r\n");
+            if (!setup.contains("200")) throw new Exception("SETUP recusado: " + setup.split("\n")[0]);
+            if (tvBox) log(session, "Transporte TV: UDP (fallback).");
+        }
         if (rtsp.authHeader.startsWith("Digest")) {
             String realm = grab(rtsp.authHeader, "realm=\"", "\"");
             String nonce = grab(rtsp.authHeader, "nonce=\"", "\"");
@@ -2310,7 +2413,7 @@ public class CamRecorder {
         String play = rtsp.request("PLAY", url, "Range: npt=0.000-\r\n");
         if (!play.contains("200")) throw new Exception("PLAY recusado: " + play.split("\n")[0]);
         // Keepalive/TEARDOWN nao podem prender o loop por 10s.
-        try { rtsp.socket.setSoTimeout(2500); } catch (Exception ignored) {}
+        try { rtsp.socket.setSoTimeout(useTcp ? 8000 : 2500); } catch (Exception ignored) {}
         log(session, "Recebendo vídeo da câmera.");
 
         File base = (baseDir == null || baseDir.isEmpty())
@@ -2384,25 +2487,105 @@ public class CamRecorder {
         long streamStart = System.currentTimeMillis();
         long lastStats = System.currentTimeMillis();
         java.util.Set<Integer> nalTypes = new java.util.HashSet<>();
+        // TV v0.4: perda/reordenacao. Seq RTP rastreado; buraco =
+        // quadro incompleto descartado (nunca alimenta decoder/
+        // muxer corrompido), espera IDR e pede sincronizacao.
+        // UDP na TV passa por jitter/reorder buffer.
+        int expectedSeq = -1;
+        long lostPackets = 0, droppedFrames = 0;
+        boolean waitKeyTv = tvBox && hevc;
+        boolean frameCorrupt = false;
+        long lastSyncTv = 0;
+        java.util.TreeMap<Long, byte[]> jitter = new java.util.TreeMap<>();
+        long jitterSince = 0;
+        long expectedKey = -1, pktKey = -1;
+        int lastRawSeq = -1; long seqEpoch = 0;
 
         while (!session.stopFlag) {
-            DatagramPacket packet = new DatagramPacket(buf, buf.length);
+            byte[] pktData;
+            int pktLen;
             try {
-                udp.receive(packet);
+                if (useTcp) {
+                    pktData = rtsp.readInterleaved();
+                    pktLen = pktData.length;
+                } else if (tvBox) {
+                    // jitter/reorder: segura ate sequencia fechar ou
+                    // 300ms / 96 pacotes, o que vier primeiro.
+                    udp.setSoTimeout(100);
+                    while (true) {
+                        if (!jitter.isEmpty()) {
+                            long first = jitter.firstKey();
+                            boolean ready = expectedKey < 0
+                                    || first == expectedKey
+                                    || jitter.size() >= 96
+                                    || System.currentTimeMillis() - jitterSince > 300;
+                            if (ready) {
+                                pktData = jitter.remove(first);
+                                pktLen = pktData.length;
+                                pktKey = first;
+                                expectedKey = first + 1;
+                                break;
+                            }
+                        }
+                        DatagramPacket dp = new DatagramPacket(buf, buf.length);
+                        try {
+                            udp.receive(dp);
+                        } catch (java.net.SocketTimeoutException te) {
+                            if (session.stopFlag) { pktData = null; pktLen = 0; break; }
+                            if (System.currentTimeMillis() - lastPacket > 15000)
+                                throw new Exception("Sem vídeo da câmera há 15s (timeout)");
+                            continue;
+                        }
+                        lastPacket = System.currentTimeMillis();
+                        int sq = ((dp.getData()[2] & 0xFF) << 8) | (dp.getData()[3] & 0xFF);
+                        if (jitter.isEmpty()) jitterSince = System.currentTimeMillis();
+                        if (lastRawSeq >= 0 && sq < lastRawSeq - 32768) seqEpoch++;
+                        lastRawSeq = sq;
+                        long key = seqEpoch * 65536L + sq;
+                        if (expectedKey >= 0 && key < expectedKey)
+                            continue; // duplicado/atrasado
+                        jitter.put(key, Arrays.copyOf(dp.getData(), dp.getLength()));
+                    }
+                    if (pktData == null) break;
+                } else {
+                    DatagramPacket packet = new DatagramPacket(buf, buf.length);
+                    udp.receive(packet);
+                    pktData = packet.getData();
+                    pktLen = packet.getLength();
+                }
             } catch (Exception e) {
                 if (session.stopFlag) break;
                 if (System.currentTimeMillis() - lastPacket > 15000)
                     throw new Exception("Sem vídeo da câmera há 15s (timeout)");
+                if (useTcp) throw e;
                 continue;
             }
             lastPacket = System.currentTimeMillis();
             packetCount++;
+            // perda de sequencia (TV): marca quadro corrompido
+            if (tvBox && pktLen >= 4) {
+                int sq = ((pktData[2] & 0xFF) << 8) | (pktData[3] & 0xFF);
+                if (expectedSeq >= 0) {
+                    int gap = (sq - expectedSeq) & 0xFFFF;
+                    if (gap > 0 && gap < 32768) {
+                        lostPackets += gap;
+                        frameCorrupt = true;
+                        log(session, "Perda RTP: " + gap + " pacote(s) "
+                                + "(total " + lostPackets + "); quadro "
+                                + "incompleto sera descartado.");
+                    }
+                }
+                expectedSeq = (sq + 1) & 0xFFFF;
+            }
             if (System.currentTimeMillis() - lastKeepalive > 30000) {
                 lastKeepalive = System.currentTimeMillis();
-                try { rtsp.request("OPTIONS", url, null); } catch (Exception ignored) {}
+                try {
+                    if (rtsp.interleaved) rtsp.sendOnly("OPTIONS", url);
+                    else rtsp.request("OPTIONS", url, null);
+                } catch (Exception ignored) {}
             }
-            byte[] data = packet.getData();
-            int len = packet.getLength();
+            byte[] data = pktData;
+            int len = pktLen;
             if (len < 12) continue;
             int cc = data[0] & 0x0F;
             boolean ext = (data[0] & 0x10) != 0;
@@ -2454,7 +2637,11 @@ public class CamRecorder {
             if (System.currentTimeMillis() - lastStats > 5000) {
                 lastStats = System.currentTimeMillis();
                 log(session, "Pacotes: " + packetCount + "  quadros: " + frameCount
-                        + "  chave: " + keyCount + "  tipos: " + nalTypes
+                        + "  chave: " + keyCount
+                        + (tvBox ? "  transporte=" + (useTcp ? "TCP" : "UDP")
+                                + " perdidos=" + lostPackets
+                                + " quadrosDescartados=" + droppedFrames : "")
+                        + "  tipos: " + nalTypes
                         + "  vps/sps/pps: " + (vps != null) + "/" + (sps != null) + "/" + (pps != null));
             }
             boolean cfgChanged = false;
@@ -2523,6 +2710,7 @@ public class CamRecorder {
                 int fuHeader = data[offset + 2] & 0xFF;
                 boolean start = (fuHeader & 0x80) != 0;
                 boolean end = (fuHeader & 0x40) != 0;
+                if (tvBox && !start && fuBuffer.size() == 0) frameCorrupt = true;
                 if (start) {
                     fuBuffer.reset();
                     fuBuffer.write((data[offset] & 0x81) | ((fuHeader & 0x3F) << 1));
@@ -2551,6 +2739,7 @@ public class CamRecorder {
                 int fuHeader = data[offset + 1] & 0xFF;
                 boolean start = (fuHeader & 0x80) != 0;
                 boolean end = (fuHeader & 0x40) != 0;
+                if (tvBox && !start && fuBuffer.size() == 0) frameCorrupt = true;
                 if (start) {
                     fuBuffer.reset();
                     fuBuffer.write((data[offset] & 0xE0) | (fuHeader & 0x1F));
@@ -2572,6 +2761,25 @@ public class CamRecorder {
                 frame.write(nal);
             }
             pendingNals.clear();
+            if (tvBox && frameCorrupt) {
+                frameCorrupt = false;
+                droppedFrames++;
+                if (hevc || !session.cfgNoIdr) waitKeyTv = true;
+                long nowSync = System.currentTimeMillis();
+                if (nowSync - lastSyncTv > 3000) {
+                    lastSyncTv = nowSync;
+                    log(session, "Quadro corrompido descartado; "
+                            + "aguardando IDR e pedindo sincronizacao ONVIF.");
+                    Onvif.requestKeyframe(ip, onvifPort, user, pass,
+                            "[canal " + (session.channel + 1) + "]");
+                }
+                continue;
+            }
+            if (tvBox && waitKeyTv && !keyFrame) {
+                droppedFrames++;
+                continue;
+            }
+            if (tvBox && keyFrame) waitKeyTv = false;
             byte[] frameBytes = frame.toByteArray();
             if (frameBytes.length > segmentMaxFrame) segmentMaxFrame = frameBytes.length;
             if (firstTs < 0) firstTs = rtpTs;

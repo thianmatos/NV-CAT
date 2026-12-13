@@ -1,6 +1,14 @@
 package com.christian.nvcat;
 
 import android.app.Activity;
+import android.app.Dialog;
+import android.app.DownloadManager;
+import android.content.BroadcastReceiver;
+import android.content.IntentFilter;
+import android.database.Cursor;
+import android.graphics.drawable.ColorDrawable;
+import android.os.Environment;
+import android.provider.Settings;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
@@ -42,6 +50,10 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.nio.ByteBuffer;
 import android.media.MediaExtractor;
 import android.media.MediaFormat;
@@ -135,6 +147,15 @@ public class MainActivity extends Activity {
     private final java.util.Map<Integer, TextView> channelStatusViews =
             new java.util.HashMap<Integer, TextView>();
     private boolean ptzModeTv = false;
+    // TV v0.2: memoria de foco por tela, pilha de Back de um
+    // nivel e direcao PTZ ativa (soltar a seta para).
+    private final java.util.Map<Integer, String> tvFocusMemory =
+            new java.util.HashMap<Integer, String>();
+    private final java.util.List<Integer> tvBackStack =
+            new java.util.ArrayList<Integer>();
+    private boolean tvBackNavigating = false;
+    private int ptzActiveKey = 0;
+    private TextView tvLiveHint;
     private boolean fullscreenLandscape = true;
     private boolean controlPanelVisible = true;
     private Runnable ptzRenew;
@@ -149,6 +170,11 @@ public class MainActivity extends Activity {
     private final java.util.Map<Integer, Long> lastSeenAt =
             new java.util.concurrent.ConcurrentHashMap<Integer, Long>();
     private volatile boolean probing = false;
+    // Atualizacao via GitHub Releases (logo clicavel + 1x/dia).
+    private boolean updateChecking = false;
+    private long pendingUpdateDownloadId = -1;
+    private String pendingUpdateName = "";
+    private BroadcastReceiver updateReceiver;
     private long lastProbeAt = 0;
 
     // ---------- tema / paleta pastel ----------
@@ -194,9 +220,277 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) {}
     }
     private boolean isTv() {
+        // Variante NV-CAT TV: pacote .tv forca a interface de TV
+        // mesmo se a box nao declarar uiMode television.
+        if (getPackageName().endsWith(".tv")) return true;
         int ui = getResources().getConfiguration().uiMode & Configuration.UI_MODE_TYPE_MASK;
         return ui == Configuration.UI_MODE_TYPE_TELEVISION
                 || getResources().getDisplayMetrics().widthPixels > dp(900);
+    }
+    // TV 32": texto maior para leitura a distancia.
+    private float tvTextScale() { return isTv() ? 1.35f : 1f; }
+
+    // ---------- TV v0.2: seletor do controle ----------
+    // Zoom sutil animado (~1.06) + contorno cinza sombreado
+    // (halo cinza translucido + fio cinza), igual em nav,
+    // botoes, grade e cards. Substitui a borda azul grossa.
+    private int tvGray() { return Color.rgb(96, 104, 116); }
+    private android.graphics.drawable.Drawable tvFocusBg(int color, int radiusDp) {
+        GradientDrawable halo = rounded(Color.argb(72, 110, 118, 130), radiusDp);
+        GradientDrawable inner = rounded(color, radiusDp);
+        inner.setStroke(dp(2), tvGray());
+        android.graphics.drawable.LayerDrawable layers =
+                new android.graphics.drawable.LayerDrawable(
+                        new android.graphics.drawable.Drawable[]{halo, inner});
+        int inset = dp(3);
+        layers.setLayerInset(1, inset, inset, inset, inset);
+        return layers;
+    }
+    private android.graphics.drawable.StateListDrawable pillBg(int color) {
+        android.graphics.drawable.StateListDrawable states =
+                new android.graphics.drawable.StateListDrawable();
+        states.addState(new int[]{android.R.attr.state_pressed},
+                rounded(accent(), 999));
+        if (isTv()) {
+            states.addState(new int[]{android.R.attr.state_focused},
+                    tvFocusBg(color, 999));
+        } else {
+            GradientDrawable focusedBg = rounded(color, 999);
+            focusedBg.setStroke(dp(2), Color.rgb(56, 84, 124));
+            states.addState(new int[]{android.R.attr.state_focused}, focusedBg);
+        }
+        states.addState(new int[]{}, rounded(color, 999));
+        return states;
+    }
+    private void unclipParents(View v) {
+        android.view.ViewParent parent = v.getParent();
+        while (parent instanceof ViewGroup) {
+            ((ViewGroup) parent).setClipChildren(false);
+            ((ViewGroup) parent).setClipToPadding(false);
+            parent = parent.getParent();
+        }
+    }
+    // Seletor TV v0.3: efeito PURAMENTE visual. NUNCA
+    // bringToFront() aqui: num LinearLayout isso move o filho
+    // pro fim da fila e a nav/botoes trocavam de posicao
+    // (video de campo 13/12). Scale e transform (nao reflui),
+    // elevation so muda ordem de desenho, contorno e fundo.
+    // Nada de layoutParams/tamanho/ordem no foco.
+    private void animateTvFocus(final View v, boolean has, float scale) {
+        if (!isTv()) return;
+        if (has) unclipParents(v);
+        v.animate().cancel();
+        v.animate().scaleX(has ? scale : 1f).scaleY(has ? scale : 1f)
+                .setDuration(140).start();
+        v.setElevation(has ? dp(10) : 0);
+    }
+    // Sem animacao de layout em lugar nenhum na TV: foco nao
+    // pode disparar reflow/reordenacao animada dos irmaos.
+    private void killLayoutTransitions(View v) {
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            g.setLayoutTransition(null);
+            for (int i = 0; i < g.getChildCount(); i++)
+                killLayoutTransitions(g.getChildAt(i));
+        }
+    }
+    private void tvCardFocus(final View v, final int baseColor,
+                             final int radiusDp, final float scale) {
+        if (!isTv()) return;
+        v.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+            @Override public void onFocusChange(View view, boolean has) {
+                view.setBackground(has ? tvFocusBg(baseColor, radiusDp)
+                        : rounded(baseColor, radiusDp));
+                animateTvFocus(view, has, scale);
+            }
+        });
+    }
+    private String tvFocusKey(View v, int index) {
+        Object tag = v.getTag();
+        if (tag instanceof String && !((String) tag).isEmpty())
+            return "tag:" + tag;
+        CharSequence desc = v.getContentDescription();
+        if (desc != null && desc.length() > 0) return "desc:" + desc;
+        if (v instanceof TextView) {
+            CharSequence t = ((TextView) v).getText();
+            if (t != null && t.length() > 0) return "text:" + t;
+        }
+        return "idx:" + index + ":" + v.getClass().getSimpleName();
+    }
+    private void collectFocusables(View v, java.util.List<View> out) {
+        if (v == null || v.getVisibility() != View.VISIBLE) return;
+        if (v.isFocusable() && v.isEnabled()) out.add(v);
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++)
+                collectFocusables(g.getChildAt(i), out);
+        }
+    }
+    private void rememberTvFocus() {
+        if (!isTv() || screen < 0) return;
+        View f = getCurrentFocus();
+        if (f == null) return;
+        java.util.List<View> all = new ArrayList<View>();
+        View root = getWindow() == null ? null
+                : getWindow().getDecorView();
+        collectFocusables(root, all);
+        int idx = all.indexOf(f);
+        tvFocusMemory.put(screen, tvFocusKey(f, idx < 0 ? 0 : idx));
+    }
+    private View findByTvKey(View root, String key) {
+        if (key == null) return null;
+        java.util.List<View> all = new ArrayList<View>();
+        collectFocusables(root, all);
+        for (int i = 0; i < all.size(); i++)
+            if (key.equals(tvFocusKey(all.get(i), i))) return all.get(i);
+        return null;
+    }
+    private View findByTvTag(View root, String tag) {
+        return findByTvKey(root, "tag:" + tag);
+    }
+    private View findByTvTagPrefix(View root, String prefix) {
+        java.util.List<View> all = new ArrayList<View>();
+        collectFocusables(root, all);
+        for (View v : all) {
+            Object t = v.getTag();
+            if (t instanceof String && ((String) t).startsWith(prefix))
+                return v;
+        }
+        return null;
+    }
+    // Foco inicial de cada tela (TV): memoria da tela primeiro;
+    // senao o alvo primario; senao o primeiro focavel do conteudo
+    // (nunca a nav, salvo tela sem conteudo focavel).
+    private void restoreTvFocus(final View root, final int which) {
+        if (!isTv()) return;
+        root.post(new Runnable() {
+            @Override public void run() {
+                if (screen != which) return;
+                View target = findByTvKey(root, tvFocusMemory.get(which));
+                if (target == null) {
+                    if (which == 0) target = findByTvTag(root, "home_record");
+                    else if (which == 1)
+                        target = findByTvTagPrefix(root, "livecell_");
+                    else if (which == 2) {
+                        target = findByTvTag(root, "timeline_rec");
+                        if (target == null)
+                            target = findByTvTagPrefix(root, "rec_cam_");
+                    } else if (which == 3)
+                        target = findByTvTag(root,
+                                "theme_" + prefs().getInt("theme", 1));
+                    else if (which == 4)
+                        target = findByTvTagPrefix(root, "field_");
+                    else if (which == 6)
+                        target = findByTvTag(root, "timeline_pb");
+                    else if (which == 7)
+                        target = findByTvTag(root, "diag_self");
+                }
+                if (target == null) {
+                    java.util.List<View> all = new ArrayList<View>();
+                    collectFocusables(root, all);
+                    for (View v : all) {
+                        Object t = v.getTag();
+                        if (t instanceof String
+                                && ((String) t).startsWith("nav_")) continue;
+                        target = v;
+                        break;
+                    }
+                    if (target == null && !all.isEmpty()) target = all.get(0);
+                }
+                if (target != null) target.requestFocus();
+            }
+        });
+    }
+    // Ordem previsivel onde o espacial tropeca: nav em cadeia
+    // esquerda/direita (sem volta nas pontas), cima da nav volta
+    // ao ultimo item do conteudo, baixo do ultimo item cai na
+    // nav selecionada. Resto e espacial (grade, linhas, listas).
+    private void wireTvFocusOrder(View root) {
+        if (!isTv()) return;
+        java.util.List<View> all = new ArrayList<View>();
+        collectFocusables(root, all);
+        java.util.List<View> nav = new ArrayList<View>();
+        java.util.List<View> content = new ArrayList<View>();
+        for (View v : all) {
+            Object t = v.getTag();
+            if (t instanceof String && ((String) t).startsWith("nav_"))
+                nav.add(v);
+            else content.add(v);
+        }
+        for (int i = 0; i < nav.size(); i++) {
+            View item = nav.get(i);
+            if (item.getId() == View.NO_ID) item.setId(View.generateViewId());
+            item.setNextFocusLeftId(i > 0 ? nav.get(i - 1).getId()
+                    : item.getId());
+            item.setNextFocusRightId(i + 1 < nav.size()
+                    ? nav.get(i + 1).getId() : item.getId());
+            if (!content.isEmpty()) {
+                View last = content.get(content.size() - 1);
+                if (last.getId() == View.NO_ID)
+                    last.setId(View.generateViewId());
+                item.setNextFocusUpId(last.getId());
+            }
+        }
+        if (!nav.isEmpty() && !content.isEmpty()) {
+            View last = content.get(content.size() - 1);
+            View selected = nav.get(Math.min(navSelectedIndex(),
+                    nav.size() - 1));
+            if (selected.getId() == View.NO_ID)
+                selected.setId(View.generateViewId());
+            last.setNextFocusDownId(selected.getId());
+        }
+        // Reproducao: cima da timeline = tela cheia, baixo = zoom -;
+        // baixo do zoom = velocidade. Sem armadilha: cima sempre sai.
+        View tl = findByTvTag(root, "timeline_pb");
+        View fsBtn = findByTvTag(root, "pb_fs");
+        View zoomOut = findByTvTag(root, "pb_zoom_out");
+        View speed0 = findByTvTag(root, "pb_speed_0");
+        if (tl != null && fsBtn != null) {
+            if (fsBtn.getId() == View.NO_ID)
+                fsBtn.setId(View.generateViewId());
+            tl.setNextFocusUpId(fsBtn.getId());
+        }
+        if (tl != null) {
+            if (tl.getId() == View.NO_ID) tl.setId(View.generateViewId());
+            if (fsBtn != null) fsBtn.setNextFocusDownId(tl.getId());
+            View hide = findByTvTag(root, "pb_hide");
+            if (hide != null) hide.setNextFocusDownId(tl.getId());
+            View show = findByTvTag(root, "pb_show");
+            if (show != null) show.setNextFocusDownId(tl.getId());
+            if (zoomOut != null) zoomOut.setNextFocusUpId(tl.getId());
+            View zoomIn2 = findByTvTag(root, "pb_zoom_in");
+            if (zoomIn2 != null) zoomIn2.setNextFocusUpId(tl.getId());
+        }
+        if (tl != null && zoomOut != null) {
+            if (zoomOut.getId() == View.NO_ID)
+                zoomOut.setId(View.generateViewId());
+            tl.setNextFocusDownId(zoomOut.getId());
+            if (speed0 != null) {
+                if (speed0.getId() == View.NO_ID)
+                    speed0.setId(View.generateViewId());
+                zoomOut.setNextFocusDownId(speed0.getId());
+                View zoomIn = findByTvTag(root, "pb_zoom_in");
+                if (zoomIn != null) zoomIn.setNextFocusDownId(speed0.getId());
+            }
+        }
+    }
+    private long scrubStepMs(long windowDur, int repeatCount) {
+        long base = Math.max(10000, windowDur / 60);
+        long mult = repeatCount < 6 ? 1 : repeatCount < 14 ? 2
+                : repeatCount < 28 ? 4 : 8;
+        return base * mult;
+    }
+    private void stopPtz(boolean sendStop) {
+        if (ptzRenew != null) {
+            handler.removeCallbacks(ptzRenew);
+            ptzRenew = null;
+        }
+        ptzActiveKey = 0;
+        if (sendStop && liveChannel >= 0) {
+            int ch = liveChannel;
+            Onvif.ptzStop(chIp(ch), chOnvifPort(ch), chUser(ch),
+                    chPass(ch), ptzCallback());
+        }
     }
 
     // ---------- dados do canal ----------
@@ -239,7 +533,12 @@ public class MainActivity extends Activity {
             }
         }, "nvcat-galeria").start();
         startReachabilityProbe();
+        registerUpdateReceiver();
         showSplash();
+        // Verificacao silenciosa no maximo 1x/dia, depois do splash.
+        handler.postDelayed(new Runnable() {
+            @Override public void run() { maybeSilentUpdateCheck(); }
+        }, 4500);
     }
     private void requestNeededPermissions() {
         try {
@@ -259,9 +558,21 @@ public class MainActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        if (updateReceiver != null) {
+            try { unregisterReceiver(updateReceiver); } catch (Exception ignored) {}
+            updateReceiver = null;
+        }
         stopLivePlayers();
         handler.removeCallbacksAndMessages(null);
         super.onDestroy();
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        // Voltou da tela de permissao de instalacao com download
+        // pronto: abre o instalador.
+        if (pendingUpdateDownloadId > 0 && canInstallPackages())
+            launchUpdateInstaller(pendingUpdateDownloadId);
     }
 
     // ---------- splash v0.2 (tamanho aprovado) ----------
@@ -399,7 +710,12 @@ public class MainActivity extends Activity {
         LinearLayout outer = new LinearLayout(this);
         outer.setOrientation(LinearLayout.VERTICAL);
         outer.setGravity(Gravity.CENTER);
-        outer.setPadding(dp(18), dp(28), dp(18), dp(28));
+        if (isTv()) outer.setPadding(
+                Math.max(dp(48), dp(screenWidthDp() * 5 / 100)),
+                Math.max(dp(28), dp(screenHeightDp() * 5 / 100)),
+                Math.max(dp(48), dp(screenWidthDp() * 5 / 100)),
+                Math.max(dp(28), dp(screenHeightDp() * 5 / 100)));
+        else outer.setPadding(dp(18), dp(28), dp(18), dp(28));
         scroll.addView(outer, new ScrollView.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -409,7 +725,8 @@ public class MainActivity extends Activity {
 
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(28), dp(30), dp(28), dp(24));
+        if (isTv()) card.setPadding(dp(36), dp(18), dp(36), dp(14));
+        else card.setPadding(dp(28), dp(30), dp(28), dp(24));
         GradientDrawable cardBg = rounded(Color.rgb(244, 248, 252), 32);
         cardBg.setStroke(dp(1), Color.WHITE);
         card.setBackground(cardBg);
@@ -417,9 +734,29 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
-        if (isTv()) cardLp.width = dp(560);
+        if (isTv()) {
+            cardLp.width = dp(640);
+            // Altura travada na area segura 16:9: nunca vaza
+            // topo/baixo; conteudo rola dentro se precisar.
+            cardLp.height = dp(Math.max(300,
+                    screenHeightDp() * 90 / 100));
+        }
         cardLp.gravity = Gravity.CENTER_HORIZONTAL;
         outer.addView(card, cardLp);
+        // TV: miolo rolavel (logo/textos), botoes fixos embaixo
+        // do card, sempre visiveis.
+        LinearLayout cardBody = card;
+        if (isTv()) {
+            ScrollView inner = new ScrollView(this);
+            inner.setClipToPadding(false);
+            cardBody = new LinearLayout(this);
+            cardBody.setOrientation(LinearLayout.VERTICAL);
+            inner.addView(cardBody, new ScrollView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+            card.addView(inner, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        }
 
         String[] panel = ONBOARDING[index];
         boolean welcome = index == 0;
@@ -429,33 +766,36 @@ public class MainActivity extends Activity {
         logo.setImageResource(R.drawable.splash_black);
         logo.setAdjustViewBounds(true);
         logo.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        int logoW = welcome ? dp(150) : dp(92);
+        int logoW = isTv() ? dp(welcome ? 84 : 60)
+                : dp(welcome ? 150 : 92);
         int logoH = Math.round(logoW * 833f / 547f);
         LinearLayout.LayoutParams logoLp = new LinearLayout.LayoutParams(logoW, logoH);
         logoLp.gravity = Gravity.CENTER_HORIZONTAL;
-        card.addView(logo, logoLp);
+        cardBody.addView(logo, logoLp);
 
         TextView pill = onboardingPill(panel[0], Color.rgb(190, 216, 242));
         LinearLayout.LayoutParams pillLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
-        pillLp.topMargin = dp(22);
-        card.addView(pill, pillLp);
+        pillLp.topMargin = dp(isTv() ? 10 : 22);
+        cardBody.addView(pill, pillLp);
 
         TextView title = text(panel[1], 26, Color.rgb(17, 24, 39), true);
-        LinearLayout.LayoutParams titleLp = matchWrap(12);
-        card.addView(title, titleLp);
+        if (isTv()) title.setTextSize(24);
+        LinearLayout.LayoutParams titleLp = matchWrap(isTv() ? 8 : 12);
+        cardBody.addView(title, titleLp);
 
         TextView pill2 = onboardingPill(panel[2], Color.rgb(250, 227, 200));
         LinearLayout.LayoutParams pill2Lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         pill2Lp.topMargin = dp(10);
-        card.addView(pill2, pill2Lp);
+        cardBody.addView(pill2, pill2Lp);
 
         TextView body = text(panel[3], 16, Color.rgb(31, 41, 55), false);
+        if (isTv()) body.setTextSize(16);
         body.setLineSpacing(0, 1.18f);
-        card.addView(body, matchWrap(18));
+        cardBody.addView(body, matchWrap(isTv() ? 10 : 18));
 
         // Pontinhos de progresso (boas-vindas + paineis).
         LinearLayout dots = new LinearLayout(this);
@@ -470,14 +810,14 @@ public class MainActivity extends Activity {
             if (i > 0) dlp.leftMargin = dp(6);
             dots.addView(dot, dlp);
         }
-        LinearLayout.LayoutParams dotsLp = matchWrap(24);
+        LinearLayout.LayoutParams dotsLp = matchWrap(isTv() ? 12 : 24);
         card.addView(dots, dotsLp);
 
         if (welcome) {
             Button next = pillButton("Avançar", Color.rgb(17, 17, 17),
                     Color.WHITE);
-            next.setTextSize(16);
-            LinearLayout.LayoutParams nlp = matchWrap(18);
+            next.setTextSize(isTv() ? 17 : 16);
+            LinearLayout.LayoutParams nlp = matchWrap(isTv() ? 10 : 18);
             nlp.height = dp(56);
             card.addView(next, nlp);
             actionButton(next, Color.rgb(17, 17, 17), Color.WHITE,
@@ -492,10 +832,11 @@ public class MainActivity extends Activity {
             row.setOrientation(LinearLayout.HORIZONTAL);
             Button skip = pillButton("Pular Tutorial",
                     Color.rgb(220, 233, 245), Color.rgb(23, 32, 48));
-            skip.setTextSize(15);
+            skip.setTextSize(isTv() ? 16 : 15);
             Button next = pillButton(last ? "Começar" : "Avançar",
                     Color.rgb(17, 17, 17), Color.WHITE);
-            next.setTextSize(16);
+            next.setTag("onboarding_next");
+            next.setTextSize(isTv() ? 17 : 16);
             LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
                     0, dp(56), 1f);
             LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(
@@ -522,8 +863,10 @@ public class MainActivity extends Activity {
                 "Desenvolvido com dedicação por Christian Matos • NV-CAT",
                 12, Color.rgb(96, 112, 134), false);
         footer.setGravity(Gravity.CENTER);
-        card.addView(footer, matchWrap(16));
+        if (isTv()) footer.setTextSize(12);
+        card.addView(footer, matchWrap(isTv() ? 8 : 16));
 
+        if (isTv()) killLayoutTransitions(root);
         setContentView(root);
         DiagLog.log("Onboarding painel " + (index + 1) + "/"
                 + ONBOARDING.length);
@@ -532,7 +875,7 @@ public class MainActivity extends Activity {
     // ---------- componentes ----------
     private TextView text(String v, int sp, int color, boolean bold) {
         TextView t = new TextView(this);
-        t.setText(v); t.setTextSize(sp); t.setTextColor(color);
+        t.setText(v); t.setTextSize(sp * tvTextScale()); t.setTextColor(color);
         if (bold) t.setTypeface(Typeface.DEFAULT_BOLD);
         return t;
     }
@@ -603,18 +946,17 @@ public class MainActivity extends Activity {
     private Button pillButton(String label, int color, int textColor) {
         Button b = new IconButton(this);
         b.setGravity(Gravity.CENTER);
-        b.setText(label); b.setTextSize(15); b.setTextColor(textColor);
+        b.setText(label); b.setTextSize(15 * tvTextScale()); b.setTextColor(textColor);
         b.setAllCaps(false); b.setFocusable(true); b.setFocusableInTouchMode(false);
         b.setMinWidth(0); b.setMinimumWidth(0);
-        android.graphics.drawable.StateListDrawable states =
-                new android.graphics.drawable.StateListDrawable();
-        states.addState(new int[]{android.R.attr.state_pressed},
-                rounded(accent(), 999));
-        GradientDrawable focusedBg = rounded(color, 999);
-        focusedBg.setStroke(dp(2), Color.rgb(56, 84, 124));
-        states.addState(new int[]{android.R.attr.state_focused}, focusedBg);
-        states.addState(new int[]{}, rounded(color, 999));
-        b.setBackground(states);
+        b.setBackground(pillBg(color));
+        if (isTv()) {
+            b.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+                @Override public void onFocusChange(View v, boolean has) {
+                    animateTvFocus(v, has, 1.06f);
+                }
+            });
+        }
         b.setPadding(dp(16), dp(8), dp(16), dp(8));
         return b;
     }
@@ -660,13 +1002,15 @@ public class MainActivity extends Activity {
     }
     private void pressedStyle(Button b, boolean pressed, int normalColor, int normalText) {
         b.setPressed(pressed);
-        b.setBackground(rounded(pressed ? accent() : normalColor, 999));
+        b.setBackground(pressed ? rounded(accent(), 999)
+                : pillBg(normalColor));
         b.setTextColor(pressed ? Color.WHITE : normalText);
         if (b instanceof IconButton && ((IconButton) b).icon != null
                 && ((IconButton) b).tintedIcon)
             ((IconButton) b).icon.setTint(pressed ? Color.WHITE : normalText);
-        b.setScaleX(pressed ? 0.96f : 1f);
-        b.setScaleY(pressed ? 0.96f : 1f);
+        float baseScale = isTv() && b.hasFocus() ? 1.06f : 1f;
+        b.setScaleX(pressed ? baseScale * 0.96f : baseScale);
+        b.setScaleY(pressed ? baseScale * 0.96f : baseScale);
     }
     private Button feedbackButton(final Button b, final int normalColor, final int normalText) {
         b.setOnTouchListener(new View.OnTouchListener() {
@@ -715,7 +1059,7 @@ public class MainActivity extends Activity {
     }
     // Rotulo em uma linha so, sem quebrar palavra (nav, chips, tema).
     private Button oneLine(Button b, int sp) {
-        b.setTextSize(sp);
+        b.setTextSize(sp * tvTextScale());
         b.setSingleLine(true);
         b.setMaxLines(1);
         b.setEllipsize(TextUtils.TruncateAt.END);
@@ -756,6 +1100,23 @@ public class MainActivity extends Activity {
 
     // ---------- estrutura com nav pill preta ----------
     private void showScreen(int which) {
+        if (isTv()) {
+            rememberTvFocus();
+            if (screen == 5 && which != 5) stopPtz(true);
+            if (!tvBackNavigating && screen >= 0 && which != screen) {
+                boolean fromTop = screen >= 0 && screen <= 3;
+                boolean toTop = which >= 0 && which <= 3;
+                if (toTop) {
+                    // Troca de aba ou volta pra cima: pilha zera,
+                    // Back nao ressuscita tela de detalhe antiga.
+                    tvBackStack.clear();
+                } else if (fromTop || screen == 6 || screen == 7
+                        || screen == 4) {
+                    tvBackStack.add(screen);
+                }
+            }
+            tvBackNavigating = false;
+        }
         stopSegmentPlayer();
         stopLivePlayers();
         screen = which;
@@ -795,12 +1156,22 @@ public class MainActivity extends Activity {
         }
         ScrollView scroll = new ScrollView(this);
         scroll.setClipToPadding(false);
+        if (isTv()) {
+            // Seletor 1.06 nao pode ser cortado pelos pais.
+            root.setClipChildren(false);
+            scroll.setClipChildren(false);
+        }
         scroll.setFillViewport(pbFs);
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
-        int pad = isTv() ? dp(48) : dp(20);
+        // Overscan TV: 5% nas laterais (e topo), nav dentro da
+        // area segura embaixo.
+        int pad = isTv() ? Math.max(dp(48), dp(screenWidthDp() * 5 / 100)) : dp(20);
+        if (isTv()) content.setClipChildren(false);
         if (pbFs) content.setPadding(0, 0, 0, 0);
-        else content.setPadding(pad, dp(36), pad, dp(150));
+        else content.setPadding(pad, isTv()
+                ? Math.max(dp(40), dp(screenHeightDp() * 5 / 100))
+                : dp(36), pad, dp(150));
         scroll.addView(content);
         root.addView(scroll, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -812,14 +1183,20 @@ public class MainActivity extends Activity {
         else if (which == 6) buildPlayback(content);
         else if (which == 7) buildDiagnostics(content);
         if (!pbFs) root.addView(bottomNav(), navParams());
+        if (isTv()) killLayoutTransitions(root);
         setContentView(root);
+        if (isTv()) {
+            wireTvFocusOrder(root);
+            restoreTvFocus(root, which);
+        }
     }
 
     private FrameLayout.LayoutParams navParams() {
         FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(
                 isTv() ? dp(560) : ViewGroup.LayoutParams.MATCH_PARENT, dp(74));
         p.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
-        p.leftMargin = dp(18); p.rightMargin = dp(18); p.bottomMargin = dp(16);
+        p.leftMargin = dp(18); p.rightMargin = dp(18);
+        p.bottomMargin = isTv() ? Math.max(dp(24), dp(screenHeightDp() * 4 / 100)) : dp(16);
         return p;
     }
 
@@ -839,18 +1216,29 @@ public class MainActivity extends Activity {
                               boolean pressed, boolean focused) {
         int bg = pressed ? Color.rgb(56, 84, 124)
                 : (selected ? Color.rgb(28, 42, 62) : Color.TRANSPARENT);
-        GradientDrawable g = rounded(bg, 22);
-        if (focused && isTv()) g.setStroke(dp(2), Color.rgb(156, 195, 229));
-        item.setBackground(g);
-        item.setScaleX(pressed ? 0.94f : 1f);
-        item.setScaleY(pressed ? 0.94f : 1f);
+        if (focused && isTv()) {
+            item.setBackground(tvFocusBg(bg, 22));
+        } else {
+            item.setBackground(rounded(bg, 22));
+        }
+        if (!isTv()) {
+            item.setScaleX(pressed ? 0.94f : 1f);
+            item.setScaleY(pressed ? 0.94f : 1f);
+        }
+        // TV: escala e so do seletor (animateTvFocus); pintar
+        // nao mexe em transform, tamanho nem ordem.
         item.invalidate();
     }
     private LinearLayout bottomNav() {
         LinearLayout nav = new LinearLayout(this);
         nav.setOrientation(LinearLayout.HORIZONTAL);
         nav.setGravity(Gravity.CENTER);
-        nav.setPadding(dp(10), dp(6), dp(10), dp(6));
+        nav.setPadding(dp(14), dp(8), dp(14), dp(8));
+        // Seletor desenha por cima sem empurrar irmaos; ordem
+        // fixa Home/Ao Vivo/Gravacoes/Ajustes, nunca reordena.
+        nav.setClipChildren(false);
+        nav.setClipToPadding(false);
+        nav.setLayoutTransition(null);
         nav.setBackground(rounded(Color.BLACK, 999));
         String[] labels = {"Home", "Ao Vivo", "Gravações", "Ajustes"};
         int[] icons = {R.drawable.ic_nav_home, R.drawable.ic_nav_live,
@@ -872,14 +1260,16 @@ public class MainActivity extends Activity {
             item.setClickable(true);
             item.setContentDescription(labels[i]
                     + (selected ? ", selecionado" : ""));
+            item.setTag("nav_" + i);
             item.setPadding(dp(2), dp(4), dp(2), dp(2));
             items[i] = item;
             paintNavItem(item, selected, false, false);
             item.setOnFocusChangeListener(new View.OnFocusChangeListener() {
-                @Override public void onFocusChange(View v, boolean has) {
-                    // Foco so desenha borda na TV; no celular nao
-                    // pinta fundo (era o azul preso da v0.27/v0.28).
+                public void onFocusChange(View v, boolean has) {
+                    // TV: contorno cinza sombreado + zoom 1.06.
+                    // Celular: nao pinta fundo (azul preso v0.27/28).
                     paintNavItem(v, target == selectedIndex, false, has);
+                    animateTvFocus(v, has, 1.06f);
                 }
             });
             ImageView icon = new ImageView(this);
@@ -925,11 +1315,393 @@ public class MainActivity extends Activity {
             });
             nav.addView(item, new LinearLayout.LayoutParams(
                     0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
-            // Foco inicial so na TV (D-pad); no celular requestFocus
-            // deixava estado visual preso sem toque.
-            if (selected && isTv()) item.requestFocus();
+            // Foco inicial da tela e decidido em restoreTvFocus
+            // (memoria ou alvo primario), nao sempre a nav.
         }
         return nav;
+    }
+
+
+    // ---------- atualizacao (GitHub Releases) ----------
+    // Logo do cabecalho clicavel + verificacao silenciosa 1x/dia.
+    // Janela no estilo aprovado: card branco arredondado, logo,
+    // pilula versao/tamanho, caixa "O que ha de novo", botoes
+    // Atualizar mais tarde (cinza) / Atualizar agora (preto).
+    private static final String UPDATE_API =
+            "https://api.github.com/repos/thianmatos/NV-CAT/releases/latest";
+
+    private void maybeSilentUpdateCheck() {
+        if (isFinishing()) return;
+        if (!prefs().getBoolean("tutorial_visto", false)) return;
+        long last = prefs().getLong("update_last_check", 0);
+        if (System.currentTimeMillis() - last < 24L * 3600 * 1000) return;
+        checkForUpdate(false);
+    }
+
+    private int[] parseVersion(String v) {
+        if (v == null) return new int[]{0};
+        String t = v.trim();
+        if (t.startsWith("v") || t.startsWith("V")) t = t.substring(1);
+        int dash = t.indexOf('-');
+        if (dash >= 0) t = t.substring(0, dash);
+        String[] parts = t.split("\\.");
+        int[] out = new int[Math.max(1, parts.length)];
+        for (int i = 0; i < parts.length; i++) {
+            try { out[i] = Integer.parseInt(parts[i].replaceAll("[^0-9]", "")); }
+            catch (Exception e) { out[i] = 0; }
+        }
+        return out;
+    }
+    private int compareVersions(String a, String b) {
+        int[] va = parseVersion(a), vb = parseVersion(b);
+        int n = Math.max(va.length, vb.length);
+        for (int i = 0; i < n; i++) {
+            int x = i < va.length ? va[i] : 0;
+            int y = i < vb.length ? vb[i] : 0;
+            if (x != y) return x < y ? -1 : 1;
+        }
+        return 0;
+    }
+    private String formatSize(long bytes) {
+        if (bytes <= 0) return "";
+        if (bytes < 1024 * 1024)
+            return Math.max(1, Math.round(bytes / 1024f)) + " KB";
+        float mb = bytes / (1024f * 1024f);
+        if (mb < 10) return String.format(Locale.US, "%.1f MB", mb);
+        return Math.round(mb) + " MB";
+    }
+
+    private void checkForUpdate(final boolean manual) {
+        if (updateChecking) {
+            if (manual) toast("Verificando atualização…");
+            return;
+        }
+        updateChecking = true;
+        if (manual) toast("Verificando atualização…");
+        new Thread(new Runnable() {
+            @Override public void run() {
+                String tag = null, body = "", assetUrl = null, assetName = "";
+                long assetSize = 0;
+                String error = null;
+                try {
+                    HttpURLConnection c = (HttpURLConnection)
+                            new URL(UPDATE_API).openConnection();
+                    c.setConnectTimeout(8000);
+                    c.setReadTimeout(8000);
+                    c.setRequestProperty("Accept", "application/vnd.github+json");
+                    c.setRequestProperty("User-Agent", "NV-CAT/" + appVersion());
+                    int codeHttp = c.getResponseCode();
+                    if (codeHttp != 200) throw new Exception("HTTP " + codeHttp);
+                    BufferedReader r = new BufferedReader(new InputStreamReader(
+                            c.getInputStream(), "UTF-8"));
+                    StringBuilder sb = new StringBuilder();
+                    String line;
+                    while ((line = r.readLine()) != null) sb.append(line);
+                    r.close();
+                    org.json.JSONObject j = new org.json.JSONObject(sb.toString());
+                    tag = j.optString("tag_name", "");
+                    body = j.optString("body", "");
+                    org.json.JSONArray assets = j.optJSONArray("assets");
+                    String bestUrl = null, bestName = "";
+                    long bestSize = 0;
+                    int bestScore = -1;
+                    if (assets != null) {
+                        for (int i = 0; i < assets.length(); i++) {
+                            org.json.JSONObject a = assets.optJSONObject(i);
+                            if (a == null) continue;
+                            String name = a.optString("name", "");
+                            if (!name.toLowerCase(Locale.US).endsWith(".apk")) continue;
+                            String lower = name.toLowerCase(Locale.US);
+                            int score = 0;
+                            if (isTv()) { if (lower.contains("tv")) score += 2; }
+                            else if (!lower.contains("tv")
+                                    && !lower.contains("teste")) score += 2;
+                            if (score > bestScore) {
+                                bestScore = score;
+                                bestUrl = a.optString("browser_download_url", null);
+                                bestName = name;
+                                bestSize = a.optLong("size", 0);
+                            }
+                        }
+                    }
+                    assetUrl = bestUrl; assetName = bestName; assetSize = bestSize;
+                } catch (Exception e) {
+                    error = String.valueOf(e.getMessage());
+                }
+                prefs().edit().putLong("update_last_check",
+                        System.currentTimeMillis()).apply();
+                final String fTag = tag, fBody = body, fUrl = assetUrl,
+                        fName = assetName, fError = error;
+                final long fSize = assetSize;
+                handler.post(new Runnable() {
+                    @Override public void run() {
+                        updateChecking = false;
+                        if (isFinishing()) return;
+                        if (fError != null || fTag == null || fTag.isEmpty()) {
+                            DiagLog.log("Atualizacao: falha na verificacao: " + fError);
+                            if (manual)
+                                toast("Não foi possível verificar a atualização agora.");
+                            return;
+                        }
+                        String latest = fTag.startsWith("v")
+                                ? fTag.substring(1) : fTag;
+                        DiagLog.log("Atualizacao: instalada=" + appVersion()
+                                + " ultima=" + latest);
+                        if (compareVersions(latest, appVersion()) > 0
+                                && fUrl != null && !fUrl.isEmpty()) {
+                            showUpdateDialog(latest, fSize, fBody, fUrl, fName);
+                        } else if (manual) {
+                            toast("Você já está na versão mais recente");
+                        }
+                    }
+                });
+            }
+        }, "nvcat-update").start();
+    }
+
+    private List<String> releaseBullets(String body) {
+        List<String> out = new ArrayList<String>();
+        if (body != null) {
+            for (String raw : body.split("\n")) {
+                String t = raw.trim();
+                if (t.isEmpty() || t.startsWith("#") || t.startsWith("```")
+                        || t.startsWith("![")) continue;
+                t = t.replaceAll("^[-*•]\\s+", "");
+                t = t.replace("**", "").replace("`", "");
+                // Links markdown viram so o texto.
+                t = t.replaceAll("\\[([^\\]]+)\\]\\([^)]+\\)", "$1");
+                if (t.length() > 110) t = t.substring(0, 107) + "…";
+                if (!t.isEmpty()) out.add(t);
+                if (out.size() >= 6) break;
+            }
+        }
+        if (out.isEmpty()) out.add("Correções e melhorias gerais");
+        return out;
+    }
+
+    private void showUpdateDialog(final String version, long size,
+                                  String body, final String url,
+                                  final String assetName) {
+        final Dialog dialog = new Dialog(this);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        FrameLayout outer = new FrameLayout(this);
+        outer.setPadding(dp(18), dp(18), dp(18), dp(18));
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable cardBg = rounded(Color.WHITE, 28);
+        cardBg.setStroke(dp(1), Color.rgb(226, 232, 240));
+        card.setBackground(cardBg);
+        card.setPadding(dp(isTv() ? 40 : 26), dp(isTv() ? 22 : 28),
+                dp(isTv() ? 40 : 26), dp(isTv() ? 20 : 24));
+        if (isTv()) card.setElevation(dp(12));
+
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout inner = new LinearLayout(this);
+        inner.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(inner);
+
+        ImageView logo = new ImageView(this);
+        logo.setImageResource(R.drawable.splash_black);
+        logo.setAdjustViewBounds(true);
+        logo.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        int logoW = dp(isTv() ? 56 : 64);
+        int logoH = Math.round(logoW * 833f / 547f);
+        LinearLayout.LayoutParams logoLp =
+                new LinearLayout.LayoutParams(logoW, logoH);
+        logoLp.gravity = Gravity.CENTER_HORIZONTAL;
+        inner.addView(logo, logoLp);
+
+        TextView title = new TextView(this);
+        title.setText("Nova atualização disponível");
+        title.setTextSize(isTv() ? 26 : 23);
+        title.setTextColor(Color.rgb(17, 24, 39));
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams titleLp = matchWrap(isTv() ? 10 : 16);
+        inner.addView(title, titleLp);
+
+        TextView pill = new TextView(this);
+        String sizeText = formatSize(size);
+        pill.setText("v" + version + (sizeText.isEmpty() ? "" : " • " + sizeText));
+        pill.setTextSize(isTv() ? 15 : 14);
+        pill.setTextColor(Color.rgb(55, 48, 38));
+        pill.setBackground(rounded(Color.rgb(250, 238, 222), 999));
+        pill.setPadding(dp(16), dp(6), dp(16), dp(6));
+        LinearLayout.LayoutParams pillLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        pillLp.gravity = Gravity.CENTER_HORIZONTAL;
+        pillLp.topMargin = dp(isTv() ? 8 : 12);
+        inner.addView(pill, pillLp);
+
+        LinearLayout notes = new LinearLayout(this);
+        notes.setOrientation(LinearLayout.VERTICAL);
+        notes.setBackground(rounded(Color.rgb(241, 245, 249), 18));
+        notes.setPadding(dp(18), dp(14), dp(18), dp(14));
+        TextView notesTitle = new TextView(this);
+        notesTitle.setText("O que há de novo:");
+        notesTitle.setTextSize(isTv() ? 17 : 16);
+        notesTitle.setTextColor(Color.rgb(17, 24, 39));
+        notesTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        notes.addView(notesTitle);
+        for (String bullet : releaseBullets(body)) {
+            TextView b = new TextView(this);
+            b.setText("•  " + bullet);
+            b.setTextSize(isTv() ? 16 : 15);
+            b.setTextColor(Color.rgb(31, 41, 55));
+            LinearLayout.LayoutParams blp = matchWrap(6);
+            notes.addView(b, blp);
+        }
+        inner.addView(notes, matchWrap(isTv() ? 14 : 20));
+        card.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout buttons = new LinearLayout(this);
+        buttons.setOrientation(LinearLayout.HORIZONTAL);
+        final Button later = pillButton("Atualizar mais tarde",
+                Color.rgb(237, 242, 247), Color.rgb(17, 24, 39));
+        later.setTextSize(isTv() ? 17 : 15);
+        final Button now = pillButton("Atualizar agora",
+                Color.rgb(17, 17, 17), Color.WHITE);
+        now.setTextSize(isTv() ? 17 : 15);
+        LinearLayout.LayoutParams laterLp = new LinearLayout.LayoutParams(
+                0, dp(isTv() ? 56 : 52), 1f);
+        laterLp.rightMargin = dp(10);
+        buttons.addView(later, laterLp);
+        buttons.addView(now, new LinearLayout.LayoutParams(
+                0, dp(isTv() ? 56 : 52), 1f));
+        card.addView(buttons, matchWrap(isTv() ? 14 : 20));
+
+        later.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { dialog.dismiss(); }
+        });
+        now.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                dialog.dismiss();
+                startUpdateDownload(url, assetName);
+            }
+        });
+
+        int cardW = isTv()
+                ? Math.min(dp(680), dp(screenWidthDp() * 82 / 100))
+                : Math.min(dp(460), dp(screenWidthDp() - 36));
+        FrameLayout.LayoutParams cardLp =
+                new FrameLayout.LayoutParams(cardW,
+                        ViewGroup.LayoutParams.WRAP_CONTENT);
+        cardLp.gravity = Gravity.CENTER;
+        outer.addView(card, cardLp);
+        dialog.setContentView(outer);
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setBackgroundDrawable(
+                    new ColorDrawable(Color.TRANSPARENT));
+            dialog.getWindow().setLayout(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT);
+        }
+        dialog.show();
+        if (isTv()) later.requestFocus();
+    }
+
+    private boolean canInstallPackages() {
+        if (android.os.Build.VERSION.SDK_INT < 26) return true;
+        try { return getPackageManager().canRequestPackageInstalls(); }
+        catch (Exception e) { return false; }
+    }
+
+    private void startUpdateDownload(String url, String assetName) {
+        String name = (assetName == null || assetName.isEmpty())
+                ? "NV-CAT-atualizacao.apk" : assetName;
+        try {
+            DownloadManager dm = (DownloadManager)
+                    getSystemService(Context.DOWNLOAD_SERVICE);
+            DownloadManager.Request req =
+                    new DownloadManager.Request(Uri.parse(url));
+            req.setTitle("NV-CAT");
+            req.setDescription("Baixando atualização…");
+            req.setMimeType("application/vnd.android.package-archive");
+            req.setNotificationVisibility(
+                    DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+            req.setDestinationInExternalPublicDir(
+                    Environment.DIRECTORY_DOWNLOADS, name);
+            pendingUpdateName = name;
+            pendingUpdateDownloadId = dm.enqueue(req);
+            DiagLog.log("Atualizacao: download iniciado id="
+                    + pendingUpdateDownloadId + " arquivo=" + name);
+            toast("Baixando atualização…");
+            if (!canInstallPackages()) requestInstallPermission();
+        } catch (Exception e) {
+            DiagLog.log("Atualizacao: download falhou: " + e);
+            toast("Não foi possível baixar a atualização.");
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+            } catch (Exception ignored) {}
+        }
+    }
+
+    private void requestInstallPermission() {
+        try {
+            toast("Permita instalar apps pelo NV-CAT para concluir a atualização.");
+            Intent i = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:" + getPackageName()));
+            startActivity(i);
+        } catch (Exception e) {
+            DiagLog.log("Atualizacao: permissao instalacao: " + e);
+        }
+    }
+
+    private void registerUpdateReceiver() {
+        updateReceiver = new BroadcastReceiver() {
+            @Override public void onReceive(Context ctx, Intent intent) {
+                long id = intent.getLongExtra(
+                        DownloadManager.EXTRA_DOWNLOAD_ID, -1);
+                if (id != pendingUpdateDownloadId) return;
+                DiagLog.log("Atualizacao: download concluido id=" + id);
+                if (canInstallPackages()) launchUpdateInstaller(id);
+                else requestInstallPermission();
+            }
+        };
+        try {
+            registerReceiver(updateReceiver, new IntentFilter(
+                    DownloadManager.ACTION_DOWNLOAD_COMPLETE));
+        } catch (Exception e) {
+            DiagLog.log("Atualizacao: receiver: " + e);
+        }
+    }
+
+    private void launchUpdateInstaller(long downloadId) {
+        try {
+            DownloadManager dm = (DownloadManager)
+                    getSystemService(Context.DOWNLOAD_SERVICE);
+            DownloadManager.Query q = new DownloadManager.Query();
+            q.setFilterById(downloadId);
+            Cursor cur = dm.query(q);
+            Uri uri = null;
+            int status = -1;
+            if (cur != null) {
+                if (cur.moveToFirst()) {
+                    status = cur.getInt(cur.getColumnIndex(
+                            DownloadManager.COLUMN_STATUS));
+                }
+                cur.close();
+            }
+            if (status != DownloadManager.STATUS_SUCCESSFUL) return;
+            uri = dm.getUriForDownloadedFile(downloadId);
+            if (uri == null) {
+                toast("Download concluído na pasta Downloads: "
+                        + pendingUpdateName);
+                return;
+            }
+            Intent i = new Intent(Intent.ACTION_VIEW);
+            i.setDataAndType(uri, "application/vnd.android.package-archive");
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    | Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+            pendingUpdateDownloadId = -1;
+        } catch (Exception e) {
+            DiagLog.log("Atualizacao: instalador: " + e);
+            toast("Download concluído na pasta Downloads: " + pendingUpdateName);
+        }
     }
 
     private void header(LinearLayout content, String title, String subtitle) {
@@ -939,6 +1711,23 @@ public class MainActivity extends Activity {
         ImageView logo = new ImageView(this);
         logo.setImageResource(isDark() ? R.drawable.splash_white : R.drawable.splash_black);
         logo.setAdjustViewBounds(true);
+        // Logo clicavel: verifica atualizacao no GitHub.
+        logo.setClickable(true);
+        logo.setFocusable(true);
+        logo.setFocusableInTouchMode(false);
+        logo.setContentDescription("Verificar atualizações");
+        logo.setTag("logo_update");
+        logo.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { checkForUpdate(true); }
+        });
+        if (isTv()) {
+            logo.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+                @Override public void onFocusChange(View v, boolean has) {
+                    v.setBackground(has ? tvFocusBg(Color.TRANSPARENT, 14) : null);
+                    animateTvFocus(v, has, 1.08f);
+                }
+            });
+        }
         row.addView(logo, new LinearLayout.LayoutParams(dp(34), dp(52)));
         LinearLayout texts = new LinearLayout(this);
         texts.setOrientation(LinearLayout.VERTICAL);
@@ -1031,6 +1820,7 @@ public class MainActivity extends Activity {
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setPadding(0, dp(12), 0, 0);
         recordToggle = oneLine(pillButton("Ligar gravação", softPink(), fg()), 15);
+        recordToggle.setTag("home_record");
         setBtnIcon(recordToggle, R.drawable.ic_record, fg());
         recordToggle.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
@@ -1082,6 +1872,7 @@ public class MainActivity extends Activity {
         }
         for (final int ch : channels) content.addView(channelCard(ch), matchWrap(12));
         Button add = oneLine(pillButton("+ Adicionar câmera", Color.BLACK, Color.WHITE), 15);
+        add.setTag("home_add");
         add.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 for (int i = 0; i < CamRecorder.MAX_CHANNELS; i++) {
@@ -1094,6 +1885,7 @@ public class MainActivity extends Activity {
         ap.height = dp(54);
         content.addView(add, ap);
         Button diagBtn = oneLine(pillButton("Diagnóstico", Color.rgb(220,235,248), Color.rgb(36,54,77)), 16);
+        diagBtn.setTag("home_diag");
         setBtnIconColor(diagBtn, R.drawable.ic_diag);
         diagBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { showScreen(7); }
@@ -1189,7 +1981,7 @@ public class MainActivity extends Activity {
         if (recordToggle == null) return;
         boolean rec = recordingDesired();
         recordToggle.setText(rec ? "\u25cf Gravando" : "Ligar gravação");
-        recordToggle.setBackground(rounded(rec ? accent() : softPink(), 999));
+        recordToggle.setBackground(pillBg(rec ? accent() : softPink()));
         recordToggle.setTextColor(rec ? Color.WHITE : fg());
         setBtnIcon(recordToggle, R.drawable.ic_record, rec ? Color.WHITE : fg());
     }
@@ -1242,10 +2034,12 @@ public class MainActivity extends Activity {
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setPadding(0, dp(10), 0, 0);
         Button live = oneLine(pillButton("Ao vivo", softBlue(), fg()), 14);
+        live.setTag("home_live_" + ch);
         live.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { openFullscreen(ch); }
         });
         Button edit = oneLine(pillButton("Editar", softPeach(), fg()), 14);
+        edit.setTag("home_edit_" + ch);
         edit.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { editChannel = ch; showScreen(4); }
         });
@@ -1334,7 +2128,7 @@ public class MainActivity extends Activity {
                 }
             }, 500);
             frame.addView(player, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(isTv() ? 240 : 150)));
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(isTv() ? Math.max(240, screenHeightDp() * 34 / 100) : 150)));
             TextView label = text(" " + chName(ch) + " ", 13, Color.WHITE, true);
             label.setSingleLine(true);
             label.setEllipsize(TextUtils.TruncateAt.END);
@@ -1357,6 +2151,10 @@ public class MainActivity extends Activity {
             cell.addView(frame);
             cell.setFocusable(true);
             cell.setFocusableInTouchMode(false);
+            cell.setTag("livecell_" + ch);
+            cell.setContentDescription("Ao vivo " + chName(ch)
+                    + ", canal " + (ch + 1));
+            tvCardFocus(cell, card(), 26, 1.06f);
             cell.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) { openFullscreen(ch); }
             });
@@ -1439,6 +2237,11 @@ public class MainActivity extends Activity {
     private TextView fsTimestampLand;
 
     private void openFullscreen(final int ch) {
+        if (isTv()) {
+            rememberTvFocus();
+            stopPtz(true);
+            if (screen != 5 && screen >= 0) tvBackStack.add(screen);
+        }
         stopLivePlayers();
         fullscreenPlayer = null;
         screen = 5;
@@ -1448,7 +2251,9 @@ public class MainActivity extends Activity {
                 ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
         Onvif.ptzPrewarm(chIp(ch), chOnvifPort(ch), chUser(ch), chPass(ch));
         liveChannel = ch;
-        ptzModeTv = false;
+        // TV: sem painel, as setas ja sao PTZ ao abrir; OK
+        // liga/desliga. Celular: modo PTZ comeca desligado.
+        ptzModeTv = isTv();
         buildFullscreen(ch);
     }
 
@@ -1506,7 +2311,8 @@ public class MainActivity extends Activity {
             ((ViewGroup) player.getParent()).removeView(player);
         }
         final LiveView fPlayer = player;
-        if (land) buildFullscreenLandscape(ch, fPlayer);
+        if (isTv()) buildFullscreenTv(ch, fPlayer);
+        else if (land) buildFullscreenLandscape(ch, fPlayer);
         else buildFullscreenPortrait(ch, fPlayer);
         // Relogio do carimbo + estado do player, 1x por segundo.
         handler.postDelayed(new Runnable() {
@@ -1670,6 +2476,83 @@ public class MainActivity extends Activity {
         });
         row.addView(rotate);
         return row;
+    }
+
+    // TV v0.2 tela cheia ao vivo: painel de controle e modo
+    // vertical MORREM aqui. So video + nome/carimbo + status +
+    // dica, dentro do overscan de 5%. PTZ nas setas do controle
+    // (soltar para), OK liga/desliga o PTZ, Back volta um nivel.
+    // Nenhum controle focavel alem da raiz: sem armadilha de foco.
+    private void buildFullscreenTv(final int ch, final LiveView player) {
+        final FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(Color.BLACK);
+        systemBars(Color.BLACK, false);
+        root.setFocusable(true);
+        root.setFocusableInTouchMode(false);
+        root.setTag("live_fs");
+        root.setContentDescription("Tela cheia " + chName(ch)
+                + ". Setas movem a câmera, OK liga ou desliga o PTZ, "
+                + "Back volta.");
+        root.addView(player, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        player.setOnClickListener(null);
+        player.setClickable(false);
+        int safeX = Math.max(dp(32), dp(screenWidthDp() * 5 / 100));
+        int safeY = Math.max(dp(24), dp(screenHeightDp() * 5 / 100));
+        LinearLayout names = new LinearLayout(this);
+        names.setOrientation(LinearLayout.VERTICAL);
+        names.setBackground(rounded(Color.argb(150, 0, 0, 0), 18));
+        names.setPadding(dp(16), dp(8), dp(16), dp(8));
+        TextView title = text(chName(ch) + "  ·  canal " + (ch + 1),
+                16, Color.WHITE, true);
+        title.setSingleLine(true);
+        title.setEllipsize(TextUtils.TruncateAt.END);
+        names.addView(title);
+        fsTimestampLand = text(fsNow(), 12,
+                Color.argb(220, 255, 255, 255), false);
+        fsTimestampLand.setSingleLine(true);
+        fsTimestamp = null;
+        names.addView(fsTimestampLand);
+        FrameLayout.LayoutParams npp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        npp.gravity = Gravity.TOP | Gravity.START;
+        npp.leftMargin = safeX; npp.topMargin = safeY;
+        root.addView(names, npp);
+        statusLine = text(player.state, 13, Color.WHITE, false);
+        statusLine.setSingleLine(true);
+        statusLine.setEllipsize(TextUtils.TruncateAt.END);
+        statusLine.setMaxWidth(dp(Math.max(240,
+                screenWidthDp() * 55 / 100)));
+        statusLine.setBackground(rounded(Color.argb(150, 0, 0, 0), 999));
+        statusLine.setPadding(dp(14), dp(6), dp(14), dp(6));
+        FrameLayout.LayoutParams stp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        stp.gravity = Gravity.BOTTOM | Gravity.START;
+        stp.leftMargin = safeX; stp.bottomMargin = safeY;
+        root.addView(statusLine, stp);
+        tvLiveHint = text(ptzModeTv
+                ? "PTZ ligado · setas movem · solte para parar · OK desliga · Back volta"
+                : "PTZ desligado · OK liga o PTZ · Back volta",
+                13, Color.WHITE, true);
+        tvLiveHint.setSingleLine(true);
+        tvLiveHint.setEllipsize(TextUtils.TruncateAt.END);
+        tvLiveHint.setBackground(rounded(Color.argb(150, 0, 0, 0), 999));
+        tvLiveHint.setPadding(dp(14), dp(6), dp(14), dp(6));
+        FrameLayout.LayoutParams hp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        hp.gravity = Gravity.BOTTOM | Gravity.END;
+        hp.rightMargin = safeX; hp.bottomMargin = safeY;
+        root.addView(tvLiveHint, hp);
+        setContentView(root);
+        root.post(new Runnable() {
+            @Override public void run() { root.requestFocus(); }
+        });
+        DiagLog.log("TV tela cheia canal " + (ch + 1)
+                + ": sem painel, PTZ nas setas, Back volta.");
     }
 
     private void buildFullscreenPortrait(final int ch, final LiveView player) {
@@ -2111,19 +2994,186 @@ public class MainActivity extends Activity {
         }
     }
 
-    // D-pad na reproducao (v0.30): com a linha do tempo focada,
-    // esquerda/direita navega pelo relogio (busca com debounce) e
-    // OK pausa/reproduz. Fora dela, o foco anda normal (velocidade,
-    // voltar, tela cheia).
+    private void startPtzArrow(int ch, int keyCode) {
+        float pan = 0, tilt = 0;
+        if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT) pan = -1f;
+        else if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) pan = 1f;
+        else if (keyCode == KeyEvent.KEYCODE_DPAD_UP) tilt = 1f;
+        else if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN) tilt = -1f;
+        else return;
+        if (ptzActiveKey == keyCode && ptzRenew != null) return;
+        if (ptzRenew != null) handler.removeCallbacks(ptzRenew);
+        ptzActiveKey = keyCode;
+        final float fPan = pan, fTilt = tilt;
+        final int fCh = ch;
+        ptzRenew = new Runnable() {
+            @Override public void run() {
+                Onvif.ptzMove(chIp(fCh), chOnvifPort(fCh), chUser(fCh),
+                        chPass(fCh), fPan, fTilt, 0f, ptzCallback());
+                handler.postDelayed(this, 700);
+            }
+        };
+        ptzRenew.run();
+    }
+    private void zapLiveChannel(int dir) {
+        java.util.List<Integer> channels = configuredChannels();
+        if (channels.size() < 2 || liveChannel < 0) return;
+        int idx = channels.indexOf(liveChannel);
+        if (idx < 0) idx = 0;
+        int next = channels.get((idx + dir + channels.size())
+                % channels.size());
+        DiagLog.log("TV zap canal " + (liveChannel + 1)
+                + " -> " + (next + 1));
+        openFullscreen(next);
+    }
+    private boolean tvTimelineFocused() {
+        View f = getCurrentFocus();
+        return isTv() && f != null
+                && ((screen == 6 && f == pbTimeline)
+                        || (screen == 2 && f == timelineWidget));
+    }
+
+    private void jumpSegment(int dir) {
+        if (playbackList.isEmpty() || playbackIndex < 0) return;
+        int next = playbackIndex + dir;
+        if (next < 0 || next >= playbackList.size()) {
+            toast(dir > 0 ? "Último segmento." : "Primeiro segmento.");
+            return;
+        }
+        playbackIndex = next;
+        playbackPath = playbackList.get(next).getAbsolutePath();
+        playbackStartOffsetMs = 0;
+        DiagLog.log("TV media " + (dir > 0 ? "next" : "prev")
+                + " segmento " + (next + 1) + "/" + playbackList.size());
+        showScreen(6);
+    }
+    private boolean tvBackOneLevel() {
+        if (!tvBackStack.isEmpty()) {
+            int dest = tvBackStack.remove(tvBackStack.size() - 1);
+            tvBackNavigating = true;
+            showScreen(dest);
+            return true;
+        }
+        return false;
+    }
+
+    // TV v0.2 teclas do controle + D-pad reproducao (v0.30):
+    // timeline focada desliza nas setas (segurar acelera), OK
+    // pausa; VOL +/- so vira zoom da linha do tempo com ela
+    // focada (fora disso volume normal, sem interceptar);
+    // midia play/pause/FF/RW/next/prev na reproducao; ao vivo
+    // setas PTZ, OK liga/desliga, canal zap.
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
+        int kc = event.getKeyCode();
+        boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
+        if (isTv() && (kc == KeyEvent.KEYCODE_VOLUME_UP
+                || kc == KeyEvent.KEYCODE_VOLUME_DOWN)
+                && tvTimelineFocused()) {
+            if (down) {
+                TimelineView tl = screen == 6 ? pbTimeline
+                        : timelineWidget;
+                if (tl != null) {
+                    tl.zoomStep(kc == KeyEvent.KEYCODE_VOLUME_UP
+                            ? 1 : -1);
+                    DiagLog.log("TV VOL "
+                            + (kc == KeyEvent.KEYCODE_VOLUME_UP
+                                    ? "+" : "-")
+                            + " zoom da linha do tempo -> "
+                            + TimelineMath.zoomLabel(tl.getWindowDur()));
+                }
+            }
+            return true;
+        }
+        if (isTv() && screen == 5 && liveChannel >= 0) {
+            if (kc == KeyEvent.KEYCODE_DPAD_LEFT
+                    || kc == KeyEvent.KEYCODE_DPAD_RIGHT
+                    || kc == KeyEvent.KEYCODE_DPAD_UP
+                    || kc == KeyEvent.KEYCODE_DPAD_DOWN) {
+                if (down && ptzModeTv)
+                    startPtzArrow(liveChannel, kc);
+                else if (!down && kc == ptzActiveKey)
+                    stopPtz(true);
+                return true;
+            }
+            if (down && event.getRepeatCount() == 0
+                    && (kc == KeyEvent.KEYCODE_DPAD_CENTER
+                            || kc == KeyEvent.KEYCODE_ENTER)) {
+                ptzModeTv = !ptzModeTv;
+                if (!ptzModeTv) stopPtz(true);
+                if (tvLiveHint != null) tvLiveHint.setText(ptzModeTv
+                        ? "PTZ ligado · setas movem · solte para parar · OK desliga · Back volta"
+                        : "PTZ desligado · OK liga o PTZ · Back volta");
+                DiagLog.log("TV PTZ " + (ptzModeTv ? "ligado" : "desligado")
+                        + " pelo OK.");
+                return true;
+            }
+            if (down && event.getRepeatCount() == 0
+                    && (kc == KeyEvent.KEYCODE_CHANNEL_UP
+                            || kc == KeyEvent.KEYCODE_MEDIA_NEXT)) {
+                zapLiveChannel(1);
+                return true;
+            }
+            if (down && event.getRepeatCount() == 0
+                    && (kc == KeyEvent.KEYCODE_CHANNEL_DOWN
+                            || kc == KeyEvent.KEYCODE_MEDIA_PREVIOUS)) {
+                zapLiveChannel(-1);
+                return true;
+            }
+        }
+        if (isTv() && screen == 6 && down) {
+            if (kc == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+                    || kc == KeyEvent.KEYCODE_HEADSETHOOK) {
+                if (event.getRepeatCount() == 0
+                        && pbTogglePause != null) pbTogglePause.run();
+                return true;
+            }
+            if (kc == KeyEvent.KEYCODE_MEDIA_PLAY) {
+                if (event.getRepeatCount() == 0 && pbTogglePause != null
+                        && (segmentPlayer == null
+                                || segmentPlayer.isPaused()))
+                    pbTogglePause.run();
+                return true;
+            }
+            if (kc == KeyEvent.KEYCODE_MEDIA_PAUSE) {
+                if (event.getRepeatCount() == 0 && pbTogglePause != null
+                        && segmentPlayer != null
+                        && !segmentPlayer.isPaused())
+                    pbTogglePause.run();
+                return true;
+            }
+            if ((kc == KeyEvent.KEYCODE_MEDIA_FAST_FORWARD
+                    || kc == KeyEvent.KEYCODE_MEDIA_REWIND)
+                    && pbTimeline != null) {
+                long mult = event.getRepeatCount() < 6 ? 1
+                        : event.getRepeatCount() < 14 ? 2
+                        : event.getRepeatCount() < 28 ? 4 : 8;
+                pbTimeline.scrubBy((kc
+                        == KeyEvent.KEYCODE_MEDIA_FAST_FORWARD
+                        ? 30000L : -30000L) * mult);
+                if (pbScrubCommit != null) {
+                    handler.removeCallbacks(pbScrubCommit);
+                    handler.postDelayed(pbScrubCommit, 700);
+                }
+                return true;
+            }
+            if (kc == KeyEvent.KEYCODE_MEDIA_NEXT
+                    && event.getRepeatCount() == 0) {
+                jumpSegment(1);
+                return true;
+            }
+            if (kc == KeyEvent.KEYCODE_MEDIA_PREVIOUS
+                    && event.getRepeatCount() == 0) {
+                jumpSegment(-1);
+                return true;
+            }
+        }
         if (screen == 6 && pbTimeline != null
-                && getCurrentFocus() == pbTimeline
-                && event.getAction() == KeyEvent.ACTION_DOWN) {
-            int kc = event.getKeyCode();
+                && getCurrentFocus() == pbTimeline && down) {
             if (kc == KeyEvent.KEYCODE_DPAD_LEFT
                     || kc == KeyEvent.KEYCODE_DPAD_RIGHT) {
-                long step = Math.max(10000, pbTimeline.getWindowDur() / 60);
+                long step = scrubStepMs(pbTimeline.getWindowDur(),
+                        event.getRepeatCount());
                 pbTimeline.scrubBy(kc == KeyEvent.KEYCODE_DPAD_LEFT
                         ? -step : step);
                 if (pbScrubCommit != null) {
@@ -2132,17 +3182,57 @@ public class MainActivity extends Activity {
                 }
                 return true;
             }
-            if (kc == KeyEvent.KEYCODE_DPAD_CENTER
-                    || kc == KeyEvent.KEYCODE_ENTER) {
+            if ((kc == KeyEvent.KEYCODE_DPAD_CENTER
+                    || kc == KeyEvent.KEYCODE_ENTER)
+                    && event.getRepeatCount() == 0) {
                 if (pbTogglePause != null) pbTogglePause.run();
                 return true;
             }
         }
-        return super.dispatchKeyEvent(event);
+        boolean handled = super.dispatchKeyEvent(event);
+        if (isTv() && down && (kc == KeyEvent.KEYCODE_DPAD_LEFT
+                || kc == KeyEvent.KEYCODE_DPAD_RIGHT
+                || kc == KeyEvent.KEYCODE_DPAD_UP
+                || kc == KeyEvent.KEYCODE_DPAD_DOWN)) {
+            handler.post(new Runnable() {
+                @Override public void run() {
+                    View f = getCurrentFocus();
+                    Object t = f == null ? null : f.getTag();
+                    if (t instanceof String
+                            && ((String) t).startsWith("dialog_")) return;
+                    rememberTvFocus();
+                }
+            });
+        }
+        return handled;
     }
 
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if (keyCode == KeyEvent.KEYCODE_BACK && isTv()) {
+            if (event.getRepeatCount() > 0) return true;
+            // Back recua UM nivel, nunca sequestrado: tela cheia
+            // reproducao sai do fullscreen, ao vivo volta pra
+            // grade/origem, detalhe volta pra origem, aba volta
+            // pra Home, Home sai do app.
+            if (screen == -1) {
+                tvBackStack.clear();
+                tvBackNavigating = true;
+                showScreen(onboardingReturn);
+                return true;
+            }
+            if (screen == 6 && playbackFullscreen) {
+                togglePlaybackFullscreen();
+                return true;
+            }
+            if (screen == 5) stopPtz(true);
+            if (tvBackOneLevel()) return true;
+            if (screen == 6) { showScreen(2); return true; }
+            if (screen == 5) { showScreen(1); return true; }
+            if (screen >= 1 && screen <= 3) { showScreen(0); return true; }
+            if (screen == 4 || screen == 7) { showScreen(0); return true; }
+            return super.onKeyDown(keyCode, event);
+        }
         if (screen == 6 && keyCode == KeyEvent.KEYCODE_BACK) {
             if (playbackFullscreen) {
                 togglePlaybackFullscreen();
@@ -2154,35 +3244,27 @@ public class MainActivity extends Activity {
         if (screen == 5 && liveChannel >= 0) {
             int ch = liveChannel;
             if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER) {
-                ptzModeTv = !ptzModeTv;
-                toast(ptzModeTv ? "Modo PTZ ligado (setas movem)" : "Modo PTZ desligado");
+                if (event.getRepeatCount() == 0) {
+                    ptzModeTv = !ptzModeTv;
+                    if (!ptzModeTv) stopPtz(true);
+                    toast(ptzModeTv ? "Modo PTZ ligado (setas movem)" : "Modo PTZ desligado");
+                }
                 return true;
             }
-            if (ptzModeTv) {
-                float pan = 0, tilt = 0;
-                if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT) pan = -1f;
-                else if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) pan = 1f;
-                else if (keyCode == KeyEvent.KEYCODE_DPAD_UP) tilt = 1f;
-                else if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN) tilt = -1f;
-                if (pan != 0 || tilt != 0) {
-                    if (event.getRepeatCount() == 0) {
-                        buzz();
-                        if (ptzRenew != null) handler.removeCallbacks(ptzRenew);
-                        final float fPan = pan, fTilt = tilt;
-                        ptzRenew = new Runnable() {
-                            @Override public void run() {
-                                Onvif.ptzMove(chIp(ch), chOnvifPort(ch), chUser(ch), chPass(ch),
-                                        fPan, fTilt, 0f, ptzCallback());
-                                handler.postDelayed(this, 700);
-                            }
-                        };
-                        ptzRenew.run();
-                    }
-                    return true;
-                }
+            if (ptzModeTv && (keyCode == KeyEvent.KEYCODE_DPAD_LEFT
+                    || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT
+                    || keyCode == KeyEvent.KEYCODE_DPAD_UP
+                    || keyCode == KeyEvent.KEYCODE_DPAD_DOWN)) {
+                if (event.getRepeatCount() == 0) buzz();
+                startPtzArrow(ch, keyCode);
+                return true;
             }
             if (keyCode == KeyEvent.KEYCODE_BACK) {
-                if (ptzModeTv) { ptzModeTv = false; return true; }
+                if (ptzModeTv) {
+                    ptzModeTv = false;
+                    stopPtz(true);
+                    return true;
+                }
                 showScreen(1);
                 return true;
             }
@@ -2196,14 +3278,13 @@ public class MainActivity extends Activity {
 
     @Override
     public boolean onKeyUp(int keyCode, KeyEvent event) {
-        if (screen == 5 && liveChannel >= 0 && ptzModeTv
+        if (screen == 5 && liveChannel >= 0
+                && keyCode == ptzActiveKey
                 && (keyCode == KeyEvent.KEYCODE_DPAD_LEFT
                 || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT
                 || keyCode == KeyEvent.KEYCODE_DPAD_UP
                 || keyCode == KeyEvent.KEYCODE_DPAD_DOWN)) {
-            int ch = liveChannel;
-            if (ptzRenew != null) { handler.removeCallbacks(ptzRenew); ptzRenew = null; }
-            Onvif.ptzStop(chIp(ch), chOnvifPort(ch), chUser(ch), chPass(ch), ptzCallback());
+            stopPtz(true);
             return true;
         }
         return super.onKeyUp(keyCode, event);
@@ -2215,9 +3296,21 @@ public class MainActivity extends Activity {
         EditText e = new EditText(this);
         e.setText(value);
         e.setTextColor(fg());
-        e.setTextSize(16);
+        e.setTextSize(16 * tvTextScale());
         e.setSingleLine(true);
-        e.setBackground(rounded(isDark() ? Color.rgb(36, 50, 76) : Color.rgb(240, 246, 252), 16));
+        final int fieldBg = isDark() ? Color.rgb(36, 50, 76)
+                : Color.rgb(240, 246, 252);
+        e.setBackground(rounded(fieldBg, 16));
+        e.setTag("field_" + label);
+        if (isTv()) {
+            e.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+                @Override public void onFocusChange(View v, boolean has) {
+                    v.setBackground(has ? tvFocusBg(fieldBg, 16)
+                            : rounded(fieldBg, 16));
+                    animateTvFocus(v, has, 1.02f);
+                }
+            });
+        }
         e.setPadding(dp(14), dp(10), dp(14), dp(10));
         if (password) e.setInputType(InputType.TYPE_CLASS_TEXT
                 | InputType.TYPE_TEXT_VARIATION_PASSWORD);
@@ -2353,7 +3446,7 @@ public class MainActivity extends Activity {
         Button recordToggle = pillButton(chRecord(ch)
                 ? "Gravação deste canal: LIGADA (toque para desligar)"
                 : "Gravação deste canal: desligada (toque para ligar)", softGreen(), fg());
-        recordToggle.setTextSize(13);
+        recordToggle.setTextSize(13 * tvTextScale());
         recordToggle.setGravity(Gravity.CENTER);
         recordToggle.setMaxLines(2);
         recordToggle.setOnClickListener(new View.OnClickListener() {
@@ -2717,10 +3810,12 @@ public class MainActivity extends Activity {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         Button cancel = oneLine(pillButton("Cancelar", softBlue(), fg()), 15);
+        cancel.setTag("dialog_cancel");
         cancel.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { dialog.dismiss(); }
         });
         Button confirm = oneLine(pillButton(confirmLabel, accent(), Color.WHITE), 15);
+        confirm.setTag("dialog_confirm");
         setBtnIcon(confirm, R.drawable.ic_trash, Color.WHITE);
         confirm.setContentDescription(confirmLabel);
         confirm.setOnClickListener(new View.OnClickListener() {
@@ -2741,10 +3836,17 @@ public class MainActivity extends Activity {
             w.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(
                     Color.TRANSPARENT));
             int width = Math.min(getResources().getDisplayMetrics().widthPixels
-                    - dp(40), dp(520));
+                    - (isTv() ? dp(screenWidthDp() * 10 / 100) : dp(40)),
+                    dp(isTv() ? 680 : 520));
             w.setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT);
         } catch (Exception ignored) {}
         dialog.show();
+        if (isTv()) {
+            // Inicial seguro no controle: Cancelar, nao Apagar.
+            cancel.post(new Runnable() {
+                @Override public void run() { cancel.requestFocus(); }
+            });
+        }
     }
     private void confirmDeleteRecording(final File f, final int channel) {
         if (isInProgress(f)) {
@@ -2959,12 +4061,13 @@ public class MainActivity extends Activity {
             int txColor = selected ? Color.WHITE : fg();
             Button option = pillButton(chName(ch) + " · canal " + (ch + 1)
                     + "\n" + recordingSelectorState(ch), bgColor, txColor);
-            option.setTextSize(14);
+            option.setTextSize(14 * tvTextScale());
             option.setMinWidth(dp(150));
             option.setMaxWidth(dp(isTv() ? 340 : 280));
             option.setMaxLines(2);
             option.setEllipsize(TextUtils.TruncateAt.END);
             option.setPadding(dp(18), dp(8), dp(18), dp(8));
+            option.setTag("rec_cam_" + ch);
             option.setContentDescription("Gravações de " + chName(ch)
                     + ", canal " + (ch + 1) + ", " + recordingSelectorState(ch)
                     + (selected ? ", selecionada" : ""));
@@ -3005,6 +4108,8 @@ public class MainActivity extends Activity {
                 13, muted(), false));
         storageCard.setFocusable(true);
         storageCard.setFocusableInTouchMode(false);
+        storageCard.setTag("rec_storage");
+        tvCardFocus(storageCard, softBlue(), 26, 1.03f);
         storageCard.setContentDescription("Onde grava: "
                 + NvrService.storageLabel(this)
                 + ". Toque para ajustar o armazenamento.");
@@ -3069,6 +4174,7 @@ public class MainActivity extends Activity {
         Button all = oneLine(pillButton("Todos", selectedDay.isEmpty() ? Color.BLACK : softBlue(),
                 selectedDay.isEmpty() ? Color.WHITE : fg()), 14);
         all.setPadding(dp(20), dp(8), dp(20), dp(8));
+        all.setTag("rec_day_all");
         all.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 prefs().edit().putString("rec_day", "").apply();
@@ -3080,6 +4186,7 @@ public class MainActivity extends Activity {
             Button chip = oneLine(pillButton(d, d.equals(selectedDay) ? Color.BLACK : softBlue(),
                     d.equals(selectedDay) ? Color.WHITE : fg()), 14);
             chip.setPadding(dp(16), dp(8), dp(16), dp(8));
+            chip.setTag("rec_day_" + d);
             chip.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
                     prefs().edit().putString("rec_day", d).apply();
@@ -3146,6 +4253,7 @@ public class MainActivity extends Activity {
                     isDark() ? softPink() : Color.rgb(252, 232, 230),
                     Color.rgb(211, 47, 47)), 14);
             setBtnIcon(deleteAll, R.drawable.ic_trash, Color.rgb(211, 47, 47));
+            deleteAll.setTag("rec_delete_all");
             deleteAll.setContentDescription("Apagar gravações de "
                     + chName(selectedChannel)
                     + (selectedDay.isEmpty() ? ", todos os dias"
@@ -3206,6 +4314,7 @@ public class MainActivity extends Activity {
             setBtnIconCenter(trash, R.drawable.ic_trash,
                     Color.rgb(211, 47, 47));
             trash.setPadding(0, 0, 0, 0);
+            trash.setTag("rec_trash_" + f.getName());
             trash.setContentDescription("Apagar gravação de "
                     + chName(selectedChannel) + " de "
                     + fmt.format(new Date(recModified(f))));
@@ -3224,6 +4333,11 @@ public class MainActivity extends Activity {
             box.addView(cardRow);
             box.setFocusable(true);
             box.setFocusableInTouchMode(false);
+            box.setTag("rec_" + f.getName());
+            box.setContentDescription("Gravação de "
+                    + chName(selectedChannel) + " de "
+                    + fmt.format(new Date(recModified(f))));
+            tvCardFocus(box, card(), 26, 1.03f);
             box.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
                     playbackFullscreen = false;
@@ -3313,6 +4427,8 @@ public class MainActivity extends Activity {
         head.addView(tlPlayheadLabel);
         daysBox.addView(head, matchWrap(14));
         timelineWidget = new TimelineView(this);
+        timelineWidget.setTag("timeline_rec");
+        timelineWidget.setTvSelector(isTv());
         timelineWidget.setColors(
                 isDark() ? Color.rgb(36, 50, 76) : Color.rgb(226, 238, 250),
                 isDark() ? Color.rgb(96, 165, 250) : Color.rgb(37, 99, 235),
@@ -3346,6 +4462,7 @@ public class MainActivity extends Activity {
         zoomRow.setOrientation(LinearLayout.HORIZONTAL);
         zoomRow.setGravity(Gravity.CENTER_VERTICAL);
         Button zoomOut = oneLine(pillButton("−", softBlue(), fg()), 16);
+        zoomOut.setTag("rec_zoom_out");
         zoomOut.setContentDescription("Afastar a linha do tempo");
         zoomOut.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { widget.zoomStep(-1); }
@@ -3353,6 +4470,7 @@ public class MainActivity extends Activity {
         tlZoomLabel = text(TimelineMath.zoomLabel(tlWindowDur), 14, fg(), true);
         tlZoomLabel.setGravity(Gravity.CENTER);
         Button zoomIn = oneLine(pillButton("+", softBlue(), fg()), 16);
+        zoomIn.setTag("rec_zoom_in");
         zoomIn.setContentDescription("Aproximar a linha do tempo");
         zoomIn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { widget.zoomStep(1); }
@@ -3375,7 +4493,9 @@ public class MainActivity extends Activity {
         daysBox.addView(zoomRow, matchWrap(4));
         // Dica em linha propria: na mesma linha do zoom/Agora ela
         // espremia na vertical na borda direita (foto 13/12).
-        TextView hint = text("Arraste pelo relógio · solte para assistir · pinça dá zoom",
+        TextView hint = text(isTv()
+                ? "Setas deslizam pelo relógio · segure acelera · OK assiste · VOL +/- zoom da linha do tempo"
+                : "Arraste pelo relógio · solte para assistir · pinça dá zoom",
                 12, muted(), false);
         daysBox.addView(hint, matchWrap(2));
     }
@@ -3796,18 +4916,18 @@ public class MainActivity extends Activity {
             pbClipButton.setCompoundDrawables(null, null, null, null);
             pbClipButton.setEnabled(false);
             pbClipButton.setText("Exportando trecho…");
-            pbClipButton.setBackground(rounded(softBlue(), 999));
+            pbClipButton.setBackground(pillBg(softBlue()));
             pbClipButton.setTextColor(fg());
         } else if (clipCapturing) {
             pbClipButton.setCompoundDrawables(null, null, null, null);
             pbClipButton.setEnabled(true);
-            pbClipButton.setBackground(rounded(accent(), 999));
+            pbClipButton.setBackground(pillBg(accent()));
             pbClipButton.setTextColor(Color.WHITE);
             // texto com duracao e atualizado pelo ticker
         } else {
             pbClipButton.setEnabled(true);
             pbClipButton.setText("Gravar trecho");
-            pbClipButton.setBackground(rounded(softPink(), 999));
+            pbClipButton.setBackground(pillBg(softPink()));
             pbClipButton.setTextColor(Color.rgb(211, 47, 47));
             setBtnIcon(pbClipButton, R.drawable.ic_record,
                     Color.rgb(211, 47, 47));
@@ -3910,6 +5030,7 @@ public class MainActivity extends Activity {
         setBtnIconCenter(fsBtn, fs ? R.drawable.ic_fullscreen_exit
                 : R.drawable.ic_fullscreen, Color.WHITE);
         fsBtn.setContentDescription(fs ? "Sair da tela cheia" : "Tela cheia");
+        fsBtn.setTag("pb_fs");
         FrameLayout.LayoutParams fsParams = new FrameLayout.LayoutParams(dp(48), dp(48));
         fsParams.gravity = Gravity.TOP | Gravity.RIGHT;
         fsParams.rightMargin = dp(12); fsParams.topMargin = dp(12);
@@ -3952,8 +5073,11 @@ public class MainActivity extends Activity {
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT);
             cbParams.gravity = Gravity.BOTTOM;
-            cbParams.leftMargin = dp(12); cbParams.rightMargin = dp(12);
-            cbParams.bottomMargin = dp(10);
+            int safeX = isTv() ? Math.max(dp(32),
+                    dp(screenWidthDp() * 5 / 100)) : dp(12);
+            cbParams.leftMargin = safeX; cbParams.rightMargin = safeX;
+            cbParams.bottomMargin = isTv() ? Math.max(dp(24),
+                    dp(screenHeightDp() * 5 / 100)) : dp(10);
             videoFrame.addView(controlsBox, cbParams);
         } else {
             content.addView(status, matchWrap(10));
@@ -3987,6 +5111,8 @@ public class MainActivity extends Activity {
         controlsBox.addView(head);
         final TimelineView widget = new TimelineView(this);
         pbTimeline = widget;
+        widget.setTag("timeline_pb");
+        widget.setTvSelector(isTv());
         widget.setColors(
                 fs ? Color.argb(90, 120, 150, 190)
                         : (isDark() ? Color.rgb(36, 50, 76)
@@ -4029,18 +5155,20 @@ public class MainActivity extends Activity {
             }
         };
         controlsBox.addView(widget, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(72)));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(isTv() ? 96 : 72)));
         LinearLayout zoomRow = new LinearLayout(this);
         zoomRow.setOrientation(LinearLayout.HORIZONTAL);
         zoomRow.setGravity(Gravity.CENTER_VERTICAL);
         Button zoomOut = oneLine(pillButton("−",
                 fs ? Color.rgb(52, 84, 128) : softBlue(), strongColor), 16);
         zoomOut.setContentDescription("Afastar a linha do tempo");
+        zoomOut.setTag("pb_zoom_out");
         zoomOut.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { widget.zoomStep(-1); }
         });
         Button zoomIn = oneLine(pillButton("+",
                 fs ? Color.rgb(52, 84, 128) : softBlue(), strongColor), 16);
+        zoomIn.setTag("pb_zoom_in");
         zoomIn.setContentDescription("Aproximar a linha do tempo");
         zoomIn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { widget.zoomStep(1); }
@@ -4065,7 +5193,9 @@ public class MainActivity extends Activity {
             zoomRow.addView(nowBtn, np);
         }
         controlsBox.addView(zoomRow);
-        TextView hint = text("Toque no vídeo pausa · arraste pelo relógio · pinça dá zoom",
+        TextView hint = text(isTv()
+                ? "OK pausa · setas deslizam · segure acelera · VOL +/- zoom da linha do tempo"
+                : "Toque no vídeo pausa · arraste pelo relógio · pinça dá zoom",
                 12, labelColor, false);
         controlsBox.addView(hint, matchWrap(2));
 
@@ -4084,6 +5214,7 @@ public class MainActivity extends Activity {
                     playbackSpeed == sp ? Color.BLACK : speedOffBg,
                     playbackSpeed == sp ? Color.WHITE : speedOffFg), 13);
             sb.setPadding(dp(2), dp(8), dp(2), dp(8));
+            sb.setTag("pb_speed_" + i);
             speedBtns[i] = sb;
             sb.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
@@ -4091,17 +5222,8 @@ public class MainActivity extends Activity {
                     if (segmentPlayer != null) segmentPlayer.setSpeed(sp);
                     for (int j = 0; j < speedBtns.length; j++) {
                         boolean sel = speedValues[j] == sp;
-                        android.graphics.drawable.StateListDrawable st =
-                                new android.graphics.drawable.StateListDrawable();
-                        st.addState(new int[]{android.R.attr.state_pressed},
-                                rounded(accent(), 999));
-                        GradientDrawable foc = rounded(
-                                sel ? Color.BLACK : speedOffBg, 999);
-                        foc.setStroke(dp(2), Color.rgb(56, 84, 124));
-                        st.addState(new int[]{android.R.attr.state_focused}, foc);
-                        st.addState(new int[]{}, rounded(
-                                sel ? Color.BLACK : speedOffBg, 999));
-                        speedBtns[j].setBackground(st);
+                        speedBtns[j].setBackground(pillBg(
+                                sel ? Color.BLACK : speedOffBg));
                         speedBtns[j].setTextColor(sel ? Color.WHITE : speedOffFg);
                     }
                 }
@@ -4117,10 +5239,12 @@ public class MainActivity extends Activity {
         final Button clipBtn = oneLine(pillButton("Gravar trecho",
                 softPink(), Color.rgb(211, 47, 47)), 14);
         clipBtn.setContentDescription("Gravar trecho a partir deste momento");
+        clipBtn.setTag("pb_clip");
         pbClipButton = clipBtn;
         final Button shareBtn = oneLine(pillButton("Compartilhar trecho",
                 fs ? Color.rgb(52, 84, 128) : softBlue(), strongColor), 14);
         shareBtn.setContentDescription("Compartilhar o último trecho exportado");
+        shareBtn.setTag("pb_share");
         pbShareButton = shareBtn;
         clipBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
@@ -4178,6 +5302,7 @@ public class MainActivity extends Activity {
             final Button hideBtn = oneLine(pillButton("Ocultar",
                     Color.argb(140, 0, 0, 0), Color.WHITE), 13);
             hideBtn.setContentDescription("Ocultar painel");
+            hideBtn.setTag("pb_hide");
             FrameLayout.LayoutParams hbParams = new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, dp(40));
             hbParams.gravity = Gravity.TOP | Gravity.RIGHT;
@@ -4186,6 +5311,7 @@ public class MainActivity extends Activity {
             final Button showBtn = oneLine(pillButton("Controles",
                     Color.argb(140, 0, 0, 0), Color.WHITE), 13);
             showBtn.setContentDescription("Mostrar controles");
+            showBtn.setTag("pb_show");
             FrameLayout.LayoutParams sbParams = new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, dp(40));
             sbParams.gravity = Gravity.TOP | Gravity.RIGHT;
@@ -4207,6 +5333,11 @@ public class MainActivity extends Activity {
                     pbPanelVisible = false;
                     applyPanelVis.run();
                     DiagLog.log("Playback tela cheia: painel ocultado.");
+                    if (isTv()) showBtn.post(new Runnable() {
+                        @Override public void run() {
+                            showBtn.requestFocus();
+                        }
+                    });
                 }
             });
             showBtn.setOnClickListener(new View.OnClickListener() {
@@ -4214,19 +5345,24 @@ public class MainActivity extends Activity {
                     pbPanelVisible = true;
                     applyPanelVis.run();
                     DiagLog.log("Playback tela cheia: painel exibido.");
+                    if (isTv()) widget.post(new Runnable() {
+                        @Override public void run() {
+                            widget.requestFocus();
+                        }
+                    });
                 }
             });
             applyPanelVis.run();
         }
         if (!fs) {
             Button back = oneLine(pillButton("Voltar às gravações", softBlue(), fg()), 14);
+            back.setTag("pb_back");
             setBtnIcon(back, R.drawable.ic_back, fg());
             back.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) { showScreen(2); }
             });
             content.addView(back, matchWrap(14));
         }
-        if (isTv()) widget.requestFocus();
 
         // Playhead/relogio acompanham a reproducao; faixas crescem
         // com o "gravando agora" sem perder zoom nem posicao.
@@ -4465,6 +5601,7 @@ public class MainActivity extends Activity {
             Button b = oneLine(pillButton(names[i], mode == i ? Color.BLACK : softBlue(),
                     mode == i ? Color.WHITE : fg()), 14);
             b.setPadding(dp(4), dp(8), dp(4), dp(8));
+            b.setTag("theme_" + i);
             b.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
                     prefs().edit().putInt("theme", m).apply();
@@ -4482,6 +5619,7 @@ public class MainActivity extends Activity {
         content.addView(storageBox, matchWrap(14));
         buildStoragePicker(storageBox);
         Button diagBtn2 = oneLine(pillButton("Diagnóstico", Color.rgb(220,235,248), Color.rgb(36,54,77)), 16);
+        diagBtn2.setTag("settings_diag");
         setBtnIconColor(diagBtn2, R.drawable.ic_diag);
         diagBtn2.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { showScreen(7); }
@@ -4489,6 +5627,7 @@ public class MainActivity extends Activity {
         content.addView(diagBtn2, matchWrap(14));
         Button tutorialBtn = oneLine(pillButton("Rever tutorial",
                 softPink(), fg()), 16);
+        tutorialBtn.setTag("settings_tutorial");
         tutorialBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { showOnboarding(0, 3); }
         });
@@ -4529,8 +5668,9 @@ public class MainActivity extends Activity {
                     + "\n" + PublicStorage.ROOT_PATH,
                     pubSelected ? Color.BLACK : softGreen(),
                     pubSelected ? Color.WHITE : fg());
+            pub.setTag("storage_public");
             pub.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL);
-            pub.setTextSize(14);
+            pub.setTextSize(14 * tvTextScale());
             pub.setMaxLines(3);
             pub.setEllipsize(TextUtils.TruncateAt.END);
             pub.setOnClickListener(new View.OnClickListener() {
@@ -4559,8 +5699,9 @@ public class MainActivity extends Activity {
                     + "\n" + shortPath(v.recordingsDir().getAbsolutePath());
             Button option = pillButton(label, selected ? Color.BLACK : softBlue(),
                     selected ? Color.WHITE : fg());
+            option.setTag("storage_" + v.base.getAbsolutePath());
             option.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL);
-            option.setTextSize(14);
+            option.setTextSize(14 * tvTextScale());
             option.setMaxLines(3);
             option.setEllipsize(TextUtils.TruncateAt.END);
             option.setOnClickListener(new View.OnClickListener() {
@@ -4578,8 +5719,9 @@ public class MainActivity extends Activity {
             Button none = pillButton("Removível (microSD/pendrive/HD)\n"
                     + "Nenhum conectado agora — conecte e toque em Atualizar lista.",
                     softPink(), fg());
+            none.setTag("storage_none");
             none.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL);
-            none.setTextSize(14);
+            none.setTextSize(14 * tvTextScale());
             none.setMaxLines(2);
             none.setEllipsize(TextUtils.TruncateAt.END);
             none.setOnClickListener(new View.OnClickListener() {
@@ -4601,8 +5743,9 @@ public class MainActivity extends Activity {
                 + NvrService.formatBytes(totalAll) + " somando tudo",
                 allSelected ? Color.BLACK : softGreen(),
                 allSelected ? Color.WHITE : fg());
+        all.setTag("storage_all");
         all.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL);
-        all.setTextSize(14);
+        all.setTextSize(14 * tvTextScale());
         all.setMaxLines(3);
         all.setEllipsize(TextUtils.TruncateAt.END);
         all.setOnClickListener(new View.OnClickListener() {
@@ -4647,6 +5790,7 @@ public class MainActivity extends Activity {
         final EditText probeIp = field(box, "IP para sondar (manual)",
                 configuredChannels().isEmpty() ? "" : chIp(configuredChannels().get(0)), false);
         Button self = oneLine(pillButton("Autoteste completo", Color.BLACK, Color.WHITE), 14);
+        self.setTag("diag_self");
         setBtnIcon(self, R.drawable.ic_play, Color.WHITE);
         self.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {

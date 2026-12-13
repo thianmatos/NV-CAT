@@ -14,7 +14,7 @@ javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$AJAR" -d "$OUT/classe
 "$BT/d8" --lib "$AJAR" --min-api 23 --output "$OUT/dex" $(find "$OUT/classes" -name '*.class')
 (cd "$OUT/dex" && zip -q "$OUT/app-unsigned.apk" classes.dex)
 "$BT/zipalign" -f 4 "$OUT/app-unsigned.apk" "$OUT/app-aligned.apk"
-"$BT/apksigner" sign --ks "${KS:?defina KS com o caminho do keystore}" --ks-pass "pass:${KS_PASS:?defina KS_PASS}" --key-pass "pass:${KS_PASS}" --out "$HOME/workspace/your_files/NV-CAT v0.44.apk" "$OUT/app-aligned.apk"
-"$BT/apksigner" verify "$HOME/workspace/your_files/NV-CAT v0.44.apk"
-"$BT/aapt2" dump badging "$HOME/workspace/your_files/NV-CAT v0.44.apk" | head -8
-ls -lh "$HOME/workspace/your_files/NV-CAT v0.44.apk"
+"$BT/apksigner" sign --ks "${KS:?defina KS com o caminho do keystore}" --ks-pass "pass:${KS_PASS:?defina KS_PASS}" --key-pass "pass:${KS_PASS}" --out "$HOME/workspace/your_files/NV-CAT v0.46.apk" "$OUT/app-aligned.apk"
+"$BT/apksigner" verify "$HOME/workspace/your_files/NV-CAT v0.46.apk"
+"$BT/aapt2" dump badging "$HOME/workspace/your_files/NV-CAT v0.46.apk" | head -8
+ls -lh "$HOME/workspace/your_files/NV-CAT v0.46.apk"
