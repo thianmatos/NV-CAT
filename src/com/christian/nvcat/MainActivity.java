@@ -2652,7 +2652,7 @@ public class MainActivity extends Activity {
         // Simbolos como icone vetorial centrado (o texto -/+ era
         // espremido pelo padding do botao e quebrava na horizontal).
         int zSize = fsLandscape() && !isTv() ? 40 : 44;
-        Button minus = ptzHoldButton(ch, "", 0f, 0f, -0.85f, btnColor);
+        Button minus = ptzHoldButton(ch, "", 0f, 0f, -1f, btnColor);
         minus.setContentDescription("Zoom menos");
         minus.setPadding(0, 0, 0, 0);
         minus.setMinWidth(0); minus.setMinimumWidth(0);
@@ -2669,7 +2669,7 @@ public class MainActivity extends Activity {
         // distancia do centro da pill, nas duas orientacoes.
         label.setLayoutParams(new LinearLayout.LayoutParams(dp(64), dp(zSize)));
         row.addView(label);
-        Button plus = ptzHoldButton(ch, "", 0f, 0f, 0.85f, btnColor);
+        Button plus = ptzHoldButton(ch, "", 0f, 0f, 1f, btnColor);
         plus.setContentDescription("Zoom mais");
         plus.setPadding(0, 0, 0, 0);
         plus.setMinWidth(0); plus.setMinimumWidth(0);
@@ -3189,7 +3189,7 @@ public class MainActivity extends Activity {
                         @Override public void run() {
                             Onvif.ptzMove(chIp(ch), chOnvifPort(ch), chUser(ch), chPass(ch),
                                     pan, tilt, zoom, ptzCallback());
-                            handler.postDelayed(this, 700);
+                            handler.postDelayed(this, 4000);
                         }
                     };
                     ptzRenew = renew;
@@ -3270,7 +3270,7 @@ public class MainActivity extends Activity {
             @Override public void run() {
                 Onvif.ptzMove(chIp(fCh), chOnvifPort(fCh), chUser(fCh),
                         chPass(fCh), fPan, fTilt, 0f, ptzCallback());
-                handler.postDelayed(this, 700);
+                handler.postDelayed(this, 4000);
             }
         };
         ptzRenew.run();

@@ -341,7 +341,7 @@ public class Onvif {
                         + "</tptz:ProfileToken><tptz:Velocity>"
                         + "<tt:PanTilt x=\"" + fmt(cmd.pan) + "\" y=\"" + fmt(cmd.tilt) + "\"/>"
                         + "<tt:Zoom x=\"" + fmt(cmd.zoom) + "\"/></tptz:Velocity>"
-                        + "<tptz:Timeout>PT2S</tptz:Timeout></tptz:ContinuousMove>";
+                        + "<tptz:Timeout>PT6S</tptz:Timeout></tptz:ContinuousMove>";
             } else {
                 body = "<tptz:Stop><tptz:ProfileToken>" + profileToken
                         + "</tptz:ProfileToken><tptz:PanTilt>true</tptz:PanTilt>"
@@ -349,15 +349,16 @@ public class Onvif {
             }
             String resp;
             try {
-                resp = ptzSoapFresh(ptzUrl, cmd.user, cmd.pass, body);
+                resp = ptzSoapFast(ptzUrl, cmd.user, cmd.pass, body, cmd.kind == 2);
             } catch (Exception first) {
                 // EOF/timeout: conexao nova apos respiro curto e
                 // repete o comando atual uma unica vez.
                 DiagLog.log("PTZ " + (cmd.kind == 2 ? "stop" : "move")
                         + " falhou (" + first + "); repetindo em "
                         + "conexao nova.");
-                try { Thread.sleep(200); } catch (Exception ignored) {}
-                resp = ptzSoapFresh(ptzUrl, cmd.user, cmd.pass, body);
+                closePtzSocket();
+                try { Thread.sleep(50); } catch (Exception ignored) {}
+                resp = ptzSoapFast(ptzUrl, cmd.user, cmd.pass, body, cmd.kind == 2);
             }
             long took = System.currentTimeMillis() - started;
             long queued = started - cmd.queuedAt;
@@ -368,7 +369,7 @@ public class Onvif {
                 closePtzSocket();
             }
             if (cmd.kind == 2 || ptzSent == 1 || ptzSent % 20 == 0 || fault) {
-                DiagLog.log("PTZ " + (cmd.kind == 2 ? "stop" : "move")
+                DiagLog.log("PTZ " + (cmd.kind == 2 ? "stop" : "move pan=" + fmt(cmd.pan) + " tilt=" + fmt(cmd.tilt) + " zoom=" + fmt(cmd.zoom))
                         + " latencia=" + took + "ms fila=" + queued
                         + "ms enviados=" + ptzSent
                         + " coalescidos=" + ptzCoalesced
@@ -428,6 +429,33 @@ public class Onvif {
         ptzIn = new BufferedInputStream(ptzSocket.getInputStream());
         ptzOut = ptzSocket.getOutputStream();
         ptzSocketKey = key;
+    }
+
+    // v0.52 PTZ rapido: velocidade maxima (1.0), timeout longo
+    // (PT6S) e renovacao so a cada 4s na UI. Renovar a cada
+    // 700ms reiniciava a rampa de aceleracao da camera e o
+    // movimento nunca chegava na velocidade cheia. Conexao
+    // keep-alive reusada durante o gesto; fecha apos Stop
+    // (socket ocioso era morto pela camera entre gestos).
+    private static String ptzSoapFast(String url, String user, String pass,
+                                      String body, boolean closeAfter) throws Exception {
+        openPtzSocket(url);
+        java.net.URL u = new java.net.URL(url);
+        int port = u.getPort() < 0 ? 80 : u.getPort();
+        byte[] payload = soapEnvelope(user, pass, body).getBytes("UTF-8");
+        String path = u.getPath() == null || u.getPath().isEmpty() ? "/" : u.getPath();
+        String head = "POST " + path + " HTTP/1.1\r\nHost: " + u.getHost() + ":" + port
+                + "\r\nContent-Type: application/soap+xml; charset=utf-8"
+                + "\r\nContent-Length: " + payload.length
+                + "\r\nConnection: " + (closeAfter ? "close" : "keep-alive") + "\r\n\r\n";
+        ptzOut.write(head.getBytes("UTF-8"));
+        ptzOut.write(payload);
+        ptzOut.flush();
+        String resp = readHttpResponse(ptzIn);
+        if (resp == null || resp.trim().isEmpty())
+            throw new java.io.EOFException("resposta PTZ vazia");
+        if (closeAfter) closePtzSocket();
+        return resp;
     }
 
     // v0.41: um socket novo por comando PTZ, fechado no fim
