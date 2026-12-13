@@ -47,6 +47,11 @@ public class SegmentPlayer {
     // fragmentos novos; quando fecha, termina e o auto-avanco
     // da tela entra no proximo segmento.
     private volatile boolean followGrow = false;
+    // v0.51: camera antiga (sem quadro-chave) manual no Editar.
+    // O caminho legado tambem liga sozinho quando o segmento
+    // H.264 nao tem IDR de verdade. Cameras normais (H.265 com
+    // IDR) nunca entram aqui.
+    private volatile boolean legacyManual = false;
     private Thread thread;
 
     public SegmentPlayer(File file, Surface surface, Listener listener) {
@@ -82,6 +87,7 @@ public class SegmentPlayer {
     public long positionMs() { return positionUs / 1000; }
     public void seekToMs(long ms) { seekToUs = Math.max(0, ms * 1000); }
     public void setFollowGrow(boolean follow) { followGrow = follow; }
+    public void setLegacyCamera(boolean legacy) { legacyManual = legacy; }
     public boolean isFollowingGrow() { return followGrow; }
 
     public void release() {
@@ -511,6 +517,15 @@ public class SegmentPlayer {
             HevcConfig cfg = HevcConfig.configFromAnnexB(info.csd, info.hevc);
             java.util.List<Long> idrPts = Fmp4.trueKeyframePts(data, info);
             boolean noIdr = !info.hevc && idrPts.isEmpty();
+            // v0.51 LEGADO ISOLADO: manual ou auto-detectado (sem
+            // IDR). So H.264; H.265/cameras 1-3 intocadas.
+            boolean legacy = !info.hevc && (legacyManual || noIdr);
+            if (legacy)
+                DiagLog.log("Playback LEGADO (camera antiga sem "
+                        + "quadro-chave, manual=" + legacyManual
+                        + " autoSemIdr=" + noIdr + "): decodifica do "
+                        + "inicio em silencio, overlay sem timeout ate "
+                        + "recuperacao completa.");
             // v0.39: decisao forcada e logada em TODA reproducao
             // H.264; pre-roll sempre (do ultimo IDR antes do alvo
             // ou de 20s antes, o que for mais tarde).
@@ -535,6 +550,11 @@ public class SegmentPlayer {
             // exibido (ou timeout de seguranca com log).
             boolean preparing = true;
             long preparingSince = System.currentTimeMillis();
+            // v0.51 legado: quadros decodificados desde a busca e
+            // meta de recuperacao do intra-refresh (~20s).
+            int legacyDecoded = 0;
+            int legacyRecoveryFrames = 0;
+            boolean legacyNeedConfig = false;
             postPreparing(true);
             int silentFed = 0, silentDecoded = 0;
             int totalFed = 0, totalDecoded = 0;
@@ -564,7 +584,7 @@ public class SegmentPlayer {
                         // (ou posterior, se faltou pre-roll) sai do
                         // decoder -- nunca por relogio.
                         long from = 0;
-                        if (!noIdr) {
+                        if (!noIdr && !legacy) {
                             for (long idr : idrPts)
                                 if (idr <= target && idr > from) from = idr;
                         }
@@ -587,9 +607,41 @@ public class SegmentPlayer {
                         long prerollSpanUs = preroll.isEmpty() ? 0
                                 : target - preroll.get(0).ptsUs;
                         renderFromUs = target;
-                        if (noIdr && prerollSpanUs < PREROLL_US)
+                        if (!legacy && noIdr && prerollSpanUs < PREROLL_US)
                             renderFromUs = target
                                     + (PREROLL_US - prerollSpanUs);
+                        if (legacy) {
+                            // Meta: ~20s de quadros DECODIFICADOS
+                            // desde o inicio (pre-roll + seguintes).
+                            // Na borda ao vivo o overlay segura e os
+                            // quadros novos vao recuperando a imagem
+                            // em silencio ate a meta; nunca libera
+                            // por relogio (era a tela verde).
+                            double fps = info.durationUs > 0
+                                    ? info.samples.size() * 1000000.0
+                                            / info.durationUs : 15;
+                            if (fps < 10) fps = 10;
+                            if (fps > 30) fps = 30;
+                            legacyRecoveryFrames = (int) (20 * fps);
+                            if (!followGrow) {
+                                int available = preroll.size()
+                                        + Math.max(0, info.samples.size()
+                                                - index);
+                                if (available > 0
+                                        && legacyRecoveryFrames > available)
+                                    legacyRecoveryFrames = available;
+                            }
+                            legacyDecoded = 0;
+                            legacyNeedConfig = true;
+                            DiagLog.log("Playback LEGADO busca -> "
+                                    + (target / 1000000)
+                                    + "s: meta de recuperacao "
+                                    + legacyRecoveryFrames
+                                    + " quadros decodificados (pre-roll "
+                                    + preroll.size() + "), overlay sem "
+                                    + "timeout, exibir so quadro valido "
+                                    + ">= alvo apos a meta.");
+                        }
                         silentFed = 0;
                         silentDecoded = 0;
                         preparing = true;
@@ -649,6 +701,17 @@ public class SegmentPlayer {
                 }
                 if (preparing && System.currentTimeMillis()
                         - preparingSince > 8000) {
+                    if (legacy) {
+                        // Legado NUNCA libera overlay por timeout:
+                        // liberar cedo = tela verde. So loga e espera
+                        // a recuperacao (borda ao vivo inclusive).
+                        preparingSince = System.currentTimeMillis();
+                        DiagLog.log("Playback LEGADO aguardando "
+                                + "recuperacao: decodificados "
+                                + legacyDecoded + "/"
+                                + legacyRecoveryFrames
+                                + " (overlay mantido, sem timeout).");
+                    } else {
                     preparing = false;
                     renderFromUs = Long.MIN_VALUE;
                     postPreparing(false);
@@ -657,6 +720,7 @@ public class SegmentPlayer {
                             + totalFed + " decodificados=" + totalDecoded
                             + " silencio=" + silentFed + "/"
                             + silentDecoded + ")");
+                    }
                 }
                 if (paused) {
                     paceBasePts = -1;
@@ -696,6 +760,8 @@ public class SegmentPlayer {
                                 // sobre os primeiros fragmentos).
                                 idrPts = Fmp4.trueKeyframePts(data, info);
                                 noIdr = !info.hevc && idrPts.isEmpty();
+                                legacy = !info.hevc
+                                        && (legacyManual || noIdr);
                                 DiagLog.log("Playback gravando agora: "
                                         + info.fragments + " fragmentos, dur="
                                         + (durationUs / 1000000) + "s");
@@ -721,7 +787,10 @@ public class SegmentPlayer {
                             silentFed++;
                             totalFed++;
                             PreFrame pf = preroll.get(prerollIdx++);
-                            byte[] pfBytes = prerollIdx == 1
+                            boolean injectCfg = prerollIdx == 1
+                                    || (legacy && legacyNeedConfig);
+                            if (injectCfg) legacyNeedConfig = false;
+                            byte[] pfBytes = injectCfg
                                     ? cfg.keyFrameWithConfig(pf.annexB,
                                             info.hevc)
                                     : pf.annexB;
@@ -733,8 +802,13 @@ public class SegmentPlayer {
                         } else {
                             Fmp4.Sample sm = info.samples.get(index);
                             byte[] frame = Fmp4.sampleToAnnexB(data, sm, info.hevc);
-                            if (sm.key)
+                            if (sm.key || (legacy && legacyNeedConfig)) {
+                                // Legado: SPS/PPS (SDP+csd) injetados
+                                // no primeiro quadro alimentado, mesmo
+                                // sem pre-roll e sem IDR.
                                 frame = cfg.keyFrameWithConfig(frame, info.hevc);
+                                legacyNeedConfig = false;
+                            }
                             ByteBuffer buf = codec.getInputBuffer(inIdx);
                             buf.clear();
                             buf.put(frame);
@@ -758,13 +832,21 @@ public class SegmentPlayer {
                     if ((outInfo.flags
                             & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
                         outputDone = true;
-                    } else if (outInfo.presentationTimeUs < renderFromUs) {
-                        // Pre-roll: decodifica sem exibir nem ritmar.
+                    } else if (outInfo.presentationTimeUs < renderFromUs
+                            || (legacy && preparing
+                                    && legacyDecoded + 1
+                                            < legacyRecoveryFrames)) {
+                        // Pre-roll / recuperacao legada: decodifica
+                        // sem exibir. Legado so exibe quadro >= alvo
+                        // DEPOIS da meta de recuperacao completa --
+                        // nunca quadro verde/corrompido.
                         silentDecoded++;
                         totalDecoded++;
+                        if (legacy && preparing) legacyDecoded++;
                         codec.releaseOutputBuffer(outIdx, false);
                         continue;
                     } else {
+                        if (legacy && preparing) legacyDecoded++;
                         totalDecoded++;
                         if (preparing) {
                             preparing = false;

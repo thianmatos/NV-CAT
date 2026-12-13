@@ -2868,6 +2868,16 @@ public class CamRecorder {
             }
 
             if (muxer == null) {
+                // v0.51: manual legado deste canal (Editar). So
+                // afeta este canal; auto-detectado sem IDR abaixo.
+                boolean manualLegacy = false;
+                try {
+                    manualLegacy = !hevc && session.appContext != null
+                            && session.appContext.getSharedPreferences(
+                                    "nvcat", Context.MODE_PRIVATE)
+                                    .getBoolean("ch" + session.channel
+                                            + "_legacy", false);
+                } catch (Exception ignored) {}
                 // v0.37: a porta antiga exigia SPS+PPS EM BANDA antes
                 // de qualquer log/decisao. A camera 4 manda SPS (7)
                 // mas nunca PPS (8) em banda -- tipos [1,7,28] -- e
@@ -2919,7 +2929,8 @@ public class CamRecorder {
                                     + "aguardando config da camera.");
                         continue;
                     }
-                    if (!keyFrame && nowMs - noIdrWaitStart < 3000)
+                    if (!keyFrame && !manualLegacy
+                            && nowMs - noIdrWaitStart < 3000)
                         continue;
                 }
                 boolean intraStart = !hevc && !keyFrame;
@@ -2945,7 +2956,7 @@ public class CamRecorder {
                 int[] spsWh = hevc ? HevcConfig.parseHevcSpsDimensions(sps)
                         : parseSps(sps);
                 if (spsWh[0] > 0) wh = spsWh;
-                segmentNoIdr = intraStart;
+                segmentNoIdr = intraStart || manualLegacy;
                 noIdrWaitStart = 0;
                 String stamp = new SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.US).format(new Date());
                 File file = new File(dir, stamp + ".mp4.part");
@@ -3015,6 +3026,22 @@ public class CamRecorder {
             // confundia o extrator do player.
             byte[] sampleBytes = HevcConfig.stripForMuxer(frameBytes, hevc);
             if (sampleBytes.length == 0) continue;
+            if (segmentNoIdr && segmentSamples == 0
+                    && sps != null && pps != null) {
+                // v0.51 LEGADO: SPS/PPS (SDP ou banda) embutidos na
+                // primeira amostra do segmento, alem do csd do
+                // moov -- o player legado entra com config garantida
+                // mesmo sem IDR. Segmentos normais intocados.
+                ByteArrayOutputStream withCfg = new ByteArrayOutputStream();
+                try {
+                    withCfg.write(new byte[]{0, 0, 0, 1}); withCfg.write(sps);
+                    withCfg.write(new byte[]{0, 0, 0, 1}); withCfg.write(pps);
+                    withCfg.write(sampleBytes);
+                    sampleBytes = withCfg.toByteArray();
+                    log(session, "LEGADO: SPS/PPS embutidos na "
+                            + "primeira amostra do segmento.");
+                } catch (Exception ignored) {}
+            }
             try {
                 // Segmento intra-refresh: primeira amostra e uma a
                 // cada ~2s marcadas sync para busca/player entrarem

@@ -510,6 +510,9 @@ public class MainActivity extends Activity {
     private int chOnvifPort(int ch) { return prefs().getInt("ch" + ch + "_onvifPort", 5000); }
     private boolean chConfigured(int ch) { return prefs().getBoolean("ch" + ch + "_configured", false); }
     private boolean chRecord(int ch) { return prefs().getBoolean("ch" + ch + "_record", false); }
+    // v0.51: camera antiga sem quadro-chave (manual; o player
+    // tambem auto-detecta segmento H.264 sem IDR).
+    private boolean chLegacy(int ch) { return prefs().getBoolean("ch" + ch + "_legacy", false); }
     private List<Integer> configuredChannels() {
         List<Integer> out = new ArrayList<Integer>();
         for (int i = 0; i < CamRecorder.MAX_CHANNELS; i++) if (chConfigured(i)) out.add(i);
@@ -3679,6 +3682,7 @@ public class MainActivity extends Activity {
                         .putString("ch" + ch + "_pathMain", pathMain.getText().toString().trim())
                         .putString("ch" + ch + "_pathSub", pathSub.getText().toString().trim())
                         .putInt("ch" + ch + "_onvifPort", port)
+                        .putBoolean("ch" + ch + "_legacy", chLegacy(ch))
                         .remove("ch" + ch + "_gridMainAt")
                         .apply();
                 DiagLog.log("Camera salva canal " + (ch + 1) + " ip=" + ip.getText()
@@ -3728,6 +3732,35 @@ public class MainActivity extends Activity {
             }
         });
         box.addView(recordToggle, matchWrap(10));
+
+        // v0.51: interruptor manual da camera antiga. Isola o
+        // caminho de reproducao/gravacao sem quadro-chave so
+        // neste canal; os outros nao mudam.
+        Button legacyToggle = pillButton(chLegacy(ch)
+                ? "Câmera antiga (sem quadro-chave): LIGADA (toque para desligar)"
+                : "Câmera antiga (sem quadro-chave): desligada (toque para ligar)",
+                softBlue(), fg());
+        legacyToggle.setTextSize(13 * tvTextScale());
+        legacyToggle.setGravity(Gravity.CENTER);
+        legacyToggle.setMaxLines(2);
+        legacyToggle.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                boolean turnOn = !chLegacy(ch);
+                prefs().edit().putBoolean("ch" + ch + "_legacy", turnOn).commit();
+                DiagLog.log("Camera antiga (sem quadro-chave) canal "
+                        + (ch + 1) + " " + (turnOn ? "LIGADA" : "DESLIGADA")
+                        + " em Editar.");
+                toast(turnOn
+                        ? "Câmera antiga ligada neste canal."
+                        : "Câmera antiga desligada neste canal.");
+                showScreen(4);
+            }
+        });
+        box.addView(legacyToggle, matchWrap(10));
+        box.addView(text("Ligue só para câmera antiga que não manda "
+                + "quadro-chave (tela verde na reprodução). O app "
+                + "também detecta sozinho; as outras câmeras não "
+                + "são afetadas.", 12, muted(), false), matchWrap(10));
 
         if (!chMac(ch).isEmpty()) {
             Button unbind = oneLine(pillButton("Desvincular MAC registrado", softPink(), fg()), 14);
@@ -5768,6 +5801,8 @@ public class MainActivity extends Activity {
                         holder.getSurface(), listener);
                 segmentPlayer.setSpeed(playbackSpeed);
                 segmentPlayer.setFollowGrow(liveSeg);
+                segmentPlayer.setLegacyCamera(playbackChannel >= 0
+                        && chLegacy(playbackChannel));
                 if (playbackStartOffsetMs > 0) {
                     segmentPlayer.seekToMs(playbackStartOffsetMs);
                     DiagLog.log("Playback comeca em +"
