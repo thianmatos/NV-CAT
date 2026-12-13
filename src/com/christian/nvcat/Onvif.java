@@ -240,6 +240,20 @@ public class Onvif {
     private static String profileToken = null;
     private static String ptzUrl = null;
     private static String ptzCacheKey = "";
+    // v0.53: espacos/limites reais anunciados pela camera
+    // (GetConfigurationOptions). Algumas firmwares usam
+    // velocidade em graus/s (max >> 1); mandar 1.0 nelas e
+    // quase parado. Sem anuncio, vale o generico -1..1.
+    private static String contPanTiltSpace = "http://www.onvif.org/ver10/tptz/PanTiltSpaces/VelocityGenericSpace";
+    private static String contZoomSpace = "http://www.onvif.org/ver10/tptz/ZoomSpaces/VelocityGenericSpace";
+    private static String relPanTiltSpace = "http://www.onvif.org/ver10/tptz/PanTiltSpaces/TranslationGenericSpace";
+    private static String relZoomSpace = "http://www.onvif.org/ver10/tptz/ZoomSpaces/TranslationGenericSpace";
+    private static String panTiltSpeedSpace = "";
+    private static String zoomSpeedSpace = "";
+    private static float contPanMax = 1f, contTiltMax = 1f, contZoomMax = 1f;
+    private static float relPanMax = 1f, relTiltMax = 1f, relZoomMax = 1f;
+    private static float speedPanMax = 1f, speedTiltMax = 1f, speedZoomMax = 1f;
+    private static boolean relativeUnsupported = false;
 
     private static class PtzCommand {
         final int kind; // 0 prewarm, 1 move, 2 stop
@@ -335,35 +349,72 @@ public class Onvif {
                         + "ms (conexao nova por comando)");
                 return;
             }
-            String body;
-            if (cmd.kind == 1) {
-                body = "<tptz:ContinuousMove><tptz:ProfileToken>" + profileToken
-                        + "</tptz:ProfileToken><tptz:Velocity>"
-                        + "<tt:PanTilt x=\"" + fmt(cmd.pan) + "\" y=\"" + fmt(cmd.tilt) + "\"/>"
-                        + "<tt:Zoom x=\"" + fmt(cmd.zoom) + "\"/></tptz:Velocity>"
-                        + "<tptz:Timeout>PT6S</tptz:Timeout></tptz:ContinuousMove>";
+            String resp = "";
+            boolean fault = false;
+            if (cmd.kind == 1 && !relativeUnsupported) {
+                // v0.53: RelativeMove em passos enquanto segura.
+                // O ContinuousMove generico 1.0 anda devagar nas
+                // Yoosee; passo relativo grande com Speed maxima
+                // faz o motor ir na velocidade cheia ate o alvo,
+                // e renovar o passo mantem o alvo sempre a frente.
+                int steps = 0;
+                while (true) {
+                    String body = relativeBody(cmd);
+                    try {
+                        resp = ptzSoapFast(ptzUrl, cmd.user, cmd.pass, body, false);
+                    } catch (Exception first) {
+                        DiagLog.log("PTZ relative falhou (" + first
+                                + "); repetindo em conexao nova.");
+                        closePtzSocket();
+                        try { Thread.sleep(50); } catch (Exception ignored) {}
+                        resp = ptzSoapFast(ptzUrl, cmd.user, cmd.pass, body, false);
+                    }
+                    steps++;
+                    if (resp.contains("Fault")) { fault = true; break; }
+                    if (steps == 1 || steps % 10 == 0)
+                        DiagLog.log("PTZ relative passo=" + steps
+                                + " pan=" + fmt(cmd.pan * 0.25f * relPanMax)
+                                + " tilt=" + fmt(cmd.tilt * 0.25f * relTiltMax)
+                                + " zoom=" + fmt(cmd.zoom * 0.15f * relZoomMax)
+                                + " speedPan=" + fmt(speedPanMax)
+                                + " espaco=" + relPanTiltSpace + " ok");
+                    synchronized (PTZ_LOCK) {
+                        if (pendingStop != null || pendingMove != null
+                                || pendingPrewarm != null) break;
+                    }
+                    try { Thread.sleep(180); } catch (Exception ignored) {}
+                    synchronized (PTZ_LOCK) {
+                        if (pendingStop != null || pendingMove != null
+                                || pendingPrewarm != null) break;
+                    }
+                }
+                if (fault) {
+                    relativeUnsupported = true;
+                    DiagLog.log("PTZ RelativeMove recusado; caindo para "
+                            + "ContinuousMove com velocidade maxima anunciada.");
+                    resp = sendContinuous(cmd);
+                    fault = resp.contains("Fault");
+                }
             } else {
-                body = "<tptz:Stop><tptz:ProfileToken>" + profileToken
+                String body = cmd.kind == 1 ? continuousBody(cmd)
+                        : "<tptz:Stop><tptz:ProfileToken>" + profileToken
                         + "</tptz:ProfileToken><tptz:PanTilt>true</tptz:PanTilt>"
                         + "<tptz:Zoom>true</tptz:Zoom></tptz:Stop>";
-            }
-            String resp;
-            try {
-                resp = ptzSoapFast(ptzUrl, cmd.user, cmd.pass, body, cmd.kind == 2);
-            } catch (Exception first) {
-                // EOF/timeout: conexao nova apos respiro curto e
-                // repete o comando atual uma unica vez.
-                DiagLog.log("PTZ " + (cmd.kind == 2 ? "stop" : "move")
-                        + " falhou (" + first + "); repetindo em "
-                        + "conexao nova.");
-                closePtzSocket();
-                try { Thread.sleep(50); } catch (Exception ignored) {}
-                resp = ptzSoapFast(ptzUrl, cmd.user, cmd.pass, body, cmd.kind == 2);
+                try {
+                    resp = ptzSoapFast(ptzUrl, cmd.user, cmd.pass, body, cmd.kind == 2);
+                } catch (Exception first) {
+                    DiagLog.log("PTZ " + (cmd.kind == 2 ? "stop" : "move")
+                            + " falhou (" + first + "); repetindo em "
+                            + "conexao nova.");
+                    closePtzSocket();
+                    try { Thread.sleep(50); } catch (Exception ignored) {}
+                    resp = ptzSoapFast(ptzUrl, cmd.user, cmd.pass, body, cmd.kind == 2);
+                }
+                fault = resp.contains("Fault");
             }
             long took = System.currentTimeMillis() - started;
             long queued = started - cmd.queuedAt;
             ptzSent++;
-            boolean fault = resp.contains("Fault");
             if (fault) {
                 profileToken = null; ptzCacheKey = "";
                 closePtzSocket();
@@ -389,6 +440,49 @@ public class Onvif {
                     + (System.currentTimeMillis() - started) + "ms: " + e);
             lastPtzOkState = "erro";
             if (cmd.cb != null) cmd.cb.onResult(false, friendlyPtzError(e));
+        }
+    }
+
+    private static String spaceAttr(String space) {
+        return space == null || space.isEmpty() ? ""
+                : " space=\"" + escape(space) + "\"";
+    }
+
+    private static String continuousBody(PtzCommand cmd) {
+        return "<tptz:ContinuousMove><tptz:ProfileToken>" + profileToken
+                + "</tptz:ProfileToken><tptz:Velocity>"
+                + "<tt:PanTilt x=\"" + fmt(cmd.pan * contPanMax)
+                + "\" y=\"" + fmt(cmd.tilt * contTiltMax) + "\""
+                + spaceAttr(contPanTiltSpace) + "/>"
+                + "<tt:Zoom x=\"" + fmt(cmd.zoom * contZoomMax) + "\""
+                + spaceAttr(contZoomSpace) + "/></tptz:Velocity>"
+                + "<tptz:Timeout>PT6S</tptz:Timeout></tptz:ContinuousMove>";
+    }
+
+    private static String relativeBody(PtzCommand cmd) {
+        return "<tptz:RelativeMove><tptz:ProfileToken>" + profileToken
+                + "</tptz:ProfileToken><tptz:Translation>"
+                + "<tt:PanTilt x=\"" + fmt(cmd.pan * 0.25f * relPanMax)
+                + "\" y=\"" + fmt(cmd.tilt * 0.25f * relTiltMax) + "\""
+                + spaceAttr(relPanTiltSpace) + "/>"
+                + "<tt:Zoom x=\"" + fmt(cmd.zoom * 0.15f * relZoomMax)
+                + "\"" + spaceAttr(relZoomSpace) + "/></tptz:Translation>"
+                + "<tptz:Speed>"
+                + "<tt:PanTilt x=\"" + fmt(speedPanMax) + "\" y=\""
+                + fmt(speedTiltMax) + "\"" + spaceAttr(panTiltSpeedSpace) + "/>"
+                + "<tt:Zoom x=\"" + fmt(speedZoomMax) + "\""
+                + spaceAttr(zoomSpeedSpace) + "/></tptz:Speed>"
+                + "</tptz:RelativeMove>";
+    }
+
+    private static String sendContinuous(PtzCommand cmd) throws Exception {
+        String body = continuousBody(cmd);
+        try {
+            return ptzSoapFast(ptzUrl, cmd.user, cmd.pass, body, false);
+        } catch (Exception first) {
+            closePtzSocket();
+            try { Thread.sleep(50); } catch (Exception ignored) {}
+            return ptzSoapFast(ptzUrl, cmd.user, cmd.pass, body, false);
         }
     }
 
@@ -604,7 +698,118 @@ public class Onvif {
         }
         if (profileToken == null)
             throw new Exception("perfil ONVIF nao encontrado (PTZ indisponivel?)");
-        DiagLog.log("PTZ perfil=" + profileToken + " url=" + ptzUrl);
+        // Token da PTZConfiguration do perfil escolhido.
+        String ptzCfgToken = null;
+        Matcher blocks2 = Pattern.compile(
+                "(?s)<[^>]*Profiles[^>]*token=\"([^\"]+)\"[^>]*>(.*?)</[^>]*Profiles>")
+                .matcher(profiles);
+        while (blocks2.find()) {
+            if (!profileToken.equals(blocks2.group(1))) continue;
+            Matcher cm = Pattern.compile(
+                    "PTZConfiguration[^>]*token=\"([^\"]+)\"")
+                    .matcher(blocks2.group(2));
+            if (cm.find()) ptzCfgToken = cm.group(1);
+        }
+        relativeUnsupported = false;
+        queryPtzOptions(user, pass, ptzCfgToken);
+        DiagLog.log("PTZ perfil=" + profileToken + " url=" + ptzUrl
+                + " cfg=" + ptzCfgToken
+                + " velMax pan=" + fmt(contPanMax) + " tilt=" + fmt(contTiltMax)
+                + " zoom=" + fmt(contZoomMax)
+                + " relMax pan=" + fmt(relPanMax) + " tilt=" + fmt(relTiltMax)
+                + " speedMax pan=" + fmt(speedPanMax)
+                + " contSpace=" + contPanTiltSpace);
+    }
+
+    // GetConfigurationOptions: espacos e limites reais de
+    // velocidade/translacao. Best-effort: sem resposta, generico.
+    private static void queryPtzOptions(String user, String pass,
+                                        String cfgToken) {
+        contPanMax = contTiltMax = contZoomMax = 1f;
+        relPanMax = relTiltMax = relZoomMax = 1f;
+        speedPanMax = speedTiltMax = speedZoomMax = 1f;
+        contPanTiltSpace = "http://www.onvif.org/ver10/tptz/PanTiltSpaces/VelocityGenericSpace";
+        contZoomSpace = "http://www.onvif.org/ver10/tptz/ZoomSpaces/VelocityGenericSpace";
+        relPanTiltSpace = "http://www.onvif.org/ver10/tptz/PanTiltSpaces/TranslationGenericSpace";
+        relZoomSpace = "http://www.onvif.org/ver10/tptz/ZoomSpaces/TranslationGenericSpace";
+        panTiltSpeedSpace = ""; zoomSpeedSpace = "";
+        if (cfgToken == null) {
+            DiagLog.log("PTZ GetConfigurationOptions: sem token de "
+                    + "configuracao; usando espacos genericos.");
+            return;
+        }
+        try {
+            String resp = soap(ptzUrl, user, pass,
+                    "<tptz:GetConfigurationOptions>"
+                    + "<tptz:ConfigurationToken>" + escape(cfgToken)
+                    + "</tptz:ConfigurationToken>"
+                    + "</tptz:GetConfigurationOptions>");
+            if (resp.contains("Fault")) {
+                DiagLog.log("PTZ GetConfigurationOptions recusado; "
+                        + "usando espacos genericos.");
+                return;
+            }
+            String[] cpt = spaceBlock(resp, "ContinuousPanTiltVelocitySpace");
+            if (cpt != null) {
+                contPanTiltSpace = cpt[0];
+                contPanMax = rangeMax(cpt[1], "XRange", 1f);
+                contTiltMax = rangeMax(cpt[1], "YRange", 1f);
+            }
+            String[] cz = spaceBlock(resp, "ContinuousZoomVelocitySpace");
+            if (cz != null) {
+                contZoomSpace = cz[0];
+                contZoomMax = rangeMax(cz[1], "XRange", 1f);
+            }
+            String[] rpt = spaceBlock(resp, "RelativePanTiltTranslationSpace");
+            if (rpt != null) {
+                relPanTiltSpace = rpt[0];
+                relPanMax = rangeMax(rpt[1], "XRange", 1f);
+                relTiltMax = rangeMax(rpt[1], "YRange", 1f);
+            }
+            String[] rz = spaceBlock(resp, "RelativeZoomTranslationSpace");
+            if (rz != null) {
+                relZoomSpace = rz[0];
+                relZoomMax = rangeMax(rz[1], "XRange", 1f);
+            }
+            String[] spt = spaceBlock(resp, "PanTiltSpeedSpace");
+            if (spt != null) {
+                panTiltSpeedSpace = spt[0];
+                speedPanMax = rangeMax(spt[1], "XRange", 1f);
+                speedTiltMax = rangeMax(spt[1], "YRange", 1f);
+            }
+            String[] sz = spaceBlock(resp, "ZoomSpeedSpace");
+            if (sz != null) {
+                zoomSpeedSpace = sz[0];
+                speedZoomMax = rangeMax(sz[1], "XRange", 1f);
+            }
+            DiagLog.log("PTZ opcoes: " + CamRecorder.summarizeOnvif(resp));
+        } catch (Exception e) {
+            DiagLog.log("PTZ GetConfigurationOptions indisponivel ("
+                    + e.getMessage() + "); usando espacos genericos.");
+        }
+    }
+
+    private static String[] spaceBlock(String xml, String name) {
+        Matcher m = Pattern.compile("(?s)<[^>]*" + name + "[^>]*>(.*?)</[^>]*"
+                + name + ">").matcher(xml);
+        if (!m.find()) return null;
+        String inner = m.group(1);
+        Matcher uri = Pattern.compile("(?s)<[^>]*URI[^>]*>([^<]+)<").matcher(inner);
+        if (!uri.find()) return null;
+        return new String[]{uri.group(1).trim(), inner};
+    }
+
+    private static float rangeMax(String inner, String range, float def) {
+        Matcher m = Pattern.compile("(?s)<[^>]*" + range + "[^>]*>(.*?)</[^>]*"
+                + range + ">").matcher(inner);
+        if (!m.find()) return def;
+        Matcher mx = Pattern.compile("(?s)<[^>]*Max[^>]*>([^<]+)<")
+                .matcher(m.group(1));
+        if (!mx.find()) return def;
+        try {
+            float v = Math.abs(Float.parseFloat(mx.group(1).trim()));
+            return v > 0 ? v : def;
+        } catch (Exception e) { return def; }
     }
 
     // v0.35: pede quadro-chave (SetSynchronizationPoint) em todos
