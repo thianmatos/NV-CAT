@@ -10,11 +10,11 @@ BT="$HOME/workspace/android-build/sdk-manual/build-tools/android-14"
 AJAR="$HOME/workspace/android-build/sdk-manual/platforms/android-33-ext5/android.jar"
 APP="$HOME/workspace/android-build/nv-cat"
 OUT="$APP/build-tv"
-APK="$HOME/workspace/your_files/NV-CAT TV v0.6.apk"
+APK="$HOME/workspace/your_files/NV-CAT TV v0.7.apk"
 rm -rf "$OUT"; mkdir -p "$OUT/classes" "$OUT/dex" "$OUT/gen"
 sed -E -e 's/package="com.christian.nvcat"/package="com.christian.nvcat.tv"/' \
-    -e 's/android:versionCode="[0-9]+"/android:versionCode="6"/' \
-    -e 's/android:versionName="[^"]+"/android:versionName="0.6-tv"/' \
+    -e 's/android:versionCode="[0-9]+"/android:versionCode="7"/' \
+    -e 's/android:versionName="[^"]+"/android:versionName="0.7-tv"/' \
     -e 's/android:label="NV-CAT"/android:label="NV-CAT TV"/' \
     -e 's/android:name=".MainActivity"/android:name="com.christian.nvcat.MainActivity" android:screenOrientation="landscape"/' \
     -e 's/android:name=".NvrService"/android:name="com.christian.nvcat.NvrService"/' \
@@ -22,8 +22,8 @@ sed -E -e 's/package="com.christian.nvcat"/package="com.christian.nvcat.tv"/' \
     -e 's/android:authorities="com.christian.nvcat.updatefiles"/android:authorities="com.christian.nvcat.tv.updatefiles"/' \
     "$APP/AndroidManifest.xml" > "$OUT/AndroidManifest.xml"
 # Falha alto se alguma substituicao nao aconteceu.
-for esperado in 'package="com.christian.nvcat.tv"' 'android:versionCode="6"' \
-    'android:versionName="0.6-tv"' 'android:label="NV-CAT TV"' \
+for esperado in 'package="com.christian.nvcat.tv"' 'android:versionCode="7"' \
+    'android:versionName="0.7-tv"' 'android:label="NV-CAT TV"' \
     'android:authorities="com.christian.nvcat.tv.updatefiles"'; do
   grep -qF "$esperado" "$OUT/AndroidManifest.xml" || { echo "ERRO: manifesto sem $esperado" >&2; exit 1; }
 done

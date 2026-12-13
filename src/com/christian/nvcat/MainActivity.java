@@ -1334,6 +1334,7 @@ public class MainActivity extends Activity {
         if (isFinishing()) return;
         if (!prefs().getBoolean("tutorial_visto", false)) return;
         long last = prefs().getLong("update_last_check", 0);
+        pendingDownloadedApk(); // limpa pendente ja instalado
         if (System.currentTimeMillis() - last < 24L * 3600 * 1000) return;
         checkForUpdate(false);
     }
@@ -1369,6 +1370,133 @@ public class MainActivity extends Activity {
         float mb = bytes / (1024f * 1024f);
         if (mb < 10) return String.format(Locale.US, "%.1f MB", mb);
         return Math.round(mb) + " MB";
+    }
+
+
+    // Toque no logo: se ja existe atualizacao baixada e nao
+    // instalada, oferece instalar; senao verifica no GitHub.
+    private java.io.File pendingDownloadedApk() {
+        String ver = prefs().getString("update_pending_version", "");
+        String name = prefs().getString("update_pending_name", "");
+        java.io.File dir = new java.io.File(getCacheDir(), "updates");
+        java.io.File f = name.isEmpty() ? null : new java.io.File(dir, name);
+        if (f == null || !f.exists() || f.length() == 0) {
+            // Sem registro: procura APK no cache e le a versao do nome.
+            java.io.File[] files = dir.listFiles();
+            if (files != null) for (java.io.File x : files) {
+                if (x.getName().toLowerCase(Locale.US).endsWith(".apk")
+                        && x.length() > 0) { f = x; name = x.getName(); break; }
+            }
+            if (f == null || !f.exists()) return null;
+            java.util.regex.Matcher m = java.util.regex.Pattern
+                    .compile("v?(\\d+\\.\\d+(?:\\.\\d+)?)").matcher(name);
+            ver = m.find() ? m.group(1) : "";
+        }
+        if (ver.isEmpty() || compareVersions(ver, appVersion()) <= 0) {
+            // Ja instalada (ou desconhecida): limpa o pendente.
+            try { f.delete(); } catch (Exception ignored) {}
+            prefs().edit().remove("update_pending_version")
+                    .remove("update_pending_name")
+                    .remove("update_pending_url").apply();
+            return null;
+        }
+        pendingUpdateFile = f;
+        pendingUpdateName = name;
+        pendingUpdateUrl = prefs().getString("update_pending_url", "");
+        return f;
+    }
+
+    private void onLogoUpdateTap() {
+        java.io.File f = pendingDownloadedApk();
+        if (f == null) { checkForUpdate(true); return; }
+        final String ver = prefs().getString("update_pending_version", "");
+        final String url = pendingUpdateUrl;
+        final String name = pendingUpdateName;
+        final Dialog dialog = new Dialog(this);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(rounded(Color.WHITE, 28));
+        card.setPadding(dp(28), dp(24), dp(28), dp(24));
+        ImageView logo = new ImageView(this);
+        logo.setImageResource(R.drawable.splash_black);
+        logo.setAdjustViewBounds(true);
+        logo.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        int lw = dp(isTv() ? 56 : 64);
+        LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(
+                lw, Math.round(lw * 833f / 547f));
+        llp.gravity = Gravity.CENTER_HORIZONTAL;
+        card.addView(logo, llp);
+        TextView title = new TextView(this);
+        title.setText("Atualização baixada");
+        title.setTextSize(isTv() ? 26 : 23);
+        title.setTextColor(Color.rgb(17, 24, 39));
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setGravity(Gravity.CENTER);
+        card.addView(title, matchWrap(14));
+        TextView sub = new TextView(this);
+        sub.setText("A v" + ver + " já foi baixada e ainda não foi instalada.");
+        sub.setTextSize(isTv() ? 17 : 15);
+        sub.setTextColor(Color.rgb(55, 65, 81));
+        sub.setGravity(Gravity.CENTER);
+        card.addView(sub, matchWrap(10));
+        final Button install = pillButton("Instalar agora",
+                Color.rgb(17, 17, 17), Color.WHITE);
+        install.setTextSize(isTv() ? 17 : 15);
+        card.addView(install, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(isTv() ? 56 : 52)));
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        final Button again = pillButton("Baixar novamente",
+                Color.rgb(237, 242, 247), Color.rgb(17, 24, 39));
+        again.setTextSize(isTv() ? 16 : 14);
+        final Button later = pillButton("Mais tarde",
+                Color.rgb(237, 242, 247), Color.rgb(17, 24, 39));
+        later.setTextSize(isTv() ? 16 : 14);
+        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(
+                0, dp(isTv() ? 52 : 48), 1f);
+        alp.rightMargin = dp(10);
+        row.addView(again, alp);
+        row.addView(later, new LinearLayout.LayoutParams(
+                0, dp(isTv() ? 52 : 48), 1f));
+        card.addView(row, matchWrap(12));
+        install.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                dialog.dismiss();
+                if (canInstallPackages()) launchUpdateInstaller();
+                else requestInstallPermission();
+            }
+        });
+        again.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                dialog.dismiss();
+                if (url != null && !url.isEmpty())
+                    startUpdateDownload(url, name, ver);
+                else checkForUpdate(true);
+            }
+        });
+        later.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { dialog.dismiss(); }
+        });
+        int cardW = isTv()
+                ? Math.min(dp(640), dp(screenWidthDp() * 82 / 100))
+                : Math.min(dp(460), dp(screenWidthDp() - 36));
+        FrameLayout outer = new FrameLayout(this);
+        outer.setPadding(dp(18), dp(18), dp(18), dp(18));
+        FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(
+                cardW, ViewGroup.LayoutParams.WRAP_CONTENT);
+        clp.gravity = Gravity.CENTER;
+        outer.addView(card, clp);
+        dialog.setContentView(outer);
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setBackgroundDrawable(
+                    new ColorDrawable(Color.TRANSPARENT));
+            dialog.getWindow().setLayout(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT);
+        }
+        dialog.show();
+        if (isTv()) install.requestFocus();
     }
 
     private void checkForUpdate(final boolean manual) {
@@ -1589,7 +1717,7 @@ public class MainActivity extends Activity {
         now.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 dialog.dismiss();
-                startUpdateDownload(url, assetName);
+                startUpdateDownload(url, assetName, version);
             }
         });
 
@@ -1625,7 +1753,8 @@ public class MainActivity extends Activity {
     private java.io.File pendingUpdateFile;
     private String pendingUpdateUrl = "";
 
-    private void startUpdateDownload(final String url, String assetName) {
+    private void startUpdateDownload(final String url, String assetName,
+                                     final String version) {
         final String name = (assetName == null || assetName.isEmpty())
                 ? "NV-CAT-atualizacao.apk" : assetName;
         pendingUpdateName = name;
@@ -1709,6 +1838,13 @@ public class MainActivity extends Activity {
                         throw new Exception("tamanho " + done + "/" + total);
                     DiagLog.log("Atualizacao: download concluido bytes=" + done);
                     pendingUpdateFile = out;
+                    // Persiste o pendente: se nao instalar agora, o
+                    // toque no logo oferece instalar o ja baixado.
+                    prefs().edit()
+                            .putString("update_pending_version", version)
+                            .putString("update_pending_name", name)
+                            .putString("update_pending_url", url)
+                            .apply();
                     handler.post(new Runnable() {
                         @Override public void run() {
                             dialog.dismiss();
@@ -1764,7 +1900,8 @@ public class MainActivity extends Activity {
                     | Intent.FLAG_ACTIVITY_NEW_TASK);
             DiagLog.log("Atualizacao: abrindo instalador " + uri);
             startActivity(i);
-            pendingUpdateFile = null;
+            // Mantem o pendente: se cancelar o instalador, o logo
+            // oferece instalar de novo sem baixar outra vez.
         } catch (Exception e) {
             DiagLog.log("Atualizacao: instalador falhou: " + e
                     + "; fallback navegador");
@@ -1790,7 +1927,7 @@ public class MainActivity extends Activity {
         logo.setContentDescription("Verificar atualizações");
         logo.setTag("logo_update");
         logo.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { checkForUpdate(true); }
+            @Override public void onClick(View v) { onLogoUpdateTap(); }
         });
         if (isTv()) {
             logo.setOnFocusChangeListener(new View.OnFocusChangeListener() {
