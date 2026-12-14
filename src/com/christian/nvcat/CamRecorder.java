@@ -3471,6 +3471,23 @@ public class CamRecorder {
                 continue;
             }
 
+            // v1.19: rotacao sem buraco. Antes o segmento fechava
+            // DEPOIS de gravar o quadro-chave dos 60s, e o novo so
+            // nascia no proximo quadro-chave (4-7s depois nas
+            // cameras 1-3, campo A01 14/12). Agora fecha ANTES: o
+            // quadro-chave atual e o primeiro do segmento novo.
+            // Legado sem IDR ja rotacionava sem buraco e nao muda.
+            if (muxer != null && !segmentNoIdr && keyFrame
+                    && segmentSamples > 0
+                    && System.currentTimeMillis() - segmentStart > 60 * 1000) {
+                boolean discard = session.motionOnly && segmentMaxFrame < 12000;
+                closeSegment(muxer, segmentFile, session, segmentSamples,
+                        System.currentTimeMillis() - segmentStart, discard);
+                muxer = null; segmentFile = null;
+                if (discard)
+                    log(session, "Segmento sem movimento descartado.");
+            }
+
             if (muxer == null) {
                 // v0.51: manual legado deste canal (Editar). So
                 // afeta este canal; auto-detectado sem IDR abaixo.
@@ -3683,8 +3700,8 @@ public class CamRecorder {
                 log(session, "Erro ao gravar frame: " + e.getMessage());
             }
 
-            if (System.currentTimeMillis() - segmentStart > 60 * 1000
-                    && (keyFrame || segmentNoIdr)) {
+            if (segmentNoIdr
+                    && System.currentTimeMillis() - segmentStart > 60 * 1000) {
                 boolean discard = session.motionOnly && segmentMaxFrame < 12000;
                 closeSegment(muxer, segmentFile, session, segmentSamples,
                         System.currentTimeMillis() - segmentStart, discard);
