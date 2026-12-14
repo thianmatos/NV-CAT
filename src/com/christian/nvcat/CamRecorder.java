@@ -741,6 +741,134 @@ public class CamRecorder {
                 .getString("cam_ch" + channel + "_mac", ""));
     }
 
+    // v1.13: registro compartilhado MAC -> IP entre canais.
+    // Quando os IPs rodam (DHCP), cada canal le o MAC de OUTRA
+    // camera no seu IP antigo; sem compartilhar, cada um varria a
+    // rede inteira sozinho. Agora toda leitura ONVIF de MAC (portao
+    // de identidade, conferencia em segundo plano, candidatas da
+    // descoberta, WS-Discovery) anota MAC->IP aqui, persistido.
+    // O registro e SO uma dica de onde procurar primeiro: a adocao
+    // continua exigindo MAC conferindo + prova DESCRIBE 200, pelas
+    // mesmas regras de sempre. Nunca grava a camera errada.
+    private static final java.util.Map<String, String> MAC_IP_REGISTRY =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.Map<String, Long> MAC_IP_SEEN =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static volatile boolean macIpRegistryLoaded = false;
+    private static final String MAC_IP_PREF = "mac_ip_registry_v1";
+    private static final long MAC_IP_MAX_AGE_MS = 30L * 24 * 3600 * 1000;
+
+    private static boolean plausibleIp(String ip) {
+        if (ip == null) return false;
+        String[] parts = ip.trim().split("\\.");
+        if (parts.length != 4) return false;
+        for (String p : parts) {
+            try {
+                int v = Integer.parseInt(p);
+                if (v < 0 || v > 255) return false;
+            } catch (Exception e) { return false; }
+        }
+        return true;
+    }
+
+    private static synchronized void loadMacIpRegistry(Context ctx) {
+        if (macIpRegistryLoaded || ctx == null) return;
+        macIpRegistryLoaded = true;
+        try {
+            String raw = ctx.getSharedPreferences("nvcat", Context.MODE_PRIVATE)
+                    .getString(MAC_IP_PREF, "");
+            long now = System.currentTimeMillis();
+            for (String entry : raw.split(";")) {
+                String[] f = entry.split("\\|");
+                if (f.length != 3) continue;
+                String mac = normalizeMac(f[0]);
+                long ts;
+                try { ts = Long.parseLong(f[2]); } catch (Exception e) { continue; }
+                if (mac.isEmpty() || !plausibleIp(f[1])) continue;
+                if (now - ts > MAC_IP_MAX_AGE_MS) continue;
+                MAC_IP_REGISTRY.put(mac, f[1].trim());
+                MAC_IP_SEEN.put(mac, ts);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    // Anota "este MAC foi lido neste IP agora". Chamado de qualquer
+    // canal/sonda; escrita em disco so quando muda algo de verdade.
+    static void noteMacIp(Context ctx, String mac, String ip) {
+        String norm = normalizeMac(mac);
+        if (ctx == null || norm.isEmpty() || !plausibleIp(ip)) return;
+        ip = ip.trim();
+        loadMacIpRegistry(ctx);
+        long now = System.currentTimeMillis();
+        String prev = MAC_IP_REGISTRY.get(norm);
+        Long seen = MAC_IP_SEEN.get(norm);
+        if (ip.equals(prev) && seen != null && now - seen < 60000) return;
+        MAC_IP_REGISTRY.put(norm, ip);
+        MAC_IP_SEEN.put(norm, now);
+        // Persiste (no maximo 64 entradas, as mais recentes).
+        try {
+            java.util.List<String> macs = new java.util.ArrayList<>(MAC_IP_REGISTRY.keySet());
+            java.util.Collections.sort(macs, new java.util.Comparator<String>() {
+                @Override public int compare(String a, String b) {
+                    long ta = MAC_IP_SEEN.containsKey(a) ? MAC_IP_SEEN.get(a) : 0;
+                    long tb = MAC_IP_SEEN.containsKey(b) ? MAC_IP_SEEN.get(b) : 0;
+                    return Long.compare(tb, ta);
+                }
+            });
+            StringBuilder sb = new StringBuilder();
+            int n = 0;
+            for (String m : macs) {
+                if (++n > 64) break;
+                if (sb.length() > 0) sb.append(';');
+                sb.append(m).append('|').append(MAC_IP_REGISTRY.get(m))
+                        .append('|').append(MAC_IP_SEEN.get(m));
+            }
+            ctx.getSharedPreferences("nvcat", Context.MODE_PRIVATE).edit()
+                    .putString(MAC_IP_PREF, sb.toString()).apply();
+        } catch (Exception ignored) {
+        }
+    }
+
+    // IP onde este MAC foi visto por ultimo (qualquer canal), ou "".
+    static String registryIpForMac(Context ctx, String mac) {
+        String norm = normalizeMac(mac);
+        if (ctx == null || norm.isEmpty()) return "";
+        loadMacIpRegistry(ctx);
+        String ip = MAC_IP_REGISTRY.get(norm);
+        return ip == null ? "" : ip;
+    }
+
+    // Candidatas rapidas da descoberta, em ordem: (1) IP do registro
+    // para o MAC deste canal; (2) ultimos IPs vistos dos OUTROS
+    // canais; (3) IPs do registro dos MACs dos outros canais. E o
+    // cenario "IPs rodaram": a camera certa esta num desses poucos
+    // enderecos, sem precisar varrer 1-254. So mesmo prefixo /24,
+    // sem repetir o IP ja tentado no Passo 0.
+    static java.util.List<String> earlyCandidateIps(Context ctx, int channel,
+            String storedMac, String knownIp, String prefix) {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        if (ctx == null) return out;
+        loadMacIpRegistry(ctx);
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        if (knownIp != null && !knownIp.isEmpty()) seen.add(knownIp.trim());
+        String reg = registryIpForMac(ctx, storedMac);
+        if (plausibleIp(reg) && reg.startsWith(prefix) && seen.add(reg)) out.add(reg);
+        for (int j = 0; j < MAX_CHANNELS; j++) {
+            if (j == channel) continue;
+            String ip = ctx.getSharedPreferences("nvcat", Context.MODE_PRIVATE)
+                    .getString("cam_ch" + j + "_ip", "");
+            if (ip != null) ip = ip.trim();
+            if (plausibleIp(ip) && ip.startsWith(prefix) && seen.add(ip)) out.add(ip);
+        }
+        for (int j = 0; j < MAX_CHANNELS; j++) {
+            if (j == channel) continue;
+            String ip = registryIpForMac(ctx, storedMac(ctx, j));
+            if (plausibleIp(ip) && ip.startsWith(prefix) && seen.add(ip)) out.add(ip);
+        }
+        return out;
+    }
+
     static void storeMac(Context ctx, int channel, String mac) {
         String norm = normalizeMac(mac);
         if (ctx == null || norm.isEmpty()) return;
@@ -812,6 +940,7 @@ public class CamRecorder {
                             return;
                         Fingerprint fp = fingerprintCamera(ip, user, pass,
                                 onvifPort);
+                        noteMacIp(session.appContext, fp.mac, ip);
                         if (!fp.mac.isEmpty()
                                 && fp.mac.equalsIgnoreCase(storedMac)) {
                             markVerified(session, fp.mac, ip, user, pass);
@@ -1317,9 +1446,41 @@ public class CamRecorder {
                 log(session, "Passo 0 falhou em " + knownIp + ": " + verdictText(verdict, fast));
             }
 
+            // ---- Passo 0b: registro compartilhado + IPs dos outros
+            // canais (v1.13) ----
+            // Se os IPs rodaram, a camera certa quase certamente esta
+            // num destes poucos enderecos (outro canal ja leu o MAC
+            // dela la, ou e o IP antigo de um canal vizinho). Tentativa
+            // sequencial e suave, uma por vez; adocao pelas MESMAS
+            // regras (MAC + DESCRIBE 200). So depois disso varre.
+            java.util.Set<String> triedEarly = new java.util.HashSet<>();
+            java.util.List<String> early = earlyCandidateIps(ctx, channel,
+                    storedMac, knownIp, prefix);
+            if (!early.isEmpty())
+                log(session, "Passo 0b: tentando " + early.size()
+                        + " endereco(s) conhecido(s) (registro MAC->IP + outros canais): "
+                        + joinIps(early));
+            for (String candidate : early) {
+                if (session.stopFlag) return null;
+                triedEarly.add(candidate);
+                ScanHit hit = tryCandidate(ctx, channel, candidate, user, pass, null, true);
+                log(session, hit.recordLine(runId));
+                String verdict = adoptionVerdict(ctx, channel, storedMac, hit);
+                if (verdict.equals("adopt") || verdict.equals("adopt-weak")) {
+                    log(session, "Passo 0b achou a câmera em " + candidate
+                            + " (sem varredura).");
+                    return adoptCandidate(ctx, session, channel, storedMac, hit);
+                }
+                log(session, "Passo 0b: " + candidate + " nao e a camera deste canal: "
+                        + verdictText(verdict, hit));
+                try { Thread.sleep(150); } catch (InterruptedException ignored) {}
+            }
+
             // ---- Passo 1: WS-Discovery (multicast ONVIF) ----
             WsResult ws = wsDiscovery(ctx, session, prefix);
             if (ws == null) ws = new WsResult();
+            for (Map.Entry<String, String> e : ws.scopeMacByIp.entrySet())
+                noteMacIp(ctx, e.getValue(), e.getKey());
 
             // ---- Passo 2: varredura suave na porta ONVIF 5000 ----
             // Concorrencia limitada (12) e timeout 600 ms: varredura
@@ -1354,6 +1515,7 @@ public class CamRecorder {
             for (String wip : ws.ips)
                 if (wip != null && wip.startsWith(prefix)) candSet.add(wip);
             if (knownIp != null && !knownIp.isEmpty()) candSet.remove(knownIp);
+            candSet.removeAll(triedEarly); // ja provadas no Passo 0b
             final java.util.List<String> candidates = new java.util.ArrayList<>(candSet);
             java.util.Collections.sort(candidates, new java.util.Comparator<String>() {
                 @Override public int compare(String a, String b) {
@@ -1363,8 +1525,11 @@ public class CamRecorder {
                 }
             });
             if (candidates.isEmpty()) {
-                log(session, "Varredura concluída: nenhuma câmera respondeu na porta 5000 em "
-                        + prefix + "1-254 e o WS-Discovery não viu nenhuma. Confira se as câmeras estão ligadas e no mesmo Wi-Fi.");
+                log(session, triedEarly.isEmpty()
+                        ? "Varredura concluída: nenhuma câmera respondeu na porta 5000 em "
+                                + prefix + "1-254 e o WS-Discovery não viu nenhuma. Confira se as câmeras estão ligadas e no mesmo Wi-Fi."
+                        : "Varredura concluída: só responderam os endereços já tentados no Passo 0b, "
+                                + "e nenhum é a câmera deste canal.");
                 session.status = "nenhuma câmera na rede";
                 return null;
             }
@@ -1519,6 +1684,7 @@ public class CamRecorder {
             hit.firmware = fp.firmware;
             hit.identity = fp.rawIdentity();
             hit.identityWeak = fp.mac.isEmpty();
+            noteMacIp(ctx, fp.mac, ip);
         } catch (Exception ignored) {
         }
         try {
@@ -2463,6 +2629,10 @@ public class CamRecorder {
         } else {
             session.status = "confirmando identidade\u2026";
             fp = fingerprintCamera(ip, user, pass, onvifPort);
+            // Mesmo sendo outra camera neste IP, a leitura alimenta o
+            // registro compartilhado: o canal dono dela acha o IP novo
+            // sem varredura (v1.13).
+            noteMacIp(ctx, fp.mac, ip);
             if (!storedMac.isEmpty()) {
                 if (fp.mac.isEmpty()) {
                     if (!liveOnlyWanted)
@@ -2554,6 +2724,7 @@ public class CamRecorder {
             // que a camera ja aceitou a senha (pode ter estado ocupada).
             log(session, "Senha provada, mas MAC ainda vazio. Repetindo leitura ONVIF...");
             Fingerprint fp2 = fingerprintCamera(ip, user, pass, onvifPort);
+            noteMacIp(ctx, fp2.mac, ip);
             if (!fp2.mac.isEmpty()) fp = fp2;
             else log(session, "MAC continua vazio apos a prova de senha. Motivo: " + fp2.diag);
         }

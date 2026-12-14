@@ -2,6 +2,9 @@
 # Build OFICIAL: pacote com.christian.nvcat, nome NV-CAT.
 # A variante de teste (build-teste.sh) usa o mesmo codigo-fonte
 # com pacote/nome separados.
+# v1.13 oficial (14/12/2026): registro compartilhado MAC->IP entre
+# canais + Passo 0b na descoberta (reconexao rapida quando os IPs
+# rodam), sem mudar identidade/autenticacao.
 # v1.12 oficial (14/12/2026): promove o Teste v1.12 (code 112)
 # sem mudanca de codigo -- site local sob demanda + presenca,
 # Google Drive (OAuth PKCE, client iOS oficial do bundle
@@ -21,10 +24,10 @@ BT="$HOME/workspace/android-build/sdk-manual/build-tools/android-14"
 AJAR="$HOME/workspace/android-build/sdk-manual/platforms/android-34/android.jar"
 APP="$HOME/workspace/android-build/nv-cat"
 OUT="$APP/build"
-APK="$HOME/workspace/your_files/NV-CAT v1.12.apk"
-# Falha alto se o manifesto oficial nao for o da v1.12.
-for esperado in 'package="com.christian.nvcat"' 'android:versionCode="112"' \
-    'android:versionName="1.12"' 'android:label="NV-CAT"' \
+APK="$HOME/workspace/your_files/NV-CAT v1.13.apk"
+# Falha alto se o manifesto oficial nao for o da v1.13.
+for esperado in 'package="com.christian.nvcat"' 'android:versionCode="113"' \
+    'android:versionName="1.13"' 'android:label="NV-CAT"' \
     'android:minSdkVersion="23"' 'android:targetSdkVersion="34"' \
     'android.permission.FOREGROUND_SERVICE_SPECIAL_USE' \
     'android:foregroundServiceType="specialUse"' \
