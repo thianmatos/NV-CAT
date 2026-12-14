@@ -41,6 +41,7 @@ public class AudioPipe {
     private boolean decoderFailed = false;
     private long pcmSamplesFed = 0;
     private long firstPcmNano = 0;
+    private long nextPcmNano = 0; // quando o proximo pacote deveria chegar
     public long packets = 0;
     public long aacFrames = 0;
 
@@ -105,6 +106,24 @@ public class AudioPipe {
                     pcm[i * 2 + 1] = (byte) ((v >> 8) & 0xFF);
                 }
                 if (!muted) playPcm(pcm);
+                // v1.21: sincronia com o video. O relogio do audio
+                // e a contagem de amostras; se um pacote atrasa ou
+                // se perde na rede, sem preencher o buraco o audio
+                // inteiro adianta em relacao ao video (campo 14/12:
+                // "atrasado ou adiantado"). Preenche com silencio o
+                // tempo que faltou, ancorado na parede.
+                long agora = System.nanoTime();
+                long durPacoteNs = (long) len * 1000000000L
+                        / sampleRate / channels;
+                if (nextPcmNano != 0 && agora > nextPcmNano + 40000000L) {
+                    long faltaNs = Math.min(agora - nextPcmNano,
+                            2000000000L);
+                    int amostrasSilencio = (int) (faltaNs * sampleRate
+                            / 1000000000L) * channels;
+                    if (amostrasSilencio > 0)
+                        encodePcm(new byte[amostrasSilencio * 2]);
+                }
+                nextPcmNano = Math.max(nextPcmNano, agora) + durPacoteNs;
                 encodePcm(pcm);
             } else if (codec == CODEC_AAC) {
                 List<byte[]> aus = parseAacAus(data, offset, len);
@@ -212,7 +231,9 @@ public class AudioPipe {
                         + "Hz x" + channels + " para gravacao.");
             }
             int idx = encoder.dequeueInputBuffer(0);
-            if (idx >= 0) {
+            if (idx < 0) {
+                pcmSamplesFed += pcm.length / 2 / channels;
+            } else {
                 ByteBuffer buf = encoder.getInputBuffer(idx);
                 buf.clear();
                 int n = Math.min(pcm.length, buf.remaining());
