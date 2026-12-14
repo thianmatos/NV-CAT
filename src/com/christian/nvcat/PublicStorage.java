@@ -193,6 +193,40 @@ public class PublicStorage {
         }
     }
 
+    // v1.18: copia publica do registro .txt, p/ anexar manualmente
+    // no Arquivos se algum app de compartilhamento engolir o anexo.
+    public static String salvarRegistro(Context ctx, String nome,
+                                        byte[] conteudo) {
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 29) {
+                ContentValues v = new ContentValues();
+                v.put(MediaStore.Downloads.DISPLAY_NAME, nome);
+                v.put(MediaStore.Downloads.MIME_TYPE, "text/plain");
+                v.put(MediaStore.Downloads.RELATIVE_PATH,
+                        ROOT_REL + "/logs");
+                Uri uri = ctx.getContentResolver().insert(
+                        MediaStore.Downloads.getContentUri(
+                                MediaStore.VOLUME_EXTERNAL_PRIMARY), v);
+                if (uri != null) {
+                    java.io.OutputStream os = ctx.getContentResolver()
+                            .openOutputStream(uri);
+                    if (os != null) {
+                        os.write(conteudo); os.close();
+                        return HUMAN_PATH + "/logs/" + nome;
+                    }
+                }
+            }
+            File dir = new File(ROOT_PATH, "logs");
+            if (!dir.exists()) dir.mkdirs();
+            File f = new File(dir, nome);
+            java.io.FileOutputStream fos = new java.io.FileOutputStream(f);
+            fos.write(conteudo); fos.close();
+            return HUMAN_PATH + "/logs/" + nome;
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
     public static class Entry {
         public Uri uri;
         public String name = "";

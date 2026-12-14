@@ -9521,15 +9521,22 @@ public class MainActivity extends Activity {
                                     java.util.Locale.US).format(new java.util.Date())
                             + ".txt";
                     java.io.File f = new java.io.File(dir, nome);
+                    byte[] bytes = all.getBytes("UTF-8");
                     java.io.FileOutputStream fos = new java.io.FileOutputStream(f);
-                    fos.write(all.getBytes("UTF-8"));
+                    fos.write(bytes);
                     fos.close();
+                    String copia = PublicStorage.salvarRegistro(
+                            MainActivity.this, nome, bytes);
+                    if (!copia.isEmpty())
+                        toast("Registro salvo em " + copia);
                     Uri uri = Uri.parse("content://com.christian.nvcat.updatefiles/" + nome);
                     Intent i = new Intent(Intent.ACTION_SEND);
                     i.setType("text/plain");
                     i.putExtra(Intent.EXTRA_STREAM, uri);
                     i.putExtra(Intent.EXTRA_SUBJECT, "Registro NV-CAT");
-                    i.putExtra(Intent.EXTRA_TEXT, "Registro do NV-CAT em anexo (" + nome + ").");
+                    // v1.18: SEM EXTRA_TEXT. Com texto junto, alguns
+                    // alvos (campo 14/12 17:23) pegam so o texto e
+                    // descartam o anexo .txt.
                     i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
                     // v1.17: sem ClipData a permissao de leitura nao
                     // propaga p/ o app destino em varios Androids e
