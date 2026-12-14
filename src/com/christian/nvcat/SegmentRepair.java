@@ -112,7 +112,7 @@ public class SegmentRepair {
                     if (tmp.exists()) tmp.delete();
                     byte[] data = Fmp4.readAll(f);
                     Fmp4.Info fixed = data == null ? null
-                            : Fmp4.rewriteTiming(data, fi, tmp);
+                            : Fmp4.rewriteTiming(data, fi, tmp, expectedWallMs);
                     if (fixed == null) {
                         r.detail = "reindexar timing falhou: " + fi.detail();
                         if (tmp.exists()) tmp.delete();

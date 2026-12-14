@@ -720,10 +720,25 @@ public class Fmp4 {
     // partir das amostras intactas. Retorna o Info do novo arquivo
     // ou null se nao deu.
     public static Info rewriteTiming(byte[] data, Info info, File out) {
+        return rewriteTiming(data, info, out, 0);
+    }
+
+    public static Info rewriteTiming(byte[] data, Info info, File out,
+                                     long expectedWallMs) {
         try {
             HevcConfig cfg = HevcConfig.configFromAnnexB(info.csd, info.hevc);
             if (!cfg.complete(info.hevc)) return null;
+            // v1.20: reparo usa o tempo de PAREDE real do segmento.
+            // Antes assumia 15fps fixos: segmento de 61s com 610
+            // amostras (camera entregou ~10fps) virava 40s e o
+            // video tocava acelerado, com pulinhos (campo 14/12).
             long nominal = info.nominalDurUs();
+            if (expectedWallMs > 0 && !info.samples.isEmpty()) {
+                long porAmostra = expectedWallMs * 1000L
+                        / info.samples.size();
+                if (porAmostra >= 30000L && porAmostra <= 150000L)
+                    nominal = porAmostra;
+            }
             Writer w = new Writer(out, info.hevc, cfg.vps, cfg.sps,
                     cfg.pps, info.width, info.height);
             for (int i = 0; i < info.samples.size(); i++) {
@@ -734,7 +749,11 @@ public class Fmp4 {
             }
             w.close();
             Info check = parse(out);
-            return check.playable() && !check.brokenTiming() ? check : null;
+            boolean durOk = !check.brokenTiming()
+                    || (expectedWallMs > 0 && Math.abs(
+                            check.durationUs / 1000 - expectedWallMs)
+                            <= Math.max(4000L, expectedWallMs * 15 / 100));
+            return check.playable() && durOk ? check : null;
         } catch (Exception e) {
             return null;
         }
