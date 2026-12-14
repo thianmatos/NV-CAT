@@ -2878,9 +2878,22 @@ public class CamRecorder {
         audioPipeF = audioPipe;
         boolean audioActive = false;
 
-        udp = new DatagramSocket();
-        int clientPort = udp.getLocalPort();
-        if (clientPort % 2 != 0) { udp.close(); udp = new DatagramSocket(clientPort + 1); clientPort++; }
+        // v1.14: porta UDP par sem nunca bindar porta especifica.
+        // Antes: se a efemera sorteada era impar, tentava porta+1
+        // direto -- se outro canal/sessao ocupava essa porta, o
+        // bind falhava (EADDRINUSE) e derrubava a sessao inteira,
+        // mesmo quando o transporte seria TCP interleaved e o UDP
+        // nem seria usado (campo 14/12/2026, canal 1 perdeu ~36s).
+        // Agora sorteia outra efemera ate cair uma par.
+        udp = null;
+        int clientPort = -1;
+        for (int tent = 0; tent < 20 && udp == null; tent++) {
+            DatagramSocket cand = new DatagramSocket();
+            int p = cand.getLocalPort();
+            if (p % 2 == 0) { udp = cand; clientPort = p; }
+            else cand.close();
+        }
+        if (udp == null) throw new Exception("sem porta UDP par livre");
         udp.setSoTimeout(5000);
         session.activeRtsp = rtsp;
         session.activeUdp = udp;
