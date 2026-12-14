@@ -41,6 +41,17 @@ public class TimelineView extends View {
     private int playheadColor = Color.rgb(23, 32, 48);
     private boolean scrubbing = false;
     private boolean tvSelector = false;
+    // v1.09-teste: timeline so de exibicao (aba Gravacoes).
+    // Toque/arrasto/pinca na trilha NAO busca nem abre
+    // reproducao -- quem abre e o botao "Reproduzir Gravação";
+    // zoom e barra de rolagem continuam funcionando.
+    private boolean displayOnly = false;
+    // Barra de rolagem sincronizada (v1.09-teste).
+    private View scrollBar;
+    // v1.09-teste: janela deslizada na mao (barra de rolagem)
+    // nao e puxada de volta pelo playhead da reproducao; volta
+    // a seguir sozinha quando o playhead reentra na janela.
+    private boolean windowManual = false;
     private boolean pinching = false;
     private final ScaleGestureDetector scaleDetector;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -90,6 +101,12 @@ public class TimelineView extends View {
     }
 
     public void setListener(Listener l) { listener = l; }
+    public void setDisplayOnly(boolean only) {
+        displayOnly = only;
+        if (only) scrubbing = false;
+    }
+    public boolean isDisplayOnly() { return displayOnly; }
+    public void setScrollBar(View bar) { scrollBar = bar; }
     // TV v0.2: seletor cinza sombreado + zoom sutil ao focar.
     public void setTvSelector(boolean tv) { tvSelector = tv; }
     public void setColors(int track, int fill, int live, int text, int head) {
@@ -107,6 +124,7 @@ public class TimelineView extends View {
         playhead = Math.max(dayStart,
                 Math.min(dayStart + 24L * 3600000L, playheadIn));
         invalidate();
+        if (scrollBar != null) scrollBar.invalidate();
     }
     public boolean isScrubbing() { return scrubbing; }
     // v0.30: playhead acompanha a reproducao sem redesenhar a
@@ -115,7 +133,10 @@ public class TimelineView extends View {
         if (scrubbing) return;
         playhead = Math.max(dayStart,
                 Math.min(dayStart + 24L * 3600000L, timeMs));
-        keepPlayheadVisible();
+        if (windowManual && playhead >= windowStart
+                && playhead <= windowStart + windowDur)
+            windowManual = false;
+        if (!windowManual) keepPlayheadVisible();
         invalidate();
     }
     public void updateBands(List<TimelineMath.Band> bandsIn) {
@@ -137,7 +158,19 @@ public class TimelineView extends View {
         scrubbing = false;
         if (listener != null) listener.onOpen(playhead);
     }
+    public long getDayStart() { return dayStart; }
     public long getWindowStart() { return windowStart; }
+    // v1.09-teste: desliza a janela (barra de rolagem) sem
+    // mexer no playhead nem buscar reproducao.
+    public void setWindowStart(long ws) {
+        long clamped = TimelineMath.clampWindowStart(dayStart, ws,
+                windowDur);
+        if (clamped == windowStart) { invalidate(); return; }
+        windowStart = clamped;
+        windowManual = true;
+        notifyWindow();
+        invalidate();
+    }
     public long getWindowDur() { return windowDur; }
     public long getPlayhead() { return playhead; }
 
@@ -151,6 +184,8 @@ public class TimelineView extends View {
         windowDur = newDur;
         windowStart = TimelineMath.clampWindowStart(dayStart,
                 center - newDur / 2, windowDur);
+        windowManual = playhead < windowStart
+                || playhead > windowStart + windowDur;
         notifyWindow();
         invalidate();
     }
@@ -158,6 +193,7 @@ public class TimelineView extends View {
     public void goToNow() {
         long now = System.currentTimeMillis();
         playhead = now;
+        windowManual = false;
         windowStart = TimelineMath.clampWindowStart(dayStart,
                 now - windowDur + windowDur / 10, windowDur);
         if (listener != null) listener.onScrub(playhead);
@@ -167,6 +203,7 @@ public class TimelineView extends View {
 
     private void notifyWindow() {
         if (listener != null) listener.onWindowChanged(windowStart, windowDur);
+        if (scrollBar != null) scrollBar.invalidate();
     }
 
     private float timeToX(long t) {
@@ -287,7 +324,10 @@ public class TimelineView extends View {
         for (long t = firstTick; t <= windowStart + windowDur; t += step) {
             float x = timeToX(t);
             paint.setStrokeWidth(density);
-            canvas.drawLine(x, trackTop, x, trackTop + 6 * density, paint);
+            // v1.08-teste: risquinho do relogio ACIMA da trilha,
+            // nunca dentro da faixa azul -- dentro ele parecia
+            // uma marca de parada da reproducao (campo 14/12).
+            canvas.drawLine(x, trackTop - 6 * density, x, trackTop, paint);
             String label = tickFmt.format(new Date(t));
             float tw = paint.measureText(label);
             float lx = Math.max(0, Math.min(w - tw, x - tw / 2));
@@ -313,6 +353,9 @@ public class TimelineView extends View {
     }
 
     @Override public boolean onTouchEvent(MotionEvent e) {
+        // v1.09-teste: so exibicao -- o toque atravessa (a
+        // pagina rola) e nada de busca/reproducao pela trilha.
+        if (displayOnly) return false;
         scaleDetector.onTouchEvent(e);
         if (pinching || e.getPointerCount() > 1) {
             scrubbing = false;
@@ -322,6 +365,7 @@ public class TimelineView extends View {
             case MotionEvent.ACTION_DOWN:
             case MotionEvent.ACTION_MOVE:
                 scrubbing = true;
+                windowManual = false;
                 if (getParent() != null)
                     getParent().requestDisallowInterceptTouchEvent(true);
                 playhead = xToTime(e.getX());
@@ -353,6 +397,20 @@ public class TimelineView extends View {
     // TV box / D-pad: esquerda/direita anda pelo relogio,
     // OK abre a reproducao no horario.
     @Override public boolean onKeyDown(int keyCode, KeyEvent e) {
+        // v1.09-teste: so exibicao no D-pad -- setas deslizam
+        // a JANELA (igual a barra de rolagem), OK nao abre nada
+        // (o botao "Reproduzir Gravação" e o caminho, tambem na TV).
+        if (displayOnly) {
+            if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT
+                    || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) {
+                long step = Math.max(60000L, windowDur / 4)
+                        * (keyCode == KeyEvent.KEYCODE_DPAD_LEFT
+                                ? -1 : 1);
+                setWindowStart(windowStart + step);
+                return true;
+            }
+            return super.onKeyDown(keyCode, e);
+        }
         // Segurar acelera: passo x1/x2/x4/x8 conforme repete.
         long mult = e.getRepeatCount() < 6 ? 1
                 : e.getRepeatCount() < 14 ? 2

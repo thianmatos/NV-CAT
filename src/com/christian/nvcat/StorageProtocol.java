@@ -234,4 +234,60 @@ public class StorageProtocol {
             out.close();
         } catch (Exception ignored) {}
     }
+
+    // ---------- v1.12-teste: metadados p/ site local/manifestos ----------
+    // Inicio do segmento: o nome AAAA-MM-DD_HH-MM-SS manda (fuso do
+    // aparelho que gravou). Sem nome valido, cai no mtime - 60s.
+    public static long segmentStartMs(File f, long modifiedMs) {
+        try {
+            String n = f.getName();
+            if (n.length() >= 19)
+                return new SimpleDateFormat("yyyy-MM-dd_HH-mm-ss",
+                        Locale.US).parse(n.substring(0, 19)).getTime();
+        } catch (Exception ignored) {}
+        long m = modifiedMs > 0 ? modifiedMs : f.lastModified();
+        return m > 60000 ? m - 60000 : m;
+    }
+
+    // Fim REAL do segmento (mesma regra do recEnd da timeline,
+    // v1.08): mtime do fechamento dentro da janela plausivel;
+    // fora dela, padrao inicio+63s. Proximo segmento limita.
+    public static long segmentEndMs(long startMs, long modifiedMs,
+                                    long nextStartMs) {
+        long end = startMs + 63000;
+        if (modifiedMs > startMs + 1000 && modifiedMs < startMs + 75000)
+            end = modifiedMs;
+        if (nextStartMs > startMs + 1000 && end > nextStartMs)
+            end = nextStartMs;
+        return Math.max(end, startMs + 1000);
+    }
+
+    // Codec pelo cabecalho do MP4 (caixas hvc1/hev1 = H.265,
+    // avc1 = H.264), lendo so o comeco do fluxo. "" se nao souber.
+    public static String sniffCodec(java.io.InputStream in) {
+        if (in == null) return "";
+        try {
+            byte[] buf = new byte[65536];
+            int total = 0, n;
+            while (total < buf.length
+                    && (n = in.read(buf, total, buf.length - total)) > 0)
+                total += n;
+            String head = new String(buf, 0, total, "ISO-8859-1");
+            if (head.contains("hvc1") || head.contains("hev1"))
+                return "h265";
+            if (head.contains("avc1")) return "h264";
+        } catch (Exception ignored) {
+        } finally {
+            try { in.close(); } catch (Exception ignored) {}
+        }
+        return "";
+    }
+
+    public static String sniffCodec(File f) {
+        try {
+            return sniffCodec(new java.io.FileInputStream(f));
+        } catch (Exception e) {
+            return "";
+        }
+    }
 }

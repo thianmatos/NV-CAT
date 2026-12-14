@@ -504,6 +504,12 @@ public class LiveView extends TextureView implements CamRecorder.FrameListener {
         }
     }
 
+    // Resolucao real do stream decodificado (SDP/conjuntos em
+    // banda). A foto usa isto para desfazer o esticamento do
+    // getBitmap() (ver MainActivity.normalizePhotoAspect).
+    public int streamWidth() { return width; }
+    public int streamHeight() { return height; }
+
     public synchronized void releasePlayer() {
         released = true;
         releaseCodec();

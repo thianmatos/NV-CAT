@@ -43,6 +43,11 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
+import android.widget.SeekBar;
+import android.view.TextureView;
+import android.graphics.SurfaceTexture;
+import android.view.Surface;
+import android.media.MediaActionSound;
 import android.view.SurfaceView;
 import android.view.SurfaceHolder;
 
@@ -72,7 +77,7 @@ import java.util.Locale;
 public class MainActivity extends Activity {
     private static final String PREFS = "nvcat";
     private final Handler handler = new Handler();
-    private int screen = 0; // 0 inicio, 1 ao vivo, 2 gravacoes, 3 ajustes, 4 canal, 5 fullscreen, 6 playback
+    private int screen = 0; // 0 inicio, 1 ao vivo, 2 gravacoes, 3 ajustes, 4 canal, 5 fullscreen, 6 playback, 7 diagnostico, 8 galeria, 9 trecho da galeria, 10 foto da galeria em tela cheia
     private int editChannel = -1;
     private int liveChannel = -1;
     private String playbackPath = "";
@@ -119,6 +124,45 @@ public class MainActivity extends Activity {
     private long clipDayStart = 0;
     private String lastClipUri = "";
     private String lastClipPath = "";
+    // Galeria NV-CAT (v0.58-teste): fotos ao vivo e trechos
+    // exportados em pastas proprias visiveis na galeria do
+    // aparelho; icone animado da foto voa do botao ao centro e
+    // abre a foto na galeria do app ao tocar.
+    private int galleryFilter = 0; // 0 tudo, 1 fotos, 2 trechos
+    private List<PublicStorage.GalleryItem> galleryItems = null;
+    // v0.69-teste: selecao multipla da galeria (pressionar e
+    // segurar vibra e entra no modo com o item ja selecionado).
+    private boolean gallerySelecting = false;
+    private final java.util.Set<String> gallerySelected =
+            new java.util.HashSet<String>();
+    private final java.util.Map<String, View> galleryCellViews =
+            new java.util.HashMap<String, View>();
+    private final java.util.Map<String, TextView> galleryCheckViews =
+            new java.util.HashMap<String, TextView>();
+    private TextView gallerySelCount = null;
+    private Button gallerySelDelete = null;
+    private PublicStorage.GalleryItem galleryViewerItem = null;
+    // v0.79-teste: trecho em tela cheia igual a foto; posicao e
+    // pausa preservadas ao entrar/sair da tela cheia.
+    private long galleryClipResumeMs = 0;
+    private boolean galleryClipResumePaused = false;
+    private boolean galleryClipEnded = false;
+    private String galleryClipResumeUri = "";
+    private final java.util.Map<String, Bitmap> galleryThumbs =
+            new java.util.HashMap<String, Bitmap>();
+    private ImageView photoFlyIcon = null;
+    // v0.65-teste: enquanto a foto salva, polaroide imprimindo
+    // (foto saindo da camera em loop) no lugar do icone clicavel.
+    private View photoFlyBox = null;
+    private PublicStorage.GalleryItem photoFlyItem = null;
+    // v0.67: salvamento rapido trocava a polaroide pelo icone
+    // antes dela ser vista (print 07:38: icone da galeria com o
+    // toast 'Salvando foto...' ainda na tela). Tempo minimo
+    // visivel da polaroide + item pendente ate a troca.
+    private long photoFlyStartedAt = 0;
+    private PublicStorage.GalleryItem photoFlyPending = null;
+    private boolean photoFlyOpenWhenReady = false;
+    private Runnable photoFlyDismiss = null;
     private Button pbClipButton;
     private Button pbShareButton;
     // Apagar gravacoes (v0.23): a exclusao espera alguns segundos
@@ -130,6 +174,11 @@ public class MainActivity extends Activity {
     // nao responder length()/exists() pelo caminho cru (armazenamento
     // com escopo), entao o tamanho oficial e o da entrada publica.
     private final java.util.Map<String, Long> publicSizes =
+            new java.util.HashMap<String, Long>();
+    // v1.08-teste: DATE_MODIFIED do MediaStore por caminho. E o
+    // horario em que o segmento fechou -- o fim REAL dele na
+    // linha do tempo (segmento parcial de 33s nao vira 63s).
+    private final java.util.Map<String, Long> publicModified =
             new java.util.HashMap<String, Long>();
     // v0.27 performance: varredura de gravacoes (MediaStore +
     // pastas recursivas) fora da thread da UI, com cache. Antes
@@ -158,6 +207,9 @@ public class MainActivity extends Activity {
     private TextView tvLiveHint;
     private boolean fullscreenLandscape = true;
     private boolean controlPanelVisible = true;
+    // v0.85: estado assumido da luz LED por canal (ONVIF nao
+    // garante leitura; o botao reflete o ultimo comando aceito).
+    private final boolean[] ledOn = new boolean[10];
     private Runnable ptzRenew;
     private Runnable autoHidePanel;
     private Runnable scheduleAutoHidePanel;
@@ -487,6 +539,7 @@ public class MainActivity extends Activity {
         return base * mult;
     }
     private void stopPtz(boolean sendStop) {
+        Onvif.ptzRapidStop();
         if (ptzRenew != null) {
             handler.removeCallbacks(ptzRenew);
             ptzRenew = null;
@@ -522,6 +575,11 @@ public class MainActivity extends Activity {
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
         MemProfile.init(this);
+        // Som de fotografia pre-carregado (load assincrono).
+        try {
+            shutterSound = new MediaActionSound();
+            shutterSound.load(MediaActionSound.SHUTTER_CLICK);
+        } catch (Exception ignored) {}
         DiagLog.log("NV-CAT v" + appVersion() + " abriu. Android " + android.os.Build.VERSION.RELEASE
                 + " sdk=" + android.os.Build.VERSION.SDK_INT
                 + " aparelho=" + android.os.Build.MODEL);
@@ -534,6 +592,12 @@ public class MainActivity extends Activity {
                 if (prev != null) prev.uncaughtException(th, e);
             }
         });
+        handleDriveRedirect(getIntent());
+        DriveStorage.kick(this);
+        // v1.12-teste: site local (desligado por padrao; so ouve
+        // se ligado + senha nos Ajustes) + heartbeat de presenca.
+        LocalSiteServer.sync(this);
+        DriveStorage.startPresenceHeartbeat(this);
         requestNeededPermissions();
         // v0.32: tira as gravacoes da galeria (.nomedia + MIME
         // generico nas linhas ja indexadas), em segundo plano.
@@ -588,8 +652,41 @@ public class MainActivity extends Activity {
         }
     }
 
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleDriveRedirect(intent);
+    }
+
+    // v1.06-teste: retorno do login Google (esquema reverso do client ID).
+    private void handleDriveRedirect(Intent intent) {
+        if (intent == null || !DriveStorage.isRedirect(intent.getData()))
+            return;
+        final Uri uri = intent.getData();
+        toast("Concluindo login Google…");
+        new Thread(new Runnable() {
+            @Override public void run() {
+                final String error =
+                        DriveStorage.handleRedirect(MainActivity.this, uri);
+                handler.post(new Runnable() {
+                    @Override public void run() {
+                        if (error != null) toast(error);
+                        else toast("Google Drive conectado"
+                                + (DriveStorage.accountEmail(MainActivity.this)
+                                        .isEmpty() ? "."
+                                        : ": " + DriveStorage.accountEmail(
+                                                MainActivity.this)));
+                        if (screen == 3) showScreen(3);
+                    }
+                });
+            }
+        }, "nvcat-drive-login").start();
+    }
+
     @Override protected void onResume() {
         super.onResume();
+        // Site local: garante o estado pedido nos Ajustes.
+        LocalSiteServer.sync(this);
         // Voltou da tela de permissao de instalacao com download
         // pronto: abre o instalador.
         if (pendingUpdateFile != null && canInstallPackages())
@@ -1025,6 +1122,22 @@ public class MainActivity extends Activity {
             if (v != null && v.hasVibrator()) v.vibrate(28);
         } catch (Exception ignored) {}
     }
+    // v0.70-teste: vibracao forte e consistente ao ENTRAR no modo
+    // de selecao da galeria (pressionar e segurar). O buzz() de
+    // 28ms dos toques comuns era fraco demais nesse gesto; os
+    // demais toques continuam como estavam.
+    private void buzzStrong() {
+        try {
+            Vibrator v = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
+            if (v == null || !v.hasVibrator()) return;
+            if (android.os.Build.VERSION.SDK_INT >= 26) {
+                v.vibrate(android.os.VibrationEffect.createOneShot(
+                        110, android.os.VibrationEffect.DEFAULT_AMPLITUDE));
+            } else {
+                v.vibrate(110);
+            }
+        } catch (Exception ignored) {}
+    }
     private void pressedStyle(Button b, boolean pressed, int normalColor, int normalText) {
         b.setPressed(pressed);
         b.setBackground(pressed ? rounded(accent(), 999)
@@ -1136,26 +1249,35 @@ public class MainActivity extends Activity {
                     // Back nao ressuscita tela de detalhe antiga.
                     tvBackStack.clear();
                 } else if (fromTop || screen == 6 || screen == 7
-                        || screen == 4) {
+                        || screen == 4 || screen == 8 || screen == 9) {
                     tvBackStack.add(screen);
                 }
             }
             tvBackNavigating = false;
         }
+        // v0.79-teste: painel <-> tela cheia do trecho preserva
+        // posicao/pausa (o player e recriado na outra tela).
+        if ((screen == 9 && which == 10)
+                || (screen == 10 && which == 9))
+            captureGalleryClipState();
         stopSegmentPlayer();
         stopLivePlayers();
         screen = which;
         boolean pbFs = which == 6 && playbackFullscreen;
+        // v0.61-teste: foto da galeria em tela cheia horizontal.
+        boolean galleryFs = which == 10;
         if (!isTv()) {
-            if (which == 6) setRequestedOrientation(playbackFullscreen
-                    ? ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
-                    : ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+            if (galleryFs || (which == 6 && playbackFullscreen))
+                setRequestedOrientation(
+                        ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
+            else if (which == 6) setRequestedOrientation(
+                    ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
             else setRequestedOrientation(
                     ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
         }
         FrameLayout root = new FrameLayout(this);
-        root.setBackgroundColor(pbFs ? Color.BLACK : bg());
-        if (pbFs) {
+        root.setBackgroundColor(pbFs || galleryFs ? Color.BLACK : bg());
+        if (pbFs || galleryFs) {
             // Imersivo: sem barras do sistema sobre o video.
             try {
                 getWindow().getDecorView().setSystemUiVisibility(
@@ -1178,6 +1300,21 @@ public class MainActivity extends Activity {
                 getWindow().getDecorView().setSystemUiVisibility(flags);
             } catch (Exception ignored) {}
             systemBars(bg(), !isDark());
+        }
+        if (galleryFs) {
+            // Sem ScrollView/nav: foto ocupa a tela inteira e o
+            // gesto de pinca/pan e so dela.
+            if (galleryViewerItem != null && galleryViewerItem.video)
+                buildGalleryClipFullscreen(root);
+            else
+                buildGalleryPhotoFullscreen(root);
+            setContentView(root);
+            if (isTv()) {
+                killLayoutTransitions(root);
+                wireTvFocusOrder(root);
+                restoreTvFocus(root, which);
+            }
+            return;
         }
         ScrollView scroll = new ScrollView(this);
         scroll.setClipToPadding(false);
@@ -1207,6 +1344,8 @@ public class MainActivity extends Activity {
         else if (which == 4) buildChannelForm(content);
         else if (which == 6) buildPlayback(content);
         else if (which == 7) buildDiagnostics(content);
+        else if (which == 8) buildGallery(content);
+        else if (which == 9) buildGalleryViewer(content);
         if (!pbFs) root.addView(bottomNav(), navParams());
         if (isTv()) killLayoutTransitions(root);
         setContentView(root);
@@ -1233,7 +1372,7 @@ public class MainActivity extends Activity {
     // repintura completa a cada mudanca.
     private int navSelectedIndex() {
         if (screen == 5) return 1;
-        if (screen == 6) return 2;
+        if (screen == 6 || screen == 8 || screen == 9 || screen == 10) return 2;
         if (screen == 7) return 3;
         return screen >= 0 && screen <= 3 ? screen : 0;
     }
@@ -2039,23 +2178,23 @@ public class MainActivity extends Activity {
         }
         GridLayout grid = new GridLayout(this);
         grid.setColumnCount(isTv() ? 4 : 2);
-        content.addView(grid, matchWrap(18));
-        addStat(grid, softBlue(), channels.size() + "", "câmeras configuradas");
-        statOnline = addStat(grid, softGreen(), online + "", "online agora");
-        statRecording = addStat(grid, softPink(), recording + "", "gravando");
-        addStat(grid, softPeach(), storageFreeLabel(), "livres no armazenamento");
+        content.addView(grid, matchWrap(16));
+        addStat(grid, softBlue(), channels.size() + "", "câmeras configuradas", 0);
+        statOnline = addStat(grid, softGreen(), online + "", "online agora", 1);
+        statRecording = addStat(grid, softPink(), recording + "", "gravando", 2);
+        addStat(grid, softPeach(), storageFreeLabel(), "livres no armazenamento", 3);
 
         LinearLayout actions = cardBox(card());
-        content.addView(actions, matchWrap(16));
+        content.addView(actions, matchWrap(12));
         actions.addView(text("Servidor NVR", 18, fg(), true));
         actions.addView(text("Gravação em segmentos de 1 minuto, identidade por MAC "
-                + "+ prova de senha. Nunca grava a câmera errada.", 14, muted(), false));
+                + "+ prova de senha. Nunca grava a câmera errada.", 14, muted(), false),
+                matchWrap(4));
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setPadding(0, dp(12), 0, 0);
-        recordToggle = oneLine(pillButton("Ligar gravação", softPink(), fg()), 15);
+        row.setPadding(0, dp(14), 0, 0);
+        recordToggle = oneLine(pillButton("\u25cf Ligar gravação", softPink(), fg()), 15);
         recordToggle.setTag("home_record");
-        setBtnIcon(recordToggle, R.drawable.ic_record, fg());
         recordToggle.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (configuredChannels().isEmpty()) { toast("Adicione uma câmera primeiro."); return; }
@@ -2089,14 +2228,14 @@ public class MainActivity extends Activity {
             }
         });
         LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(56));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(54));
         row.addView(recordToggle, rp);
         actions.addView(row);
         actions.addView(text("Um toque liga. Gravando, o mesmo botão fica vermelho; "
-                + "toque de novo para parar.", 13, muted(), false), matchWrap(8));
+                + "toque de novo para parar.", 13, muted(), false), matchWrap(10));
         updateRecordToggle();
 
-        content.addView(text("Canais", 20, fg(), true), matchWrap(20));
+        content.addView(text("Canais", 20, fg(), true), matchWrap(18));
         if (channels.isEmpty()) {
             LinearLayout empty = cardBox(card());
             content.addView(empty, matchWrap(10));
@@ -2105,7 +2244,9 @@ public class MainActivity extends Activity {
                     + "digite o IP da câmera.", 14, muted(), false));
         }
         for (final int ch : channels) content.addView(channelCard(ch), matchWrap(12));
-        Button add = oneLine(pillButton("+ Adicionar câmera", Color.BLACK, Color.WHITE), 15);
+        Button add = oneLine(pillButton("+ Adicionar câmera",
+                isDark() ? Color.WHITE : Color.BLACK,
+                isDark() ? Color.BLACK : Color.WHITE), 15);
         add.setTag("home_add");
         add.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
@@ -2115,10 +2256,10 @@ public class MainActivity extends Activity {
                 toast("Limite de canais atingido.");
             }
         });
-        LinearLayout.LayoutParams ap = matchWrap(16);
+        LinearLayout.LayoutParams ap = matchWrap(14);
         ap.height = dp(54);
         content.addView(add, ap);
-        Button diagBtn = oneLine(pillButton("Diagnóstico", Color.rgb(220,235,248), Color.rgb(36,54,77)), 16);
+        Button diagBtn = oneLine(pillButton("Diagnóstico", softBlue(), fg()), 15);
         diagBtn.setTag("home_diag");
         setBtnIconColor(diagBtn, R.drawable.ic_diag);
         diagBtn.setOnClickListener(new View.OnClickListener() {
@@ -2136,17 +2277,30 @@ public class MainActivity extends Activity {
         }, 1000);
     }
 
-    private TextView addStat(GridLayout grid, int color, String value, String label) {
+    private TextView addStat(GridLayout grid, int color, String value, String label,
+                             int index) {
+        // v0.83-teste: os 4 cards com a mesma altura/fonte e alinhados
+        // as bordas do conteudo (antes margens de 5dp em tudo e fonte
+        // menor no armazenamento deixavam alturas diferentes).
         LinearLayout box = cardBox(color);
-        TextView valueView = text(value, value.length() > 4 ? 21 : 26, fg(), true);
+        box.setPadding(dp(16), dp(14), dp(16), dp(14));
+        box.setMinimumHeight(dp(92));
+        TextView valueView = text(value, value.length() > 7 ? 20 : 24, fg(), true);
         valueView.setSingleLine(true);
         valueView.setEllipsize(TextUtils.TruncateAt.END);
         box.addView(valueView);
-        box.addView(text(label, 13, muted(), false));
+        TextView labelView = text(label, 13, muted(), false);
+        labelView.setMinLines(2);
+        box.addView(labelView, matchWrap(2));
+        int cols = grid.getColumnCount();
+        int col = index % cols, rowIdx = index / cols;
+        int rows = (4 + cols - 1) / cols;
         GridLayout.LayoutParams p = new GridLayout.LayoutParams();
         p.width = 0;
+        p.height = GridLayout.LayoutParams.WRAP_CONTENT;
         p.columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f);
-        p.setMargins(dp(5), dp(5), dp(5), dp(5));
+        p.setMargins(col == 0 ? 0 : dp(5), rowIdx == 0 ? 0 : dp(5),
+                col == cols - 1 ? 0 : dp(5), rowIdx == rows - 1 ? 0 : dp(5));
         grid.addView(box, p);
         return valueView;
     }
@@ -2214,10 +2368,11 @@ public class MainActivity extends Activity {
     private void updateRecordToggle() {
         if (recordToggle == null) return;
         boolean rec = recordingDesired();
-        recordToggle.setText(rec ? "\u25cf Gravando" : "Ligar gravação");
+        // v0.83-teste: ponto no proprio rotulo -- o compound drawable
+        // ficava encostado na esquerda, longe do texto centrado.
+        recordToggle.setText(rec ? "\u25cf Gravando" : "\u25cf Ligar gravação");
         recordToggle.setBackground(pillBg(rec ? accent() : softPink()));
         recordToggle.setTextColor(rec ? Color.WHITE : fg());
-        setBtnIcon(recordToggle, R.drawable.ic_record, rec ? Color.WHITE : fg());
     }
     private final java.util.Set<Integer> autoBindTried =
             java.util.Collections.synchronizedSet(new java.util.HashSet<Integer>());
@@ -2275,15 +2430,15 @@ public class MainActivity extends Activity {
                         : " · MAC …" + chMac(ch).substring(Math.max(0, chMac(ch).length() - 5))),
                 14, muted(), false);
         channelStateViews.put(ch, stateView);
-        box.addView(stateView);
+        box.addView(stateView, matchWrap(3));
         TextView statusView = text(channelStatusLine(ch), 13, muted(), false);
         if (channelStatusLine(ch).isEmpty())
             statusView.setVisibility(View.GONE);
         channelStatusViews.put(ch, statusView);
-        box.addView(statusView);
+        box.addView(statusView, matchWrap(2));
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setPadding(0, dp(10), 0, 0);
+        row.setPadding(0, dp(12), 0, 0);
         Button live = oneLine(pillButton("Ao vivo", softBlue(), fg()), 14);
         live.setTag("home_live_" + ch);
         live.setOnClickListener(new View.OnClickListener() {
@@ -2294,9 +2449,11 @@ public class MainActivity extends Activity {
         edit.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { editChannel = ch; showScreen(4); }
         });
-        row.addView(live);
-        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        // v0.83-teste: Ao vivo/Editar dividem a largura do card
+        // (pilulas proporcionais, nao ovais estreitos).
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(48), 1f);
+        row.addView(live, lp);
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, dp(48), 1f);
         p.leftMargin = dp(10);
         row.addView(edit, p);
         box.addView(row);
@@ -2646,42 +2803,140 @@ public class MainActivity extends Activity {
         pad.addView(b, p);
     }
 
+    // v0.85: a linha do Zoom (que nao funcionava nas cameras)
+    // vira dois botoes REDONDOS: audio (mudo) de um lado, luz LED
+    // da camera do outro. Cinza = desligado (cor do Girar), azul
+    // = ligado (cor do Foto). Foto/Girar intocados.
     private LinearLayout zoomRowFs(final int ch, int textColor, int btnColor) {
+        final boolean land = fsLandscape() && !isTv();
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER);
-        row.setPadding(dp(5), dp(5), dp(5), dp(5));
-        row.setBackground(rounded(textColor == Color.WHITE || isDark() && btnColor != Color.WHITE
-                ? Color.rgb(36,50,76) : Color.rgb(233,238,244), 999));
-        // Simbolos como icone vetorial centrado (o texto -/+ era
-        // espremido pelo padding do botao e quebrava na horizontal).
-        int zSize = fsLandscape() && !isTv() ? 40 : 44;
-        Button minus = ptzHoldButton(ch, "", 0f, 0f, -1f, btnColor);
-        minus.setContentDescription("Zoom menos");
-        minus.setPadding(0, 0, 0, 0);
-        minus.setMinWidth(0); minus.setMinimumWidth(0);
-        minus.setMinHeight(0); minus.setMinimumHeight(0);
-        setBtnIconCenter(minus, R.drawable.ic_minus, textColor);
-        ((IconButton) minus).iconSizeDp = 20;
-        minus.setLayoutParams(new LinearLayout.LayoutParams(dp(zSize), dp(zSize)));
-        row.addView(minus);
-        TextView label = text("Zoom", 15, textColor, false);
-        label.setGravity(Gravity.CENTER);
-        label.setPadding(0, 0, 0, 0);
-        label.setSingleLine(true);
-        // Largura fixa e simetrica: minus e plus ficam a mesma
-        // distancia do centro da pill, nas duas orientacoes.
-        label.setLayoutParams(new LinearLayout.LayoutParams(dp(64), dp(zSize)));
-        row.addView(label);
-        Button plus = ptzHoldButton(ch, "", 0f, 0f, 1f, btnColor);
-        plus.setContentDescription("Zoom mais");
-        plus.setPadding(0, 0, 0, 0);
-        plus.setMinWidth(0); plus.setMinimumWidth(0);
-        plus.setMinHeight(0); plus.setMinimumHeight(0);
-        setBtnIconCenter(plus, R.drawable.ic_plus, textColor);
-        ((IconButton) plus).iconSizeDp = 20;
-        plus.setLayoutParams(new LinearLayout.LayoutParams(dp(zSize), dp(zSize)));
-        row.addView(plus);
+        int size = land ? 48 : 54;
+        final int offColor = land ? Color.argb(190, 255, 255, 255)
+                : (isDark() ? Color.rgb(52, 64, 88) : Color.rgb(232, 236, 242));
+        final int offText = land ? Color.rgb(23, 32, 48) : fg();
+        final int onColor = isDark() || land
+                ? Color.rgb(64, 110, 168) : Color.rgb(106, 154, 205);
+
+        // --- Audio ---
+        LinearLayout audioCol = new LinearLayout(this);
+        audioCol.setOrientation(LinearLayout.VERTICAL);
+        audioCol.setGravity(Gravity.CENTER_HORIZONTAL);
+        final Button audioBtn = circleButton("", offColor, offText, size);
+        audioBtn.setPadding(0, 0, 0, 0);
+        audioBtn.setMinWidth(0); audioBtn.setMinimumWidth(0);
+        audioBtn.setMinHeight(0); audioBtn.setMinimumHeight(0);
+        final Runnable paintAudio = new Runnable() {
+            @Override public void run() {
+                boolean on = !CamRecorder.isAudioMuted(ch);
+                audioBtn.setBackground(pillBg(on ? onColor : offColor));
+                setBtnIconCenter(audioBtn,
+                        on ? R.drawable.ic_volume_on
+                                : R.drawable.ic_volume_off,
+                        on ? Color.WHITE : offText);
+                ((IconButton) audioBtn).iconSizeDp = 24;
+                audioBtn.setContentDescription(on
+                        ? "Audio ligado. Toque para mutar"
+                        : "Audio mutado. Toque para ouvir a camera");
+            }
+        };
+        paintAudio.run();
+        actionButton(audioBtn, offColor, offText, new Runnable() {
+            @Override public void run() {
+                if (!CamRecorder.audioAvailable(ch)
+                        && CamRecorder.isAudioMuted(ch)) {
+                    toast("Esta camera nao enviou audio (ou ainda "
+                            + "esta conectando). Veja o Diagnostico.");
+                    DiagLog.log("[canal " + (ch + 1) + "] Botao de audio: "
+                            + "sem trilha de audio nesta sessao.");
+                    return;
+                }
+                boolean nowMuted = !CamRecorder.isAudioMuted(ch);
+                CamRecorder.setAudioMuted(ch, nowMuted);
+                paintAudio.run();
+                toast(nowMuted ? "Audio mutado" : "Audio ligado");
+            }
+        });
+        audioCol.addView(audioBtn);
+        TextView audioLabel = text("Audio", 12, land
+                ? Color.rgb(23, 32, 48) : fg(), false);
+        audioLabel.setGravity(Gravity.CENTER);
+        audioCol.addView(audioLabel);
+        LinearLayout.LayoutParams acp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        audioCol.setLayoutParams(acp);
+
+        // --- Luz LED ---
+        LinearLayout ledCol = new LinearLayout(this);
+        ledCol.setOrientation(LinearLayout.VERTICAL);
+        ledCol.setGravity(Gravity.CENTER_HORIZONTAL);
+        final Button ledBtn = circleButton("", offColor, offText, size);
+        ledBtn.setPadding(0, 0, 0, 0);
+        ledBtn.setMinWidth(0); ledBtn.setMinimumWidth(0);
+        ledBtn.setMinHeight(0); ledBtn.setMinimumHeight(0);
+        final Runnable paintLed = new Runnable() {
+            @Override public void run() {
+                boolean on = ledOn[ch];
+                ledBtn.setBackground(pillBg(on ? onColor : offColor));
+                setBtnIconCenter(ledBtn, on ? R.drawable.ic_bulb
+                        : R.drawable.ic_bulb_off,
+                        on ? Color.WHITE : offText);
+                ((IconButton) ledBtn).iconSizeDp = 24;
+                ledBtn.setContentDescription(on
+                        ? "Luz LED ligada. Toque para desligar"
+                        : "Luz LED desligada. Toque para ligar");
+            }
+        };
+        paintLed.run();
+        actionButton(ledBtn, offColor, offText, new Runnable() {
+            @Override public void run() {
+                final boolean target = !ledOn[ch];
+                ledBtn.setEnabled(false);
+                toast(target ? "Procurando o comando de luz..."
+                        : "Desligando a luz LED...");
+                Onvif.setLight(chIp(ch), chOnvifPort(ch), chUser(ch),
+                        chPass(ch), target, new Onvif.LightCallback() {
+                            @Override public void onResult(
+                                    final boolean ok, final String detail) {
+                                handler.post(new Runnable() {
+                                    @Override public void run() {
+                                        ledBtn.setEnabled(true);
+                                        if (ok) {
+                                            ledOn[ch] = target;
+                                            paintLed.run();
+                                            toast(target
+                                                    ? "Luz LED ligada"
+                                                    : "Luz LED desligada");
+                                        } else {
+                                            // v0.86: sem confirmacao o
+                                            // estado nao muda (honesto).
+                                            paintLed.run();
+                                            toast("A camera nao confirmou "
+                                                    + "o comando de luz. "
+                                                    + "Veja o Diagnostico.");
+                                        }
+                                    }
+                                });
+                            }
+                        });
+            }
+        });
+        ledCol.addView(ledBtn);
+        TextView ledLabel = text("Luz", 12, land
+                ? Color.rgb(23, 32, 48) : fg(), false);
+        ledLabel.setGravity(Gravity.CENTER);
+        ledCol.addView(ledLabel);
+        LinearLayout.LayoutParams lcp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        lcp.rightMargin = dp(28);
+        ledCol.setLayoutParams(lcp);
+        // Ordem confirmada pelo Christian: Luz a esquerda,
+        // Audio a direita.
+        row.addView(ledCol);
+        row.addView(audioCol);
         return row;
     }
 
@@ -2696,14 +2951,24 @@ public class MainActivity extends Activity {
                 : Color.rgb(106, 154, 205)) : softPeach();
         int fotoText = land ? Color.WHITE : fg();
         Button snap = oneLine(pillButton("Foto", fotoColor, fotoText), 14);
-        setBtnIcon(snap, R.drawable.ic_camera, fotoText);
+        // v0.67: icone de camera do Christian adaptado para
+        // CODIGO (vetor XML ic_camera_foto, sem PNG); tint segue
+        // fotoText e o pressedStyle troca para branco, visivel
+        // no claro/escuro/pressionado.
+        setBtnIcon(snap, R.drawable.ic_camera_foto, fotoText);
         LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(
                 0, land ? dp(40) : dp(46), 1f);
         sp.rightMargin = dp(6);
         snap.setLayoutParams(sp);
-        feedbackButton(snap, fotoColor, fotoText);
-        snap.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { saveSnapshot(player, ch); }
+        // v0.59: actionButton (ACTION_UP executa), igual ao Girar.
+        // Antes era feedbackButton + OnClickListener: o listener de
+        // toque chamava pressedStyle(false) no ACTION_UP ANTES do
+        // onTouchEvent da View, que via isPressed()=false e nunca
+        // disparava o click -- o botao so mudava de cor (vermelho)
+        // e a foto/som/animacao nunca aconteciam.
+        final View snapRef = snap;
+        actionButton(snap, fotoColor, fotoText, new Runnable() {
+            @Override public void run() { saveSnapshot(player, ch, snapRef); }
         });
         row.addView(snap);
         int girarColor = land ? Color.argb(190, 255, 255, 255)
@@ -2798,7 +3063,7 @@ public class MainActivity extends Activity {
         stp.leftMargin = safeX; stp.bottomMargin = safeY;
         root.addView(statusLine, stp);
         tvLiveHint = text(ptzModeTv
-                ? "PTZ ligado · setas movem · solte para parar · OK desliga · Back volta"
+                ? "PTZ ligado · segure a seta p/ carregar · solte p/ girar · OK desliga · Back volta"
                 : "PTZ desligado · OK liga o PTZ · Back volta",
                 13, Color.WHITE, true);
         tvLiveHint.setSingleLine(true);
@@ -3175,37 +3440,37 @@ public class MainActivity extends Activity {
         back.requestFocus();
     }
 
+    private static String ptzSecs(long ms) {
+        return String.format(java.util.Locale.US, "%.1f", ms / 1000f)
+                .replace('.', ',') + "s";
+    }
+
+    // v0.96 (modelo do Christian): apertou = app manda varios
+    // comandos muito rapidamente e a camera gira seguindo o
+    // dedo em tempo real; soltou = Stop imediato. Sem carga.
     private Button ptzHoldButton(final int ch, String label,
                                  final float pan, final float tilt, final float zoom,
                                  final int normal) {
         final Button b = pillButton(label, normal, Color.WHITE);
         b.setLayoutParams(new LinearLayout.LayoutParams(dp(56), dp(42)));
         b.setOnTouchListener(new View.OnTouchListener() {
-            private Runnable renew;
             @Override public boolean onTouch(View v, MotionEvent e) {
                 int action = e.getActionMasked();
                 if (action == MotionEvent.ACTION_DOWN) {
                     pressedStyle(b, true, normal, Color.WHITE);
                     buzz();
                     if (scheduleAutoHidePanel != null) scheduleAutoHidePanel.run();
-                    if (renew != null) handler.removeCallbacks(renew);
-                    renew = new Runnable() {
-                        @Override public void run() {
-                            Onvif.ptzMove(chIp(ch), chOnvifPort(ch), chUser(ch), chPass(ch),
-                                    pan, tilt, zoom, ptzCallback());
-                            handler.postDelayed(this, 4000);
-                        }
-                    };
-                    ptzRenew = renew;
-                    renew.run();
+                    if (statusLine != null)
+                        statusLine.setText("  Girando na velocidade maxima\u2026");
+                    Onvif.ptzRapidStart(chIp(ch), chOnvifPort(ch),
+                            chUser(ch), chPass(ch), pan, tilt, zoom,
+                            ptzCallback());
                     return true;
                 }
-                if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                if (action == MotionEvent.ACTION_UP
+                        || action == MotionEvent.ACTION_CANCEL) {
                     pressedStyle(b, false, normal, Color.WHITE);
-                    if (renew != null) handler.removeCallbacks(renew);
-                    if (ptzRenew == renew) ptzRenew = null;
-                    Onvif.ptzStop(chIp(ch), chOnvifPort(ch), chUser(ch), chPass(ch),
-                            ptzCallback());
+                    Onvif.ptzRapidStop();
                     return true;
                 }
                 return true;
@@ -3226,38 +3491,157 @@ public class MainActivity extends Activity {
         };
     }
 
-    private void saveSnapshot(LiveView player, int ch) {
-        Bitmap bmp = player.snapshot();
-        if (bmp == null) { toast("Foto ainda não disponível (aguardando imagem)."); return; }
-        try {
-            File base = NvrService.storageBase(this);
-            StorageProtocol.ensureReadme(base);
-            File dir = StorageProtocol.photosDir(base, ch, chName(ch), chMac(ch),
-                    System.currentTimeMillis());
-            dir.mkdirs();
-            String name = new SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.US)
-                    .format(new Date()) + ".jpg";
-            File out = new File(dir, name);
-            FileOutputStream fos = new FileOutputStream(out);
-            bmp.compress(Bitmap.CompressFormat.JPEG, 90, fos);
-            fos.close();
-            if (NvrService.publicMode(this)) {
-                PublicStorage.ensureReadme(this);
-                PublicStorage.Entry pub = PublicStorage.publish(this, out,
-                        PublicStorage.relativeDirFor(out), "image/jpeg");
-                if (pub != null) {
-                    out.delete();
-                    toast("Foto salva em " + PublicStorage.HUMAN_PATH
-                            + ": " + pub.displayPath());
-                    return;
+    // Foto (corrigida 14/12/2026): getBitmap() da TextureView pode
+    // vir nulo/preto (superficie trocada, decoder aquecendo) e a
+    // foto "nao funcionava". Agora valida o bitmap, cai para a
+    // foto ONVIF da propria camera como reserva, aplica a marca
+    // d'agua branca no canto e registra tudo no diagnostico.
+    private void saveSnapshot(final LiveView player, final int ch,
+                              final View fromButton) {
+        DiagLog.log("Foto: toque no botao canal " + (ch + 1)
+                + " (tela cheia).");
+        // Som de fotografia + icone da galeria voando do botao
+        // para o meio da tela (clicavel: abre a foto na Galeria
+        // NV-CAT assim que terminar de salvar). Antes de capturar
+        // o bitmap: feedback imediato mesmo se getBitmap demorar.
+        playShutterSound();
+        startPhotoFlyIcon(fromButton);
+        toast("Salvando foto\u2026");
+        final Bitmap fromView = player == null ? null : player.snapshot();
+        new Thread(new Runnable() {
+            @Override public void run() {
+                String msg;
+                try {
+                    Bitmap bmp = usablePhoto(fromView) ? fromView : null;
+                    String fonte = "tela ao vivo";
+                    if (bmp == null) {
+                        byte[] jpg = CamRecorder.snapshot(chIp(ch),
+                                chUser(ch), chPass(ch));
+                        bmp = android.graphics.BitmapFactory
+                                .decodeByteArray(jpg, 0, jpg.length);
+                        fonte = "foto ONVIF da camera";
+                    }
+                    if (!usablePhoto(bmp))
+                        throw new Exception("camera nao entregou imagem");
+                    // v0.64: foto da tela ao vivo nasce esticada
+                    // (getBitmap devolve o tamanho da superficie,
+                    // ex. 1557x636 em tela cheia, ignorando a
+                    // transformacao fit-center). Normaliza para a
+                    // proporcao/resolucao do stream ANTES da marca
+                    // d'agua. Foto ONVIF ja vem certa: intocada.
+                    if ("tela ao vivo".equals(fonte))
+                        bmp = normalizePhotoAspect(bmp, player);
+                    bmp = Watermark.applyToPhoto(bmp, MainActivity.this);
+                    File base = NvrService.storageBase(MainActivity.this);
+                    StorageProtocol.ensureReadme(base);
+                    File dir = StorageProtocol.photosDir(base, ch,
+                            chName(ch), chMac(ch),
+                            System.currentTimeMillis());
+                    dir.mkdirs();
+                    String name = new SimpleDateFormat(
+                            "yyyy-MM-dd_HH-mm-ss", Locale.US)
+                            .format(new Date())
+                            + "_canal" + (ch + 1) + ".jpg";
+                    File out = new File(dir, name);
+                    FileOutputStream fos = new FileOutputStream(out);
+                    boolean ok = bmp.compress(
+                            Bitmap.CompressFormat.JPEG, 90, fos);
+                    fos.close();
+                    if (!ok || out.length() == 0)
+                        throw new Exception("falha ao gravar o JPG");
+                    DiagLog.log("Foto canal " + (ch + 1) + " salva via "
+                            + fonte + " (" + bmp.getWidth() + "x"
+                            + bmp.getHeight() + ", " + out.length()
+                            + " bytes, com marca d'agua).");
+                    msg = "Foto salva: " + out.getAbsolutePath();
+                    // Pasta propria de fotos (todas as cameras),
+                    // visivel na galeria do aparelho e na Galeria
+                    // NV-CAT. Os segmentos continuam escondidos.
+                    final PublicStorage.GalleryItem pub =
+                            PublicStorage.publishToGallery(
+                                    MainActivity.this, out, false);
+                    if (pub != null) {
+                        out.delete();
+                        msg = "Foto salva na Galeria NV-CAT ("
+                                + PublicStorage.GALLERY_PHOTOS_HUMAN
+                                + "). Toque no ícone para abrir.";
+                    } else {
+                        DiagLog.log("Foto: publicacao na galeria "
+                                + "falhou; ficou em " + out);
+                    }
+                    handler.post(new Runnable() {
+                        @Override public void run() {
+                            photoFlySaved(pub);
+                        }
+                    });
+                } catch (Exception e) {
+                    DiagLog.log("Foto canal " + (ch + 1) + " falhou: " + e);
+                    msg = "Erro ao salvar foto: " + e.getMessage();
+                    handler.post(new Runnable() {
+                        @Override public void run() {
+                            photoFlySaved(null);
+                        }
+                    });
                 }
+                final String fMsg = msg;
+                handler.post(new Runnable() {
+                    @Override public void run() { toast(fMsg); }
+                });
             }
-            toast("Foto salva: " + out.getAbsolutePath());
-        } catch (Exception e) {
-            toast("Erro ao salvar foto: " + e.getMessage());
-        }
+        }, "nvcat-foto").start();
     }
 
+    private boolean usablePhoto(Bitmap b) {
+        if (b == null || b.getWidth() < 16 || b.getHeight() < 16)
+            return false;
+        // Amostra grade 8x8: bitmap todo preto/transparente nao serve.
+        for (int i = 1; i < 8; i++)
+            for (int j = 1; j < 8; j++) {
+                int px = b.getPixel(b.getWidth() * i / 8,
+                        b.getHeight() * j / 8);
+                if (Color.alpha(px) > 16 && (Color.red(px) > 12
+                        || Color.green(px) > 12 || Color.blue(px) > 12))
+                    return true;
+            }
+        return false;
+    }
+
+    // v0.64 (14/12/2026): causa raiz da foto esticada. O
+    // TextureView.getBitmap() devolve um bitmap do tamanho da
+    // VIEW/superficie (tela cheia no A06: 1557x636, ~2,45:1),
+    // com o quadro inteiro esticado para preencher -- ele ignora
+    // a transformacao fit-center do applyTransform(). Na
+    // vertical/grade a view ja e ~16:9 (642x360), por isso la a
+    // foto saia certa. Nao foi o aumento de resolucao da marca
+    // d'agua (v0.60): a foto ja nascia deformada antes dela.
+    // Correcao: reescala o quadro INTEIRO (sem recortar -- nao
+    // ha barras pretas no bitmap, recortar cortaria a cena)
+    // para a resolucao real do stream, restaurando a geometria.
+    private Bitmap normalizePhotoAspect(Bitmap bmp, LiveView player) {
+        int rawW = bmp.getWidth(), rawH = bmp.getHeight();
+        int sw = player == null ? 0 : player.streamWidth();
+        int sh = player == null ? 0 : player.streamHeight();
+        int rot = player == null ? 0 : player.getRotationDeg();
+        if (rot == 90 || rot == 270) { int t = sw; sw = sh; sh = t; }
+        if (sw < 16 || sh < 16) { sw = 1280; sh = 720; }
+        float rawAspect = (float) rawW / rawH;
+        float streamAspect = (float) sw / sh;
+        if (Math.abs(rawAspect - streamAspect) / streamAspect < 0.01f) {
+            DiagLog.log("Foto: captura " + rawW + "x" + rawH
+                    + " ja na proporcao do stream " + sw + "x" + sh
+                    + "; sem normalizacao.");
+            return bmp;
+        }
+        Bitmap out = Bitmap.createScaledBitmap(bmp, sw, sh, true);
+        DiagLog.log("Foto: captura " + rawW + "x" + rawH
+                + " (superficie, esticada) -> normalizada "
+                + out.getWidth() + "x" + out.getHeight()
+                + " (proporcao do stream).");
+        return out;
+    }
+
+    // v0.96 TV: segurar a seta gira em tempo real (comandos
+    // rapidos), soltar para -- mesmo modelo dos botoes de toque.
     private void startPtzArrow(int ch, int keyCode) {
         float pan = 0, tilt = 0;
         if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT) pan = -1f;
@@ -3265,19 +3649,16 @@ public class MainActivity extends Activity {
         else if (keyCode == KeyEvent.KEYCODE_DPAD_UP) tilt = 1f;
         else if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN) tilt = -1f;
         else return;
-        if (ptzActiveKey == keyCode && ptzRenew != null) return;
-        if (ptzRenew != null) handler.removeCallbacks(ptzRenew);
+        if (ptzActiveKey == keyCode) return;
         ptzActiveKey = keyCode;
-        final float fPan = pan, fTilt = tilt;
-        final int fCh = ch;
-        ptzRenew = new Runnable() {
-            @Override public void run() {
-                Onvif.ptzMove(chIp(fCh), chOnvifPort(fCh), chUser(fCh),
-                        chPass(fCh), fPan, fTilt, 0f, ptzCallback());
-                handler.postDelayed(this, 4000);
-            }
-        };
-        ptzRenew.run();
+        if (statusLine != null)
+            statusLine.setText("  Girando na velocidade maxima\u2026");
+        Onvif.ptzRapidStart(chIp(ch), chOnvifPort(ch), chUser(ch),
+                chPass(ch), pan, tilt, 0f, ptzCallback());
+    }
+    private void releasePtzArrow() {
+        ptzActiveKey = 0;
+        Onvif.ptzRapidStop();
     }
     private void zapLiveChannel(int dir) {
         java.util.List<Integer> channels = configuredChannels();
@@ -3357,7 +3738,7 @@ public class MainActivity extends Activity {
                 if (down && ptzModeTv)
                     startPtzArrow(liveChannel, kc);
                 else if (!down && kc == ptzActiveKey)
-                    stopPtz(true);
+                    releasePtzArrow();
                 return true;
             }
             if (down && event.getRepeatCount() == 0
@@ -3366,7 +3747,7 @@ public class MainActivity extends Activity {
                 ptzModeTv = !ptzModeTv;
                 if (!ptzModeTv) stopPtz(true);
                 if (tvLiveHint != null) tvLiveHint.setText(ptzModeTv
-                        ? "PTZ ligado · setas movem · solte para parar · OK desliga · Back volta"
+                        ? "PTZ ligado · segure a seta p/ carregar · solte p/ girar · OK desliga · Back volta"
                         : "PTZ desligado · OK liga o PTZ · Back volta");
                 DiagLog.log("TV PTZ " + (ptzModeTv ? "ligado" : "desligado")
                         + " pelo OK.");
@@ -3473,6 +3854,11 @@ public class MainActivity extends Activity {
 
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if (keyCode == KeyEvent.KEYCODE_BACK && screen == 8
+                && gallerySelecting) {
+            exitGallerySelection();
+            return true;
+        }
         if (keyCode == KeyEvent.KEYCODE_BACK && isTv()) {
             if (event.getRepeatCount() > 0) return true;
             // Back recua UM nivel, nunca sequestrado: tela cheia
@@ -3486,12 +3872,15 @@ public class MainActivity extends Activity {
                 return true;
             }
             if (screen == 6 && playbackFullscreen) {
-                togglePlaybackFullscreen();
+                togglePlaybackFullscreen(false);
                 return true;
             }
             if (screen == 5) stopPtz(true);
             if (tvBackOneLevel()) return true;
             if (screen == 6) { showScreen(2); return true; }
+            if (screen == 10) { showScreen(9); return true; }
+            if (screen == 9) { showScreen(8); return true; }
+            if (screen == 8) { showScreen(2); return true; }
             if (screen == 5) { showScreen(1); return true; }
             if (screen >= 1 && screen <= 3) { showScreen(0); return true; }
             if (screen == 4 || screen == 7) { showScreen(0); return true; }
@@ -3499,7 +3888,7 @@ public class MainActivity extends Activity {
         }
         if (screen == 6 && keyCode == KeyEvent.KEYCODE_BACK) {
             if (playbackFullscreen) {
-                togglePlaybackFullscreen();
+                togglePlaybackFullscreen(false);
             } else {
                 showScreen(2);
             }
@@ -3533,6 +3922,18 @@ public class MainActivity extends Activity {
                 return true;
             }
         }
+        if (keyCode == KeyEvent.KEYCODE_BACK && screen == 10) {
+            showScreen(9);
+            return true;
+        }
+        if (keyCode == KeyEvent.KEYCODE_BACK && screen == 9) {
+            showScreen(8);
+            return true;
+        }
+        if (keyCode == KeyEvent.KEYCODE_BACK && screen == 8) {
+            showScreen(2);
+            return true;
+        }
         if (keyCode == KeyEvent.KEYCODE_BACK && screen != 0) {
             showScreen(0);
             return true;
@@ -3548,7 +3949,7 @@ public class MainActivity extends Activity {
                 || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT
                 || keyCode == KeyEvent.KEYCODE_DPAD_UP
                 || keyCode == KeyEvent.KEYCODE_DPAD_DOWN)) {
-            stopPtz(true);
+            releasePtzArrow();
             return true;
         }
         return super.onKeyUp(keyCode, event);
@@ -3859,9 +4260,12 @@ public class MainActivity extends Activity {
         // aparece uma vez so, a da pasta facil de achar.
         java.util.Set<String> seenSegment = new java.util.HashSet<String>();
         publicSizes.clear();
+        publicModified.clear();
         for (PublicStorage.Entry e : PublicStorage.querySegments(this)) {
             File f = e.file();
             publicSizes.put(f.getAbsolutePath(), e.size);
+            if (e.modifiedMs > 0)
+                publicModified.put(f.getAbsolutePath(), e.modifiedMs);
             String key;
             try { key = f.getCanonicalPath(); }
             catch (Exception ex) { key = f.getAbsolutePath(); }
@@ -3904,6 +4308,27 @@ public class MainActivity extends Activity {
                         .parse(n.substring(0, 19)).getTime();
         } catch (Exception ignored) {}
         return f.lastModified();
+    }
+    // v1.08-teste: fim REAL do segmento para a linha do tempo.
+    // Antes era sempre inicio+63s: o ultimo segmento parcial
+    // (gravacao desligada no meio, ex. 33s) desenhava faixa azul
+    // ~30s alem do video e a reproducao "parava no meio do azul"
+    // (campo 14/12 13:06, Camera 2, fim 13:03:58 com azul ate
+    // ~13:04:28). O mtime do arquivo e o fechamento do segmento;
+    // so vale dentro da janela plausivel (copia/migracao antiga
+    // cai no padrao 63s). Proximo segmento limita o fim.
+    private long recEnd(File f, long start, long nextStart) {
+        if (isInProgress(f))
+            return Math.max(System.currentTimeMillis(), start + 2000);
+        long end = start + 63000;
+        long mtime = f.lastModified();
+        if (mtime <= 0) {
+            Long pub = publicModified.get(f.getAbsolutePath());
+            if (pub != null) mtime = pub;
+        }
+        if (mtime > start + 1000 && mtime < start + 75000) end = mtime;
+        if (nextStart > start + 1000 && end > nextStart) end = nextStart;
+        return Math.max(end, start + 1000);
     }
     private long recSize(File f) {
         Long pub = publicSizes.get(f.getAbsolutePath());
@@ -4286,8 +4711,239 @@ public class MainActivity extends Activity {
         if (screen == 2) showScreen(2);
     }
 
+    // ---------- formatar segmentos (v0.80-teste) ----------
+    // Botao "Apagar todas as gravacoes": limpa a pasta de
+    // segmentos de TODAS as cameras/dias/armazenamentos. Fotos e
+    // trechos da Galeria NV-CAT (Pictures/Movies NV-CAT e as
+    // pastas fotos/exportacoes antigas) nunca entram: so caminho
+    // de segmento (pasta segmentos ou legado raso de canal).
+    private volatile boolean formattingRecordings = false;
+    private boolean isSegmentPath(String path) {
+        if (path == null) return false;
+        String p = path.replace('\\', '/');
+        if (p.contains("/fotos/") || p.contains("/exportacoes/")
+                || p.contains("/logs/")) return false;
+        return p.contains("/segmentos/")
+                || p.endsWith("/segmentos");
+    }
+    private void confirmFormatAllRecordings() {
+        if (formattingRecordings) {
+            toast("Já estou apagando as gravações…");
+            return;
+        }
+        List<File> all = listRecordings();
+        int count = 0;
+        long bytes = 0;
+        for (File f : all) {
+            if (isInProgress(f)) continue;
+            String fp = f.getAbsolutePath();
+            if (fp.contains("/exportacoes/") || fp.contains("/fotos/"))
+                continue;
+            count++;
+            bytes += recSize(f);
+        }
+        if (count == 0 && !recordingDesired()) {
+            toast("Nenhuma gravação para apagar.");
+            return;
+        }
+        showDeleteDialog("Apagar TODAS as gravações?",
+                count + " segmento(s) de todas as câmeras e de todos "
+                        + "os dias, total "
+                        + NvrService.formatBytes(bytes) + ".\n\n"
+                        + "Isto formata a pasta de segmentos em todos "
+                        + "os armazenamentos (pasta pública "
+                        + "Download/Gravações NV-CAT, pasta do app e "
+                        + "legado), PARA a gravação de todos os canais "
+                        + "e NÃO tem desfazer.\n\n"
+                        + "As fotos e os trechos da Galeria NV-CAT "
+                        + "NÃO são apagados.",
+                "Apagar tudo",
+                new Runnable() {
+                    @Override public void run() {
+                        formatAllRecordings();
+                    }
+                });
+    }
+    private void formatAllRecordings() {
+        if (formattingRecordings) return;
+        formattingRecordings = true;
+        // Exclusao pendente (desfazer) nao fica no limbo.
+        if (pendingDeleteRun != null) executePendingDelete(false);
+        toast("Parando a gravação e apagando todas as gravações…");
+        DiagLog.log("Formatar segmentos: inicio (todas as cameras).");
+        new Thread(new Runnable() {
+            @Override public void run() {
+                int deleted = 0, failed = 0;
+                try {
+                    // Para a gravacao de verdade primeiro: preferencia
+                    // commitada, sessoes e servico parados, espera o
+                    // segmento aberto fechar/publicar.
+                    SharedPreferences.Editor ed = prefs().edit();
+                    for (int c = 0; c < CamRecorder.MAX_CHANNELS; c++)
+                        ed.putBoolean("ch" + c + "_record", false);
+                    ed.commit();
+                    CamRecorder.stopAllSessions();
+                    stopService(new Intent(MainActivity.this,
+                            NvrService.class));
+                    long deadline = System.currentTimeMillis() + 8000;
+                    while (System.currentTimeMillis() < deadline) {
+                        boolean busy = false;
+                        for (int c = 0; c < CamRecorder.MAX_CHANNELS; c++) {
+                            CamRecorder.Session sess =
+                                    CamRecorder.session(c);
+                            if (sess.threadAlive
+                                    || (sess.currentPath != null
+                                            && !sess.currentPath.isEmpty()))
+                                busy = true;
+                        }
+                        if (!busy) break;
+                        try { Thread.sleep(200); }
+                        catch (InterruptedException ignored) {}
+                    }
+                    // Varredura fresca apos parar (o segmento que
+                    // estava aberto ja fechou e entra na limpeza).
+                    List<File> segments = new ArrayList<File>();
+                    for (File f : scanAllRecordings()) {
+                        String fp = f.getAbsolutePath();
+                        if (fp.contains("/exportacoes/")
+                                || fp.contains("/fotos/")) continue;
+                        segments.add(f);
+                    }
+                    DeleteTargets t = collectDeleteTargets(segments);
+                    for (PublicStorage.Entry e : t.entries) {
+                        if (!isSegmentPath(e.displayPath())
+                                && e.displayPath().contains("/exportacoes/"))
+                            continue;
+                        if (e.displayPath().contains("/fotos/")
+                                || e.displayPath().contains("/exportacoes/")
+                                || e.displayPath().contains("/logs/"))
+                            continue;
+                        if (PublicStorage.delete(MainActivity.this, e))
+                            deleted++;
+                        else {
+                            failed++;
+                            DiagLog.log("Formatar: FALHOU apagar (publico) "
+                                    + e.displayPath());
+                        }
+                    }
+                    for (File f : t.files) {
+                        String path = f.getAbsolutePath();
+                        if (path.contains("/fotos/")
+                                || path.contains("/exportacoes/")
+                                || path.contains("/logs/"))
+                            continue;
+                        boolean ok = false;
+                        try { ok = f.delete(); } catch (Exception ignored) {}
+                        if (!ok && (path.startsWith(PublicStorage.ROOT_PATH)
+                                || path.startsWith(
+                                        PublicStorage.OLD_ROOT_PATH)))
+                            ok = PublicStorage.deleteByPath(
+                                    MainActivity.this, path);
+                        if (ok || !f.exists()) deleted++;
+                        else {
+                            failed++;
+                            DiagLog.log("Formatar: FALHOU apagar " + path);
+                        }
+                    }
+                    // Sobras .mp4.part (segmento interrompido) nas
+                    // pastas de segmentos/canal: fora tambem.
+                    for (File root : recordingRoots()) {
+                        int[] r = deletePartFiles(root, 0);
+                        deleted += r[0];
+                        failed += r[1];
+                        pruneEmptyDirs(root, 0);
+                    }
+                    // .part publicado (raro): so em pasta segmentos.
+                    for (PublicStorage.Entry e :
+                            PublicStorage.queryAll(MainActivity.this)) {
+                        if (!e.name.toLowerCase(Locale.US)
+                                .endsWith(".mp4.part")) continue;
+                        if (!isSegmentPath(e.displayPath())) continue;
+                        if (PublicStorage.delete(MainActivity.this, e))
+                            deleted++;
+                        else failed++;
+                    }
+                } catch (Exception e) {
+                    failed++;
+                    DiagLog.log("Formatar segmentos falhou: " + e);
+                }
+                final int d = deleted, fl = failed;
+                recCacheAll = null;
+                tlDayStart = 0;
+                formattingRecordings = false;
+                DiagLog.log("Formatar segmentos: concluido, " + d
+                        + " arquivo(s) apagado(s), " + fl + " falha(s). "
+                        + "Fotos/trechos da Galeria intactos.");
+                handler.post(new Runnable() {
+                    @Override public void run() {
+                        refreshRecordingsAsync(true);
+                        toast(fl == 0
+                                ? "Todas as gravações apagadas ("
+                                        + d + " arquivo(s)). "
+                                        + "Gravação parada."
+                                : "Apaguei " + d + " arquivo(s); " + fl
+                                        + " falharam (veja o "
+                                        + "Diagnóstico).");
+                        if (screen == 2) showScreen(2);
+                    }
+                });
+            }
+        }, "nvcat-format").start();
+    }
+    private int[] deletePartFiles(File dir, int depth) {
+        int[] out = new int[]{0, 0};
+        if (dir == null || depth > 6) return out;
+        File[] kids = dir.listFiles();
+        if (kids == null) return out;
+        for (File f : kids) {
+            if (f.isDirectory()) {
+                int[] r = deletePartFiles(f, depth + 1);
+                out[0] += r[0];
+                out[1] += r[1];
+            } else if (f.getName().toLowerCase(Locale.US)
+                    .endsWith(".mp4.part")
+                    && !f.getAbsolutePath().contains("/fotos/")
+                    && !f.getAbsolutePath().contains("/exportacoes/")) {
+                boolean ok = false;
+                try { ok = f.delete(); } catch (Exception ignored) {}
+                if (ok || !f.exists()) out[0]++;
+                else out[1]++;
+            }
+        }
+        return out;
+    }
+    // Remove pastas que ficaram vazias (dia/canal/segmentos),
+    // sem tocar em pasta com foto/trecho/log dentro.
+    private void pruneEmptyDirs(File dir, int depth) {
+        if (dir == null || depth > 6 || !dir.isDirectory()) return;
+        File[] kids = dir.listFiles();
+        if (kids == null) return;
+        for (File f : kids)
+            if (f.isDirectory()) pruneEmptyDirs(f, depth + 1);
+        if (depth == 0) return; // raiz fica
+        String[] left = dir.list();
+        if (left != null && left.length == 0) {
+            try { dir.delete(); } catch (Exception ignored) {}
+        }
+    }
+
     private void buildRecordings(LinearLayout content) {
         header(content, "Gravações", "Escolha a câmera · segmentos de 1 min · aparecem na hora");
+        // Galeria NV-CAT (v0.58-teste): fotos ao vivo + trechos
+        // exportados de todas as cameras, pastas proprias visiveis
+        // tambem na galeria do aparelho.
+        Button galleryBtn = oneLine(pillButton("Galeria NV-CAT",
+                softBlue(), fg()), 16);
+        setBtnIconColor(galleryBtn, R.drawable.ic_galeria);
+        galleryBtn.setContentDescription("Abrir a Galeria NV-CAT: fotos "
+                + "e trechos exportados de todas as câmeras");
+        galleryBtn.setTag("rec_galeria");
+        galleryBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { showScreen(8); }
+        });
+        LinearLayout.LayoutParams galleryParams = matchWrap(16);
+        galleryParams.height = dp(56);
+        content.addView(galleryBtn, galleryParams);
         if (pendingDeleteRun != null) {
             LinearLayout undoBox = cardBox(softPeach());
             content.addView(undoBox, matchWrap(14));
@@ -4315,7 +4971,7 @@ public class MainActivity extends Activity {
         // do tempo, lista e player abaixo seguem esta escolha.
         LinearLayout selectorCard = cardBox(card());
         content.addView(selectorCard, matchWrap(16));
-        selectorCard.addView(iconTitle(R.drawable.ic_camera, "Câmera das gravações"));
+        selectorCard.addView(iconTitle(R.drawable.ic_camera_color, "Câmera das gravações"));
         if (channels.isEmpty()) {
             selectorCard.addView(text("Nenhuma câmera configurada ainda. "
                     + "Adicione uma câmera para ver as gravações dela aqui; "
@@ -4343,6 +4999,7 @@ public class MainActivity extends Activity {
                         + " · toque para trocar a câmera das gravações",
                 13, muted(), false), matchWrap(6));
         LinearLayout selectorRow = new LinearLayout(this);
+        final Button[] selectedOption = new Button[1];
         selectorRow.setOrientation(LinearLayout.HORIZONTAL);
         selectorRow.setGravity(Gravity.CENTER_VERTICAL);
         selectorRow.setPadding(0, dp(10), 0, dp(2));
@@ -4378,6 +5035,7 @@ public class MainActivity extends Activity {
             LinearLayout.LayoutParams op = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, dp(62));
             if (selectorRow.getChildCount() > 0) op.leftMargin = dp(8);
+            if (selected) selectedOption[0] = option;
             selectorRow.addView(option, op);
         }
         android.widget.HorizontalScrollView selectorScroll =
@@ -4385,6 +5043,21 @@ public class MainActivity extends Activity {
         selectorScroll.setHorizontalScrollBarEnabled(false);
         selectorScroll.addView(selectorRow);
         selectorCard.addView(selectorScroll);
+        // v0.81: ao selecionar, a aba reconstrói e o seletor
+        // voltava pra esquerda; trava a rolagem centrada na
+        // câmera selecionada.
+        selectorScroll.post(new Runnable() {
+            @Override public void run() {
+                Button sel = selectedOption[0];
+                if (sel == null) return;
+                int target = sel.getLeft()
+                        - (selectorScroll.getWidth() - sel.getWidth()) / 2;
+                int max = Math.max(0, selectorRow.getWidth()
+                        - selectorScroll.getWidth());
+                selectorScroll.scrollTo(
+                        Math.max(0, Math.min(max, target)), 0);
+            }
+        });
         // Resumo compacto apenas: escolher/abrir/copiar/migrar
         // armazenamento mora em Ajustes (v0.24). Tocar aqui leva la.
         LinearLayout storageCard = cardBox(softBlue());
@@ -4512,145 +5185,55 @@ public class MainActivity extends Activity {
         // 24h -> 6h -> 1h -> 10min.
         buildTimeline(daysBox, recs, selectedDay, selectedChannel);
 
-        if (recs.isEmpty()) {
-            LinearLayout empty = cardBox(card());
-            content.addView(empty, matchWrap(16));
-            empty.addView(text("Nenhuma gravação de " + chName(selectedChannel)
-                    + " (canal " + (selectedChannel + 1) + ") ainda.",
-                    16, fg(), true));
-            empty.addView(text(recordingDesiredFor(selectedChannel)
-                    ? "Gravando: o segmento atual aparece aqui em poucos "
-                      + "segundos, assim que o primeiro fragmento fechar."
-                    : "Ligue a gravação na tela Home. Os segmentos "
-                      + "aparecem aqui na hora, sem esperar fechar.",
-                    14, muted(), false));
-            return;
+        // v0.80-teste: a lista de segmentos soltos saiu da aba
+        // (pedido do Christian). Os segmentos continuam existindo
+        // por dentro (linha do tempo, trecho, sobrescrita); aqui
+        // fica so o resumo de todas as cameras + o botao de
+        // formatar a pasta de segmentos.
+        List<File> allRecs = listRecordings();
+        int segCount = 0;
+        long segBytes = 0;
+        for (File f : allRecs) {
+            if (isInProgress(f)) continue;
+            String fp = f.getAbsolutePath();
+            if (fp.contains("/exportacoes/") || fp.contains("/fotos/"))
+                continue;
+            segCount++;
+            segBytes += recSize(f);
         }
-        SimpleDateFormat fmt = new SimpleDateFormat("dd/MM HH:mm", Locale.US);
-        final List<File> filtered = new ArrayList<File>();
-        for (File f : recs) {
-            String d = dayFmt.format(new Date(recModified(f)));
-            if (!selectedDay.isEmpty() && !selectedDay.equals(d)) continue;
-            filtered.add(f);
-        }
-        // Cabecalho da lista + apagar em lote do filtro atual
-        // (camera selecionada + dia selecionado ou Todos).
-        LinearLayout listHead = new LinearLayout(this);
-        listHead.setOrientation(LinearLayout.HORIZONTAL);
-        listHead.setGravity(Gravity.CENTER_VERTICAL);
-        TextView savedTitle = text("Gravações salvas (" + filtered.size() + ")",
-                15, muted(), true);
-        listHead.addView(savedTitle, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        if (!filtered.isEmpty()) {
-            Button deleteAll = oneLine(pillButton("Apagar gravações",
-                    isDark() ? softPink() : Color.rgb(252, 232, 230),
-                    Color.rgb(211, 47, 47)), 14);
-            setBtnIcon(deleteAll, R.drawable.ic_trash, Color.rgb(211, 47, 47));
-            deleteAll.setTag("rec_delete_all");
-            deleteAll.setContentDescription("Apagar gravações de "
-                    + chName(selectedChannel)
-                    + (selectedDay.isEmpty() ? ", todos os dias"
-                            : ", dia " + selectedDay));
-            deleteAll.setOnClickListener(new View.OnClickListener() {
-                @Override public void onClick(View v) {
-                    confirmDeleteRecordings(filtered, selectedChannel,
-                            selectedDay);
-                }
-            });
-            listHead.addView(deleteAll, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(46)));
-        }
-        content.addView(listHead, matchWrap(16));
-        if (filtered.isEmpty()) {
-            LinearLayout emptyDay = cardBox(card());
-            content.addView(emptyDay, matchWrap(10));
-            emptyDay.addView(text("Nenhuma gravação neste filtro.",
-                    15, fg(), true));
-        }
-        int shown = 0;
-        for (final File f : filtered) {
-            if (++shown > 60) break;
-            LinearLayout box = cardBox(card());
-            content.addView(box, matchWrap(10));
-            LinearLayout cardRow = new LinearLayout(this);
-            cardRow.setOrientation(LinearLayout.HORIZONTAL);
-            cardRow.setGravity(Gravity.CENTER_VERTICAL);
-            LinearLayout cardText = new LinearLayout(this);
-            cardText.setOrientation(LinearLayout.VERTICAL);
-            TextView recTitle = text(chName(selectedChannel) + " · canal "
-                    + (selectedChannel + 1), 16, fg(), true);
-            android.graphics.drawable.Drawable playD = getDrawable(R.drawable.ic_play);
-            if (playD != null) { playD = playD.mutate(); playD.setTint(fg()); playD.setBounds(0,0,dp(18),dp(18)); recTitle.setCompoundDrawables(playD,null,null,null); recTitle.setCompoundDrawablePadding(dp(8)); }
-            cardText.addView(recTitle);
-            boolean liveSeg = isInProgress(f);
-            cardText.addView(text(fmt.format(new Date(recModified(f))) + " · "
-                    + NvrService.formatBytes(recSize(f)) + " · "
-                    + NvrService.volumeLabelForPath(this, f.getAbsolutePath()),
-                    13, muted(), false));
-            if (liveSeg) {
-                TextView liveLabel = text("\u25cf gravando agora · toca até "
-                        + "o último fragmento fechado", 13,
-                        Color.rgb(211, 47, 47), true);
-                cardText.addView(liveLabel);
+        LinearLayout formatCard = cardBox(card());
+        content.addView(formatCard, matchWrap(16));
+        formatCard.addView(iconTitle(R.drawable.ic_trash,
+                "Limpar armazenamento"));
+        formatCard.addView(text(segCount == 0
+                ? "Nenhum segmento gravado de nenhuma câmera."
+                : segCount + " segmento(s) de todas as câmeras e dias"
+                        + " · " + NvrService.formatBytes(segBytes)
+                        + " no total.",
+                14, muted(), false), matchWrap(8));
+        formatCard.addView(text("Apaga todos os segmentos de gravação "
+                + "de todos os armazenamentos e para a gravação. "
+                + "As fotos e os trechos da Galeria NV-CAT NÃO são "
+                + "apagados.", 13, muted(), false), matchWrap(6));
+        Button formatBtn = oneLine(pillButton(
+                "Apagar todas as gravações",
+                isDark() ? softPink() : Color.rgb(252, 232, 230),
+                Color.rgb(211, 47, 47)), 15);
+        setBtnIcon(formatBtn, R.drawable.ic_trash,
+                Color.rgb(211, 47, 47));
+        formatBtn.setTag("rec_delete_all_recordings");
+        formatBtn.setContentDescription("Apagar todas as gravações: "
+                + "formata a pasta de segmentos de todas as câmeras. "
+                + "Fotos e trechos da Galeria NV-CAT ficam.");
+        formatBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                buzz();
+                confirmFormatAllRecordings();
             }
-            TextView fileName = text(f.getName(), 12, muted(), false);
-            fileName.setTypeface(Typeface.MONOSPACE);
-            fileName.setSingleLine(true);
-            fileName.setEllipsize(TextUtils.TruncateAt.MIDDLE);
-            cardText.addView(fileName);
-            cardRow.addView(cardText, new LinearLayout.LayoutParams(
-                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            // Lixeira da referencia: circulo rosa pastel, icone
-            // vermelho, a direita do card. Toque nela nao reproduz.
-            Button trash = pillButton("", isDark() ? softPink()
-                    : Color.rgb(252, 232, 230), Color.rgb(211, 47, 47));
-            setBtnIconCenter(trash, R.drawable.ic_trash,
-                    Color.rgb(211, 47, 47));
-            trash.setPadding(0, 0, 0, 0);
-            trash.setTag("rec_trash_" + f.getName());
-            trash.setContentDescription("Apagar gravação de "
-                    + chName(selectedChannel) + " de "
-                    + fmt.format(new Date(recModified(f))));
-            trash.setOnClickListener(new View.OnClickListener() {
-                @Override public void onClick(View v) {
-                    buzz();
-                    confirmDeleteRecording(f, selectedChannel);
-                }
-            });
-            if (!liveSeg) {
-                LinearLayout.LayoutParams trashParams =
-                        new LinearLayout.LayoutParams(dp(50), dp(50));
-                trashParams.leftMargin = dp(12);
-                cardRow.addView(trash, trashParams);
-            }
-            box.addView(cardRow);
-            box.setFocusable(true);
-            box.setFocusableInTouchMode(false);
-            box.setTag("rec_" + f.getName());
-            box.setContentDescription("Gravação de "
-                    + chName(selectedChannel) + " de "
-                    + fmt.format(new Date(recModified(f))));
-            tvCardFocus(box, card(), 26, 1.03f);
-            box.setOnClickListener(new View.OnClickListener() {
-                @Override public void onClick(View v) {
-                    playbackFullscreen = false;
-                    playbackPath = f.getAbsolutePath();
-                    playbackStartOffsetMs = 0;
-                    // Player filtrado pela camera selecionada: anterior/
-                    // proximo/auto-avanco so entre segmentos dela.
-                    playbackList.clear();
-                    playbackList.addAll(listRecordings(selectedChannel));
-                    Collections.reverse(playbackList);
-                    playbackIndex = -1;
-                    for (int i = 0; i < playbackList.size(); i++)
-                        if (playbackList.get(i).getAbsolutePath()
-                                .equals(f.getAbsolutePath()))
-                            playbackIndex = i;
-                    showScreen(6);
-                }
-            });
-        }
+        });
+        LinearLayout.LayoutParams formatParams = matchWrap(14);
+        formatParams.height = dp(54);
+        formatCard.addView(formatBtn, formatParams);
     }
 
     private long dayStartOf(long ms) {
@@ -4698,8 +5281,9 @@ public class MainActivity extends Activity {
         for (int i = 0; i < n; i++) {
             starts[i] = recModified(dayRecs.get(i));
             live[i] = isInProgress(dayRecs.get(i));
-            ends[i] = live[i] ? Math.max(now, starts[i] + 2000)
-                    : starts[i] + 63000;
+            long nextStart = i + 1 < n
+                    ? recModified(dayRecs.get(i + 1)) : 0;
+            ends[i] = recEnd(dayRecs.get(i), starts[i], nextStart);
         }
         List<TimelineMath.Band> bands =
                 TimelineMath.merge(starts, ends, live, 15000);
@@ -4729,9 +5313,15 @@ public class MainActivity extends Activity {
                 Color.rgb(211, 47, 47), muted(), fg());
         timelineWidget.setData(tlDay, bands, tlWindowStart, tlWindowDur,
                 tlPlayhead);
+        // v1.09-teste: nesta tela a timeline e SO exibicao
+        // (pedido do Christian): toque/arrasto na trilha nao
+        // abre reproducao; zoom + barra de rolagem deslizam a
+        // janela e o botao "Reproduzir Gravação" entra na reproducao.
+        timelineWidget.setDisplayOnly(true);
         timelineWidget.setContentDescription("Linha do tempo de "
                 + chName(channel) + " em " + dayLabel
-                + ". Arraste para navegar pelo relógio e solte para reproduzir.");
+                + ". Somente exibição: use o zoom e a barra de "
+                + "rolagem, e toque em Reproduzir Gravação para assistir.");
         final TimelineView widget = timelineWidget;
         widget.setListener(new TimelineView.Listener() {
             @Override public void onScrub(long timeMs) {
@@ -4740,7 +5330,7 @@ public class MainActivity extends Activity {
                     tlPlayheadLabel.setText(clockLabel(timeMs));
             }
             @Override public void onOpen(long timeMs) {
-                playbackFullscreen = false;
+                playbackFullscreen = playbackLandscapePref();
                 openPlaybackAt(timeMs, dayRecs, starts, ends, channel);
             }
             @Override public void onWindowChanged(long ws, long wd) {
@@ -4769,29 +5359,97 @@ public class MainActivity extends Activity {
         zoomIn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { widget.zoomStep(1); }
         });
-        zoomRow.addView(zoomOut, new LinearLayout.LayoutParams(dp(56), dp(44)));
+        zoomRow.addView(zoomOut, new LinearLayout.LayoutParams(dp(48), dp(44)));
         zoomRow.addView(tlZoomLabel, new LinearLayout.LayoutParams(
-                dp(64), ViewGroup.LayoutParams.WRAP_CONTENT));
-        zoomRow.addView(zoomIn, new LinearLayout.LayoutParams(dp(56), dp(44)));
+                dp(52), ViewGroup.LayoutParams.WRAP_CONTENT));
+        zoomRow.addView(zoomIn, new LinearLayout.LayoutParams(dp(48), dp(44)));
+        // v1.09-teste: barra de rolagem ao lado do zoom.
+        zoomRow.addView(timelineScrollBar(widget,
+                isDark() ? Color.rgb(36, 50, 76)
+                        : Color.rgb(190, 216, 242),
+                isDark() ? Color.rgb(96, 165, 250)
+                        : Color.rgb(37, 99, 235),
+                "rec_timeline_scroll"), scrollBarParams());
         if (tlDay == dayStartOf(now) && recordingDesiredFor(channel)) {
             Button nowBtn = oneLine(pillButton("● Agora", softPink(),
-                    Color.rgb(211, 47, 47)), 14);
+                    Color.rgb(211, 47, 47)), 13);
+            nowBtn.setPadding(dp(10), dp(8), dp(10), dp(8));
             nowBtn.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) { widget.goToNow(); }
             });
-            LinearLayout.LayoutParams np = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(44));
-            np.leftMargin = dp(10);
-            zoomRow.addView(nowBtn, np);
+            if (screenWidthDp() >= 430) {
+                LinearLayout.LayoutParams np = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, dp(44));
+                np.leftMargin = dp(8);
+                zoomRow.addView(nowBtn, np);
+            } else {
+                // Tela estreita: Agora sobe pro cabecalho (ao
+                // lado do relogio) pra barra de rolagem nao
+                // ficar espremida nem nada cortar.
+                LinearLayout.LayoutParams np = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, dp(36));
+                np.rightMargin = dp(8);
+                head.addView(nowBtn, 1, np);
+            }
         }
         daysBox.addView(zoomRow, matchWrap(4));
         // Dica em linha propria: na mesma linha do zoom/Agora ela
         // espremia na vertical na borda direita (foto 13/12).
         TextView hint = text(isTv()
-                ? "Setas deslizam pelo relógio · segure acelera · OK assiste · VOL +/- zoom da linha do tempo"
-                : "Arraste pelo relógio · solte para assistir · pinça dá zoom",
+                ? "Setas deslizam a janela · VOL +/- zoom · Reproduzir Gravação para assistir"
+                : "Puxe a barra ao lado do zoom, puxada a puxada · Reproduzir Gravação para assistir",
                 12, muted(), false);
         daysBox.addView(hint, matchWrap(2));
+        // v1.09-teste: unico caminho desta tela pra reproducao.
+        // Abre no horario selecionado; se a janela deslizou pra
+        // longe dele, abre no centro da janela visivel (buraco
+        // pula pra proxima gravacao, como antes).
+        Button openTimeline = oneLine(pillButton("Reproduzir Gravação",
+                Color.rgb(37, 99, 235), Color.WHITE), 15);
+        openTimeline.setTag("rec_open_timeline");
+        setBtnIcon(openTimeline, R.drawable.ic_play, Color.WHITE);
+        openTimeline.setContentDescription("Reproduzir gravação de "
+                + chName(channel));
+        openTimeline.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                long openAt = tlPlayhead;
+                if (openAt < tlWindowStart
+                        || openAt > tlWindowStart + tlWindowDur)
+                    openAt = tlWindowStart + tlWindowDur / 2;
+                playbackFullscreen = playbackLandscapePref();
+                DiagLog.log("Reproduzir Gravação: " + clockLabel(openAt)
+                        + " (" + (playbackFullscreen
+                                ? "horizontal" : "vertical") + ").");
+                openPlaybackAt(openAt, dayRecs, starts, ends, channel);
+            }
+        });
+        LinearLayout.LayoutParams openParams = matchWrap(10);
+        openParams.height = dp(48);
+        daysBox.addView(openTimeline, openParams);
+    }
+
+    // v1.09-teste: barra de rolagem da timeline ao lado dos
+    // botoes de zoom (pedido do Christian 14/12). Polegar
+    // proporcional a janela visivel dentro do dia; arrastar
+    // desliza a janela sem buscar reproducao.
+    private TimelineScrollBar timelineScrollBar(TimelineView widget,
+            int trackColor, int thumbColor, String tag) {
+        TimelineScrollBar bar = new TimelineScrollBar(this);
+        bar.setTag(tag);
+        bar.bind(widget, trackColor, thumbColor);
+        return bar;
+    }
+    private LinearLayout.LayoutParams scrollBarParams() {
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(
+                0, dp(36), 1f);
+        p.leftMargin = dp(8);
+        return p;
+    }
+    // v1.09-teste: orientacao da reproducao lembrada (Girar
+    // igual ao ao vivo); abrir pela timeline respeita a ultima
+    // escolha, padrao vertical com o painel embaixo.
+    private boolean playbackLandscapePref() {
+        return prefs().getBoolean("pb_landscape", false);
     }
 
     private String clockLabel(long ms) {
@@ -4854,11 +5512,10 @@ public class MainActivity extends Activity {
     }
     private long[] recEnds(List<File> recs, long[] starts) {
         long[] ends = new long[recs.size()];
-        long now = System.currentTimeMillis();
-        for (int i = 0; i < recs.size(); i++)
-            ends[i] = isInProgress(recs.get(i))
-                    ? Math.max(now, starts[i] + 2000)
-                    : starts[i] + 63000;
+        for (int i = 0; i < recs.size(); i++) {
+            long nextStart = i + 1 < recs.size() ? starts[i + 1] : 0;
+            ends[i] = recEnd(recs.get(i), starts[i], nextStart);
+        }
         return ends;
     }
     private List<TimelineMath.Band> bandsFor(List<File> recs) {
@@ -4924,13 +5581,19 @@ public class MainActivity extends Activity {
     // velocidade sobre o video; sair (botao ou Back) volta para a
     // reproducao vertical na mesma posicao e velocidade.
     private void togglePlaybackFullscreen() {
+        togglePlaybackFullscreen(true);
+    }
+    private void togglePlaybackFullscreen(boolean remember) {
         if (screen != 6) return;
         if (segmentPlayer != null) {
             playbackStartOffsetMs = Math.max(0, segmentPlayer.positionMs());
             playbackResumePaused = segmentPlayer.isPaused();
         }
         playbackFullscreen = !playbackFullscreen;
-        if (playbackFullscreen) pbPanelVisible = true;
+        pbPanelVisible = true;
+        if (remember && !isTv())
+            prefs().edit().putBoolean("pb_landscape",
+                    playbackFullscreen).apply();
         DiagLog.log("Playback tela cheia " + (playbackFullscreen
                 ? "ligada" : "desligada") + " em +"
                 + (playbackStartOffsetMs / 1000) + "s, velocidade "
@@ -5013,11 +5676,14 @@ public class MainActivity extends Activity {
                             channel, chName(channel), chMac(channel),
                             startClock);
                     if (!dir.exists()) dir.mkdirs();
-                    staging = new File(dir, "trecho_" + stamp + "_a_"
+                    staging = new File(dir, "trecho_canal"
+                            + (channel + 1) + "_" + stamp + "_a_"
                             + endStamp + ".mp4");
                     Fmp4.Writer writer = null;
                     long outPtsUs = 0;
                     long written = 0;
+                    long writtenAudio = 0;
+                    long clipFirstClockMs = -1;
                     boolean started = false;
                     for (File seg : segs) {
                         long segClock = recModified(seg);
@@ -5030,9 +5696,16 @@ public class MainActivity extends Activity {
                                         info.csd, info.hevc);
                                 if (!cfg.complete(info.hevc))
                                     throw new Exception("config do video incompleta");
-                                writer = new Fmp4.Writer(staging, info.hevc,
-                                        cfg.vps, cfg.sps, cfg.pps,
-                                        info.width, info.height);
+                                writer = info.audioRate > 0
+                                        ? new Fmp4.Writer(staging, info.hevc,
+                                                cfg.vps, cfg.sps, cfg.pps,
+                                                info.width, info.height,
+                                                info.audioRate,
+                                                info.audioChannels,
+                                                info.audioAsc)
+                                        : new Fmp4.Writer(staging, info.hevc,
+                                                cfg.vps, cfg.sps, cfg.pps,
+                                                info.width, info.height);
                             }
                             int first = 0;
                             if (!started) {
@@ -5052,6 +5725,10 @@ public class MainActivity extends Activity {
                                 }
                                 if (first < 0) continue;
                             }
+                            // v0.85: video e audio intercalados pelo
+                            // relogio, para os fragmentos sairem em
+                            // ordem nas duas trilhas.
+                            int ai = 0;
                             for (int i = first; i < info.samples.size(); i++) {
                                 Fmp4.Sample sm = info.samples.get(i);
                                 long clock = segClock + sm.ptsUs / 1000;
@@ -5059,9 +5736,32 @@ public class MainActivity extends Activity {
                                 byte[] frame = Fmp4.sampleToAnnexB(data, sm,
                                         info.hevc);
                                 if (frame.length == 0) continue;
+                                if (clipFirstClockMs < 0)
+                                    clipFirstClockMs = clock;
                                 writer.writeSample(frame, outPtsUs, sm.key);
                                 written++;
                                 started = true;
+                                if (writer.hasAudio()) {
+                                    while (ai < info.audioSamples.size()) {
+                                        Fmp4.Sample as =
+                                                info.audioSamples.get(ai);
+                                        long aClock = segClock
+                                                + as.ptsUs / 1000;
+                                        if (aClock > clock) break;
+                                        ai++;
+                                        if (aClock < clipFirstClockMs
+                                                || aClock > endClock)
+                                            continue;
+                                        byte[] aac = new byte[as.size];
+                                        System.arraycopy(data, as.offset,
+                                                aac, 0, as.size);
+                                        long aPts = (aClock
+                                                - clipFirstClockMs) * 1000
+                                                + (as.ptsUs % 1000);
+                                        writer.writeAudioSample(aac, aPts);
+                                        writtenAudio++;
+                                    }
+                                }
                                 long durUs = 66666;
                                 if (i + 1 < info.samples.size()) {
                                     durUs = info.samples.get(i + 1).ptsUs
@@ -5070,6 +5770,22 @@ public class MainActivity extends Activity {
                                         durUs = 66666;
                                 }
                                 outPtsUs += durUs;
+                            }
+                            // Audio restante do segmento ate o fim.
+                            if (writer.hasAudio() && clipFirstClockMs >= 0) {
+                                while (ai < info.audioSamples.size()) {
+                                    Fmp4.Sample as = info.audioSamples.get(ai++);
+                                    long aClock = segClock + as.ptsUs / 1000;
+                                    if (aClock < clipFirstClockMs
+                                            || aClock > endClock) continue;
+                                    byte[] aac = new byte[as.size];
+                                    System.arraycopy(data, as.offset, aac,
+                                            0, as.size);
+                                    writer.writeAudioSample(aac,
+                                            (aClock - clipFirstClockMs) * 1000
+                                                    + (as.ptsUs % 1000));
+                                    writtenAudio++;
+                                }
                             }
                         } else {
                             // Segmento antigo (MP4 comum): amostras via
@@ -5159,24 +5875,37 @@ public class MainActivity extends Activity {
                     Fmp4.Info check = Fmp4.parse(staging);
                     if (!check.playable())
                         throw new Exception("trecho nao validou: " + check.detail());
+                    // Marca d'agua branca no canto (estilo Yoosee):
+                    // transcodifica SO a copia exportada; se falhar,
+                    // entrega o trecho original sem marca.
+                    File marked = new File(dir, "trecho_marcado.mp4");
+                    if (Watermark.transcodeClip(staging, marked,
+                            MainActivity.this)) {
+                        Fmp4.Info mc = Fmp4.parse(marked);
+                        if (mc.playable() || marked.length() > 0) {
+                            staging.delete();
+                            marked.renameTo(staging);
+                        } else marked.delete();
+                    } else if (marked.exists()) marked.delete();
                     resultPath = staging.getAbsolutePath();
-                    // Publica em Download/Gravações NV-CAT/canal/dia/
-                    // exportacoes: visivel no Arquivos e compartilhavel.
-                    String relDir = PublicStorage.ROOT_REL + "/"
-                            + StorageProtocol.channelDirName(channel,
-                                    chName(channel), chMac(channel))
-                            + "/" + StorageProtocol.dayName(startClock)
-                            + "/exportacoes";
-                    PublicStorage.Entry pub = PublicStorage.publish(
-                            MainActivity.this, staging, relDir, "video/mp4");
+                    // Pasta propria de trechos (todas as cameras),
+                    // visivel na galeria do aparelho e na Galeria
+                    // NV-CAT. Os segmentos continuam escondidos.
+                    PublicStorage.GalleryItem pub =
+                            PublicStorage.publishToGallery(
+                                    MainActivity.this, staging, true);
                     if (pub != null) {
                         resultUri = pub.uri.toString();
-                        resultPath = pub.displayPath();
-                        if (NvrService.publicMode(MainActivity.this))
-                            staging.delete();
+                        resultPath = PublicStorage.GALLERY_CLIPS_HUMAN
+                                + "/" + pub.name;
+                        staging.delete();
+                    } else {
+                        DiagLog.log("Trecho: publicacao na galeria "
+                                + "falhou; ficou em " + staging);
                     }
                     DiagLog.log("Trecho exportado: " + resultPath + " ("
                             + check.detail() + ", " + written + " amostras, "
+                            + writtenAudio + " de audio, "
                             + clockLabel(startClock) + " a "
                             + clockLabel(endClock) + ")");
                 } catch (Exception e) {
@@ -5255,6 +5984,7 @@ public class MainActivity extends Activity {
         }
         final boolean liveSeg = isInProgress(current);
         final boolean[] ended = {false};
+        final long[] pbDurationMs = {0};
         final int token = ++pbTickerToken;
         pbScrubbing = false;
         if (!fs) header(content, "Reprodução", (playbackChannel >= 0
@@ -5263,13 +5993,18 @@ public class MainActivity extends Activity {
                 + (liveSeg ? " · \u25cf gravando agora" : ""));
 
         // ----- video + toque pausa/reproduz + botao tela cheia -----
+        // v0.78-teste: largura util real = tela - padding do
+        // conteudo (20+20) - padding da moldura preta (6+6);
+        // antes a superficie nascia 12dp mais larga que a
+        // moldura e o video vazava pra fora dela.
         int availW = fs ? screenWidthDp()
-                : Math.min(screenWidthDp() - 40, isTv() ? 760 : 560);
+                : Math.min(screenWidthDp() - 52, isTv() ? 760 : 560);
         int availH = fs ? screenHeightDp() : Math.round(availW * 9f / 16f);
         int videoW = Math.min(availW, Math.round(availH * 16f / 9f));
         int videoH = Math.round(videoW * 9f / 16f);
         final FrameLayout videoFrame = new FrameLayout(this);
-        videoFrame.setBackgroundColor(Color.BLACK);
+        videoFrame.setBackground(rounded(Color.BLACK, 18));
+        videoFrame.setClipToOutline(true);
         if (fs) {
             content.addView(videoFrame, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, dp(availH)));
@@ -5320,17 +6055,29 @@ public class MainActivity extends Activity {
             stParams.leftMargin = dp(12); stParams.topMargin = dp(12);
             videoFrame.addView(status, stParams);
         }
+        // v1.11-teste: este e o UNICO botao de minimizar da
+        // horizontal (canto superior direito, cantos pra
+        // dentro). Campo 14/12 13:29: havia um segundo botao
+        // redondo sem simbolo ao lado dele (o Girar da v1.09)
+        // fazendo a mesma coisa -- removido, fica so este.
         Button fsBtn = pillButton("", Color.argb(140, 0, 0, 0), Color.WHITE);
         setBtnIconCenter(fsBtn, fs ? R.drawable.ic_fullscreen_exit
                 : R.drawable.ic_fullscreen, Color.WHITE);
-        fsBtn.setContentDescription(fs ? "Sair da tela cheia" : "Tela cheia");
+        fsBtn.setContentDescription(fs
+                ? "Minimizar, voltar para a vertical com painel embaixo"
+                : "Tela cheia");
         fsBtn.setTag("pb_fs");
         FrameLayout.LayoutParams fsParams = new FrameLayout.LayoutParams(dp(48), dp(48));
         fsParams.gravity = Gravity.TOP | Gravity.RIGHT;
         fsParams.rightMargin = dp(12); fsParams.topMargin = dp(12);
         videoFrame.addView(fsBtn, fsParams);
         fsBtn.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { togglePlaybackFullscreen(); }
+            @Override public void onClick(View v) {
+                toast(playbackFullscreen
+                        ? "Interface na vertical"
+                        : "Interface na horizontal");
+                togglePlaybackFullscreen();
+            }
         });
 
         pbTogglePause = new Runnable() {
@@ -5467,29 +6214,47 @@ public class MainActivity extends Activity {
         zoomIn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { widget.zoomStep(1); }
         });
-        zoomRow.addView(zoomOut, new LinearLayout.LayoutParams(dp(56), dp(40)));
+        zoomRow.addView(zoomOut, new LinearLayout.LayoutParams(dp(48), dp(40)));
         zoomRow.addView(zoomLabel, new LinearLayout.LayoutParams(
-                dp(64), ViewGroup.LayoutParams.WRAP_CONTENT));
-        zoomRow.addView(zoomIn, new LinearLayout.LayoutParams(dp(56), dp(40)));
+                dp(52), ViewGroup.LayoutParams.WRAP_CONTENT));
+        zoomRow.addView(zoomIn, new LinearLayout.LayoutParams(dp(48), dp(40)));
+        // v1.09-teste: barra de rolagem ao lado do zoom tambem
+        // na reproducao (vertical e horizontal); deslizar so
+        // move a janela, nao busca -- a busca continua no
+        // arrasto da propria timeline.
+        zoomRow.addView(timelineScrollBar(widget,
+                fs ? Color.argb(90, 120, 150, 190)
+                        : (isDark() ? Color.rgb(36, 50, 76)
+                                : Color.rgb(190, 216, 242)),
+                Color.rgb(96, 165, 250),
+                "pb_timeline_scroll"), scrollBarParams());
         if (dayStart == dayStartOf(System.currentTimeMillis())
                 && playbackChannel >= 0 && recordingDesiredFor(playbackChannel)) {
             Button nowBtn = oneLine(pillButton("● Agora", softPink(),
-                    Color.rgb(211, 47, 47)), 14);
+                    Color.rgb(211, 47, 47)), 13);
+            nowBtn.setPadding(dp(10), dp(8), dp(10), dp(8));
             nowBtn.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
                     widget.goToNow();
                     widget.commitScrub();
                 }
             });
-            LinearLayout.LayoutParams np = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(40));
-            np.leftMargin = dp(10);
-            zoomRow.addView(nowBtn, np);
+            if (screenWidthDp() >= 430) {
+                LinearLayout.LayoutParams np = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, dp(40));
+                np.leftMargin = dp(8);
+                zoomRow.addView(nowBtn, np);
+            } else {
+                LinearLayout.LayoutParams np = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, dp(36));
+                np.rightMargin = dp(8);
+                head.addView(nowBtn, 1, np);
+            }
         }
         controlsBox.addView(zoomRow);
         TextView hint = text(isTv()
                 ? "OK pausa · setas deslizam · segure acelera · VOL +/- zoom da linha do tempo"
-                : "Toque no vídeo pausa · arraste pelo relógio · pinça dá zoom",
+                : "Toque no vídeo pausa · arraste pelo relógio · puxe a barra puxada a puxada",
                 12, labelColor, false);
         controlsBox.addView(hint, matchWrap(2));
 
@@ -5588,66 +6353,119 @@ public class MainActivity extends Activity {
         shareParams.leftMargin = dp(6);
         clipRow.addView(shareBtn, shareParams);
         paintClipButtons();
+        // v1.09-teste: Girar igual ao ao vivo + Ocultar nos
+        // DOIS modos (pedido do Christian 14/12: reproducao
+        // vertical com o painel embaixo igual ao do ao vivo).
+        // Horizontal: Girar/Ocultar sobre o video; vertical:
+        // video 16:9 em cima, painel embaixo com Girar/Ocultar
+        // na ultima linha. A escolha fica lembrada (pb_landscape).
+        // v1.11-teste: Girar so existe na VERTICAL. Na
+        // horizontal quem volta pra vertical e o minimizar
+        // do canto (fsBtn); o Girar redondo que ficava ao
+        // lado dele sem simbolo era duplicado (campo 14/12
+        // 13:29) e foi removido da horizontal.
+        final Button girarBtn = oneLine(pillButton("Girar",
+                softBlue(), fg()), 14);
+        girarBtn.setTag("pb_girar");
+        girarBtn.setContentDescription(
+                "Girar para a horizontal, tela cheia");
+        setBtnIcon(girarBtn, R.drawable.ic_rotate, fg());
+        girarBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                toast(playbackFullscreen
+                        ? "Interface na vertical"
+                        : "Interface na horizontal");
+                DiagLog.log("Playback Girar -> "
+                        + (playbackFullscreen
+                                ? "vertical" : "horizontal"));
+                togglePlaybackFullscreen();
+            }
+        });
+        final Button hideBtn = oneLine(pillButton(
+                fs ? "Ocultar" : "Ocultar painel",
+                fs ? Color.argb(140, 0, 0, 0) : softBlue(),
+                fs ? Color.WHITE : fg()), 13);
+        hideBtn.setContentDescription("Ocultar painel");
+        hideBtn.setTag("pb_hide");
+        final Button showBtn = oneLine(pillButton("Controles",
+                fs ? Color.argb(140, 0, 0, 0) : Color.BLACK,
+                Color.WHITE), 13);
+        showBtn.setContentDescription("Mostrar controles");
+        showBtn.setTag("pb_show");
         if (fs) {
-            // v0.31: Ocultar some com TODO o overlay (status, sair
-            // da tela cheia, timeline/velocidade/trecho); sobra so
-            // o botao pequeno Controles. Tocar no video continua
-            // pausando/reproduzindo (clickLayer embaixo).
-            final Button hideBtn = oneLine(pillButton("Ocultar",
-                    Color.argb(140, 0, 0, 0), Color.WHITE), 13);
-            hideBtn.setContentDescription("Ocultar painel");
-            hideBtn.setTag("pb_hide");
+            // v0.31: Ocultar some com TODO o overlay (status,
+            // Girar, sair da tela cheia, timeline/velocidade/
+            // trecho); sobra so o botao pequeno Controles.
+            // Tocar no video continua pausando/reproduzindo.
+            // Sem Girar aqui (duplicado do minimizar, v1.11):
+            // Ocultar encosta no minimizar do canto
+            // (12 margem + 48 botao + 8 respiro = 68).
             FrameLayout.LayoutParams hbParams = new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, dp(40));
             hbParams.gravity = Gravity.TOP | Gravity.RIGHT;
             hbParams.rightMargin = dp(68); hbParams.topMargin = dp(16);
             videoFrame.addView(hideBtn, hbParams);
-            final Button showBtn = oneLine(pillButton("Controles",
-                    Color.argb(140, 0, 0, 0), Color.WHITE), 13);
-            showBtn.setContentDescription("Mostrar controles");
-            showBtn.setTag("pb_show");
             FrameLayout.LayoutParams sbParams = new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, dp(40));
             sbParams.gravity = Gravity.TOP | Gravity.RIGHT;
             sbParams.rightMargin = dp(12); sbParams.topMargin = dp(12);
             videoFrame.addView(showBtn, sbParams);
-            final Runnable applyPanelVis = new Runnable() {
-                @Override public void run() {
-                    int vis = pbPanelVisible ? View.VISIBLE : View.GONE;
-                    controlsBox.setVisibility(vis);
-                    status.setVisibility(vis);
-                    fsBtn.setVisibility(vis);
-                    hideBtn.setVisibility(vis);
-                    showBtn.setVisibility(pbPanelVisible
-                            ? View.GONE : View.VISIBLE);
-                }
-            };
-            hideBtn.setOnClickListener(new View.OnClickListener() {
-                @Override public void onClick(View v) {
-                    pbPanelVisible = false;
-                    applyPanelVis.run();
-                    DiagLog.log("Playback tela cheia: painel ocultado.");
-                    if (isTv()) showBtn.post(new Runnable() {
-                        @Override public void run() {
-                            showBtn.requestFocus();
-                        }
-                    });
-                }
-            });
-            showBtn.setOnClickListener(new View.OnClickListener() {
-                @Override public void onClick(View v) {
-                    pbPanelVisible = true;
-                    applyPanelVis.run();
-                    DiagLog.log("Playback tela cheia: painel exibido.");
-                    if (isTv()) widget.post(new Runnable() {
-                        @Override public void run() {
-                            widget.requestFocus();
-                        }
-                    });
-                }
-            });
-            applyPanelVis.run();
+        } else {
+            LinearLayout girarRow = new LinearLayout(this);
+            girarRow.setOrientation(LinearLayout.HORIZONTAL);
+            girarRow.setPadding(0, dp(6), 0, 0);
+            girarRow.addView(girarBtn,
+                    new LinearLayout.LayoutParams(0, dp(44), 1f));
+            LinearLayout.LayoutParams hbLp = new LinearLayout.LayoutParams(
+                    0, dp(44), 1f);
+            hbLp.leftMargin = dp(6);
+            girarRow.addView(hideBtn, hbLp);
+            controlsBox.addView(girarRow);
+            LinearLayout.LayoutParams sbLp = matchWrap(10);
+            sbLp.height = dp(46);
+            content.addView(showBtn, sbLp);
         }
+        final Runnable applyPanelVis = new Runnable() {
+            @Override public void run() {
+                int vis = pbPanelVisible ? View.VISIBLE : View.GONE;
+                controlsBox.setVisibility(vis);
+                status.setVisibility(vis);
+                fsBtn.setVisibility(vis);
+                girarBtn.setVisibility((fs || isTv()) ? View.GONE : vis);
+                hideBtn.setVisibility(vis);
+                showBtn.setVisibility(pbPanelVisible
+                        ? View.GONE : View.VISIBLE);
+            }
+        };
+        hideBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                pbPanelVisible = false;
+                applyPanelVis.run();
+                DiagLog.log("Playback " + (fs
+                        ? "horizontal" : "vertical")
+                        + ": painel ocultado.");
+                if (isTv()) showBtn.post(new Runnable() {
+                    @Override public void run() {
+                        showBtn.requestFocus();
+                    }
+                });
+            }
+        });
+        showBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                pbPanelVisible = true;
+                applyPanelVis.run();
+                DiagLog.log("Playback " + (fs
+                        ? "horizontal" : "vertical")
+                        + ": painel exibido.");
+                if (isTv()) widget.post(new Runnable() {
+                    @Override public void run() {
+                        widget.requestFocus();
+                    }
+                });
+            }
+        });
+        applyPanelVis.run();
         if (!fs) {
             Button back = oneLine(pillButton("Voltar às gravações", softBlue(), fg()), 14);
             back.setTag("pb_back");
@@ -5688,6 +6506,7 @@ public class MainActivity extends Activity {
         final SegmentPlayer.Listener listener = new SegmentPlayer.Listener() {
             @Override public void onPrepared(long durationMs, int w, int h) {
                 ended[0] = false;
+                if (durationMs > 0) pbDurationMs[0] = durationMs;
                 status.setText((liveSeg ? "\u25cf Gravando agora · " : "Reproduzindo · ")
                         + w + "x" + h + " · "
                         + NvrService.formatBytes(recSize(current)));
@@ -5768,7 +6587,12 @@ public class MainActivity extends Activity {
                             else {
                                 ended[0] = true;
                                 status.setText("Fim das gravações de "
-                                        + chName(playbackChannel) + ".");
+                                        + chName(playbackChannel)
+                                        + (pbDurationMs[0] > 0
+                                                ? " às " + clockLabel(
+                                                        segStart
+                                                        + pbDurationMs[0])
+                                                : "") + ".");
                                 flashPlaybackIcon(R.drawable.ic_play);
                             }
                         }
@@ -5777,7 +6601,11 @@ public class MainActivity extends Activity {
                     ended[0] = true;
                     status.setText("Fim das gravações de "
                             + (playbackChannel >= 0 ? chName(playbackChannel)
-                                    : "deste canal") + ".");
+                                    : "deste canal")
+                            + (pbDurationMs[0] > 0
+                                    ? " às " + clockLabel(
+                                            segStart + pbDurationMs[0])
+                                    : "") + ".");
                     flashPlaybackIcon(R.drawable.ic_play);
                 }
             }
@@ -5882,6 +6710,2144 @@ public class MainActivity extends Activity {
     }
 
     // ---------- Ajustes ----------
+    // ---------- Galeria NV-CAT (v0.58-teste) ----------
+    // Fotos tiradas ao vivo (Pictures/NV-CAT) e trechos exportados
+    // (Movies/NV-CAT) de TODAS as cameras, visiveis na galeria do
+    // aparelho e aqui dentro. Segmentos de gravacao nao entram:
+    // continuam escondidos em Download/Gravações NV-CAT.
+    private MediaActionSound shutterSound = null;
+
+    private void playShutterSound() {
+        try {
+            // Pre-carregado e reaproveitado: load() e assincrono,
+            // criar na hora do clique sairia mudo na primeira foto.
+            if (shutterSound == null) {
+                shutterSound = new MediaActionSound();
+                shutterSound.load(MediaActionSound.SHUTTER_CLICK);
+            }
+            shutterSound.play(MediaActionSound.SHUTTER_CLICK);
+        } catch (Exception e) {
+            DiagLog.log("Foto: som de fotografia falhou: " + e);
+        }
+    }
+
+    // v0.65-teste (14/12/2026): ao tirar a foto, aparece a
+    // polaroide imprimindo no meio da tela -- a foto sai de
+    // dentro da camera em loop enquanto o arquivo nao esta
+    // 100% salvo. Antes o icone da galeria ja aparecia clicavel
+    // e tocar abria uma foto ainda nao pronta (icone no lugar).
+    // Quando salva, a polaroide vira o icone da galeria MENOR
+    // (v0.58-0.64 ele crescia 2,1x = ~97dp, grande demais),
+    // clicavel para abrir o painel da foto. Tocar na polaroide
+    // durante o salvamento so agenda a abertura, nao quebra.
+    private void startPhotoFlyIcon(View fromButton) {
+        try {
+            dismissPhotoFly(false);
+            photoFlyItem = null;
+            photoFlyPending = null;
+            photoFlyOpenWhenReady = false;
+            photoFlyStartedAt = System.currentTimeMillis();
+            final FrameLayout decor =
+                    (FrameLayout) getWindow().getDecorView();
+            // Caixa da polaroide: foto impressa ATRAS do corpo,
+            // deslizando para baixo e saindo pela faixa da camera.
+            final FrameLayout box = new FrameLayout(this);
+            box.setTag("foto_polaroide_imprimindo");
+            box.setContentDescription("Carregando foto");
+            box.setClickable(true);
+            // v0.68: polaroide redesenhada em codigo (canvas) --
+            // os PNGs recortados saiam quebrados e o rotulo
+            // cortava embaixo. Caixa mais larga/alta: polaroide
+            // centrada + rotulo com altura e respiro proprios.
+            int boxW = dp(160), boxH = dp(192);
+            final PolaroidView polaroid = new PolaroidView(this);
+            FrameLayout.LayoutParams polp = new FrameLayout.LayoutParams(
+                    dp(136), dp(152), Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+            box.addView(polaroid, polp);
+            TextView label = text("Carregando foto\u2026", 13, fg(), true);
+            label.setGravity(Gravity.CENTER);
+            label.setSingleLine(true);
+            label.setIncludeFontPadding(true);
+            label.setPadding(dp(14), dp(6), dp(14), dp(6));
+            label.setBackground(rounded(card(), 999));
+            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT, dp(34),
+                    Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+            lp.bottomMargin = dp(2);
+            box.addView(label, lp);
+            int[] decorLoc = new int[2];
+            decor.getLocationOnScreen(decorLoc);
+            int startX = decor.getWidth() / 2 - boxW / 2;
+            int startY = decor.getHeight() / 2 - boxH / 2;
+            if (fromButton != null && fromButton.isShown()) {
+                int[] loc = new int[2];
+                fromButton.getLocationOnScreen(loc);
+                startX = loc[0] - decorLoc[0] + fromButton.getWidth() / 2
+                        - boxW / 2;
+                startY = loc[1] - decorLoc[1] + fromButton.getHeight() / 2
+                        - boxH / 2;
+            }
+            FrameLayout.LayoutParams p =
+                    new FrameLayout.LayoutParams(boxW, boxH);
+            p.leftMargin = startX;
+            p.topMargin = startY;
+            decor.addView(box, p);
+            box.bringToFront();
+            box.setElevation(dp(32));
+            box.post(new Runnable() {
+                @Override public void run() { box.bringToFront(); }
+            });
+            photoFlyBox = box;
+            box.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    if (photoFlyItem != null) {
+                        openGalleryItem(photoFlyItem);
+                    } else if (photoFlyPending != null
+                            || photoFlyBox != null) {
+                        photoFlyOpenWhenReady = true;
+                        toast("Imprimindo a foto\u2026 j\u00e1 abre na "
+                                + "Galeria NV-CAT.");
+                    }
+                }
+            });
+            float dx = decor.getWidth() / 2f - (startX + boxW / 2f);
+            float dy = decor.getHeight() / 2f - (startY + boxH / 2f);
+            box.setAlpha(0.85f);
+            box.setScaleX(0.7f);
+            box.setScaleY(0.7f);
+            box.animate().translationX(dx).translationY(dy)
+                    .scaleX(1f).scaleY(1f).alpha(1f)
+                    .setDuration(450)
+                    .setInterpolator(
+                            new android.view.animation.DecelerateInterpolator())
+                    .start();
+            // Loop da impressao dentro da PolaroidView: foto
+            // desliza para fora da fenda com easing, pausa e
+            // reinicia com fade (sem salto nem corte).
+            polaroid.startPrinting();
+            // Seguranca: se o salvamento travar, nao fica para sempre.
+            schedulePhotoFlyDismiss(30000);
+        } catch (Exception e) {
+            DiagLog.log("Foto: animacao da polaroide falhou: " + e);
+        }
+    }
+
+    // v0.68-teste: polaroide desenhada em codigo (canvas),
+    // substituindo os PNGs recortados da referencia (saiam
+    // quebrados/pontilhados). Coordenadas de desenho em
+    // 136x152 (dp de referencia), escaladas para a view.
+    // A foto impressa nasce atras do corpo e desliza para
+    // fora pela fenda; o corpo cobre a parte ainda dentro.
+    private class PolaroidView extends View {
+        private final android.graphics.Paint paint =
+                new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        private final android.graphics.Path path = new android.graphics.Path();
+        private final android.graphics.RectF rect = new android.graphics.RectF();
+        private float progress = 0f;   // 0 dentro, 1 totalmente fora
+        private float photoAlpha = 1f;
+        private boolean printing = false;
+        private long cycleStart = 0;
+        private final Runnable tick = new Runnable() {
+            @Override public void run() {
+                if (!printing) return;
+                long t = (System.currentTimeMillis() - cycleStart) % 1700;
+                if (t < 1050) {           // saindo, ease-out
+                    float f = t / 1050f;
+                    progress = 1f - (1f - f) * (1f - f) * (1f - f);
+                    photoAlpha = 1f;
+                } else if (t < 1450) {    // pausa impressa
+                    progress = 1f;
+                    photoAlpha = 1f;
+                } else {                  // fade p/ reiniciar sem salto
+                    progress = 1f;
+                    photoAlpha = 1f - (t - 1450) / 250f;
+                }
+                invalidate();
+                handler.postDelayed(this, 16);
+            }
+        };
+
+        PolaroidView(Context c) { super(c); }
+
+        void startPrinting() {
+            if (printing) return;
+            printing = true;
+            cycleStart = System.currentTimeMillis();
+            handler.post(tick);
+        }
+
+        void stopPrinting() {
+            printing = false;
+            handler.removeCallbacks(tick);
+        }
+
+        @Override protected void onDetachedFromWindow() {
+            stopPrinting();
+            super.onDetachedFromWindow();
+        }
+
+        private void fill(int color) {
+            paint.setStyle(android.graphics.Paint.Style.FILL);
+            paint.setColor(color);
+        }
+
+        private void stroke(int color, float w) {
+            paint.setStyle(android.graphics.Paint.Style.STROKE);
+            paint.setStrokeWidth(w);
+            paint.setStrokeJoin(android.graphics.Paint.Join.ROUND);
+            paint.setStrokeCap(android.graphics.Paint.Cap.ROUND);
+            paint.setColor(color);
+        }
+
+        @Override protected void onDraw(android.graphics.Canvas cv) {
+            float u = getWidth() / 136f;
+            cv.save();
+            cv.scale(u, u);
+            int ink = Color.rgb(31, 42, 61);
+            // --- foto impressa (atras do corpo) ---
+            float cardX = 40f, cardW = 56f, cardH = 52f;
+            float slotY = 98f;
+            float cardTop = slotY - (1f - progress) * 50f;
+            cv.save();
+            // so aparece abaixo da fenda: nada vaza pelas laterais
+            cv.clipRect(0, slotY - 2f, 136f, 152f);
+            int a = Math.round(255f * photoAlpha);
+            fill(Color.argb(a, 255, 255, 255));
+            rect.set(cardX, cardTop, cardX + cardW, cardTop + cardH);
+            cv.drawRoundRect(rect, 3f, 3f, paint);
+            // imagem dentro da foto: ceu, sol e montanhas
+            float ix = cardX + 5f, iy = cardTop + 5f;
+            float iw = cardW - 10f, ih = cardH - 16f;
+            fill(Color.argb(a, 199, 222, 240));
+            rect.set(ix, iy, ix + iw, iy + ih);
+            cv.drawRect(rect, paint);
+            fill(Color.argb(a, 240, 110, 100));
+            cv.drawCircle(ix + iw - 11f, iy + 10f, 4.5f, paint);
+            fill(Color.argb(a, 96, 138, 184));
+            path.reset();
+            path.moveTo(ix, iy + ih);
+            path.lineTo(ix + iw * 0.34f, iy + ih * 0.38f);
+            path.lineTo(ix + iw * 0.55f, iy + ih * 0.66f);
+            path.lineTo(ix + iw * 0.74f, iy + ih * 0.45f);
+            path.lineTo(ix + iw, iy + ih);
+            path.close();
+            cv.drawPath(path, paint);
+            stroke(Color.argb(a, 31, 42, 61), 2.4f);
+            rect.set(cardX, cardTop, cardX + cardW, cardTop + cardH);
+            cv.drawRoundRect(rect, 3f, 3f, paint);
+            cv.restore();
+            // --- corpo da camera ---
+            fill(Color.rgb(247, 240, 226));
+            rect.set(18f, 20f, 118f, 96f);
+            cv.drawRoundRect(rect, 12f, 12f, paint);
+            // saliencia superior vermelha
+            fill(Color.rgb(240, 110, 100));
+            rect.set(50f, 12f, 86f, 24f);
+            cv.drawRoundRect(rect, 5f, 5f, paint);
+            stroke(ink, 3f);
+            rect.set(18f, 20f, 118f, 96f);
+            cv.drawRoundRect(rect, 12f, 12f, paint);
+            // flash e visor
+            fill(Color.rgb(52, 66, 88));
+            rect.set(28f, 32f, 44f, 41f);
+            cv.drawRoundRect(rect, 3f, 3f, paint);
+            rect.set(92f, 31f, 108f, 44f);
+            cv.drawRoundRect(rect, 3f, 3f, paint);
+            fill(Color.rgb(120, 160, 200));
+            cv.drawCircle(100f, 37.5f, 3.4f, paint);
+            // botoes laterais
+            fill(Color.rgb(240, 110, 100));
+            cv.drawCircle(36f, 62f, 6f, paint);
+            stroke(ink, 2.4f);
+            cv.drawCircle(36f, 62f, 6f, paint);
+            fill(Color.rgb(52, 66, 88));
+            cv.drawCircle(100f, 62f, 6f, paint);
+            // faixa arco-iris ate a fenda
+            int[] rainbow = {Color.rgb(240, 110, 100),
+                    Color.rgb(247, 178, 84), Color.rgb(250, 219, 96),
+                    Color.rgb(110, 190, 130), Color.rgb(96, 138, 184)};
+            for (int i = 0; i < rainbow.length; i++) {
+                fill(rainbow[i]);
+                cv.drawRect(62f + i * 2.4f, 72f, 64.4f + i * 2.4f, 98f, paint);
+            }
+            // lente centrada
+            fill(Color.rgb(52, 66, 88));
+            cv.drawCircle(68f, 52f, 18f, paint);
+            stroke(ink, 3f);
+            cv.drawCircle(68f, 52f, 18f, paint);
+            fill(Color.rgb(24, 34, 52));
+            cv.drawCircle(68f, 52f, 12.5f, paint);
+            fill(Color.rgb(96, 138, 184));
+            cv.drawCircle(68f, 52f, 7f, paint);
+            fill(Color.argb(220, 255, 255, 255));
+            cv.drawCircle(63.5f, 47.5f, 2.6f, paint);
+            // base com a fenda de onde a foto sai
+            fill(Color.rgb(52, 66, 88));
+            rect.set(18f, 86f, 118f, 102f);
+            cv.drawRoundRect(rect, 7f, 7f, paint);
+            stroke(ink, 3f);
+            rect.set(18f, 86f, 118f, 102f);
+            cv.drawRoundRect(rect, 7f, 7f, paint);
+            fill(Color.rgb(24, 34, 52));
+            rect.set(36f, 95f, 100f, 100f);
+            cv.drawRoundRect(rect, 2.5f, 2.5f, paint);
+            cv.restore();
+        }
+    }
+
+    // Foto 100% salva: polaroide sai e entra o icone da galeria
+    // menor (~62dp), clicavel, abrindo o painel da foto.
+    private void showPhotoFlyGalleryIcon() {
+        try {
+            final FrameLayout decor =
+                    (FrameLayout) getWindow().getDecorView();
+            final ImageView icon = new ImageView(this);
+            icon.setImageResource(R.drawable.ic_galeria);
+            icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            icon.setClickable(true);
+            icon.setFocusable(true);
+            icon.setFocusableInTouchMode(false);
+            icon.setContentDescription("Abrir a foto na Galeria NV-CAT");
+            icon.setTag("foto_galeria_voando");
+            int size = dp(46);
+            FrameLayout.LayoutParams p =
+                    new FrameLayout.LayoutParams(size, size);
+            p.leftMargin = decor.getWidth() / 2 - size / 2;
+            p.topMargin = decor.getHeight() / 2 - size / 2;
+            decor.addView(icon, p);
+            icon.bringToFront();
+            icon.setElevation(dp(24));
+            photoFlyIcon = icon;
+            icon.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    if (photoFlyItem != null) openGalleryItem(photoFlyItem);
+                }
+            });
+            icon.setAlpha(0f);
+            icon.setScaleX(0.6f);
+            icon.setScaleY(0.6f);
+            icon.animate().alpha(1f).scaleX(1.35f).scaleY(1.35f)
+                    .setDuration(350)
+                    .setInterpolator(new android.view.animation
+                            .OvershootInterpolator())
+                    .start();
+        } catch (Exception e) {
+            DiagLog.log("Foto: icone da galeria falhou: " + e);
+        }
+    }
+
+    private void schedulePhotoFlyDismiss(long delayMs) {
+        if (photoFlyDismiss != null)
+            handler.removeCallbacks(photoFlyDismiss);
+        photoFlyDismiss = new Runnable() {
+            @Override public void run() { dismissPhotoFly(true); }
+        };
+        handler.postDelayed(photoFlyDismiss, delayMs);
+    }
+
+    private void photoFlySaved(final PublicStorage.GalleryItem item) {
+        if (item == null) {
+            photoFlyItem = null;
+            photoFlyPending = null;
+            // Falhou: polaroide some; o erro honesto ja vai no toast.
+            dismissPhotoFly(true);
+            return;
+        }
+        // v0.67: a polaroide fica visivel no minimo 1,8s (um ciclo
+        // de impressao inteiro), mesmo se o salvamento for rapido.
+        // O item fica PENDENTE ate a troca, senao o loop de
+        // impressao parava na hora (ele checa photoFlyItem).
+        long elapsed = System.currentTimeMillis() - photoFlyStartedAt;
+        if (photoFlyBox != null && elapsed < 1800) {
+            photoFlyPending = item;
+            handler.postDelayed(new Runnable() {
+                @Override public void run() {
+                    if (photoFlyPending == item) photoFlySaved(item);
+                }
+            }, 1800 - elapsed);
+            return;
+        }
+        photoFlyPending = null;
+        photoFlyItem = item;
+        if (photoFlyOpenWhenReady) {
+            openGalleryItem(item);
+            return;
+        }
+        // Pronta: troca a polaroide pelo icone menor clicavel.
+        removePhotoFlyBox();
+        showPhotoFlyGalleryIcon();
+        schedulePhotoFlyDismiss(5000);
+    }
+
+    private void removePhotoFlyBox() {
+        final View box = photoFlyBox;
+        photoFlyBox = null;
+        if (box == null) return;
+        box.animate().cancel();
+        if (box instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) box;
+            for (int i = 0; i < g.getChildCount(); i++)
+                g.getChildAt(i).animate().cancel();
+        }
+        if (box.getParent() instanceof ViewGroup)
+            ((ViewGroup) box.getParent()).removeView(box);
+    }
+
+    private void dismissPhotoFly(boolean animate) {
+        if (photoFlyDismiss != null) {
+            handler.removeCallbacks(photoFlyDismiss);
+            photoFlyDismiss = null;
+        }
+        removePhotoFlyBox();
+        photoFlyPending = null;
+        final ImageView icon = photoFlyIcon;
+        photoFlyIcon = null;
+        photoFlyOpenWhenReady = false;
+        if (icon == null) return;
+        if (animate && icon.getParent() != null) {
+            icon.animate().alpha(0f).setDuration(300)
+                    .withEndAction(new Runnable() {
+                        @Override public void run() {
+                            if (icon.getParent() instanceof ViewGroup)
+                                ((ViewGroup) icon.getParent())
+                                        .removeView(icon);
+                        }
+                    }).start();
+        } else if (icon.getParent() instanceof ViewGroup) {
+            ((ViewGroup) icon.getParent()).removeView(icon);
+        }
+    }
+
+    private void captureGalleryClipState() {
+        if (galleryViewerItem == null || !galleryViewerItem.video)
+            return;
+        galleryClipResumeUri = galleryViewerItem.uri.toString();
+        if (galleryClipEnded) {
+            galleryClipResumeMs = 0;
+            galleryClipResumePaused = true;
+        } else if (segmentPlayer != null) {
+            galleryClipResumeMs = segmentPlayer.positionMs();
+            galleryClipResumePaused = segmentPlayer.isPaused();
+        }
+    }
+
+    private void openGalleryItem(PublicStorage.GalleryItem item) {
+        if (item == null) return;
+        dismissPhotoFly(false);
+        galleryViewerItem = item;
+        galleryClipResumeMs = 0;
+        galleryClipResumePaused = false;
+        galleryClipEnded = false;
+        galleryClipResumeUri = item.uri.toString();
+        // v0.62-teste: primeiro toque (grade ou icone voando)
+        // abre o painel de detalhes (foto + nome/data/tamanho +
+        // Anterior/Proxima/Compartilhar/Apagar). A tela cheia
+        // horizontal so abre ao tocar na foto dentro do painel.
+        showScreen(9);
+    }
+
+    // ---------- Selecao multipla da galeria (v0.69-teste) ----------
+    // Pressionar e segurar um cartaozinho vibra e entra no modo
+    // de selecao com ele ja selecionado; tocar alterna. Barra
+    // com contagem + Voltar / Selecionar todas / Apagar. Back
+    // sai do modo antes de sair da galeria.
+    private void buildGallerySelectionBar(LinearLayout content) {
+        LinearLayout bar = cardBox(softBlue());
+        content.addView(bar, matchWrap(14));
+        gallerySelCount = text("", 16, fg(), true);
+        bar.addView(gallerySelCount);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        Button back = oneLine(pillButton("Voltar", card(), fg()), 12);
+        back.setContentDescription("Sair do modo de seleção");
+        back.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                exitGallerySelection();
+            }
+        });
+        Button all = oneLine(pillButton("Selecionar todas",
+                card(), fg()), 12);
+        all.setContentDescription("Selecionar todas da aba atual");
+        all.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (galleryItems != null) {
+                    for (PublicStorage.GalleryItem it : galleryItems)
+                        gallerySelected.add(it.uri.toString());
+                }
+                refreshGallerySelection();
+            }
+        });
+        gallerySelDelete = oneLine(pillButton("Apagar",
+                softPink(), Color.rgb(211, 47, 47)), 12);
+        setBtnIcon(gallerySelDelete, R.drawable.ic_trash,
+                Color.rgb(211, 47, 47));
+        gallerySelDelete.setContentDescription(
+                "Apagar fotos e trechos selecionados");
+        gallerySelDelete.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                confirmDeleteGallerySelection();
+            }
+        });
+        // v0.70-teste: barra responsiva de verdade. Antes os tres
+        // botoes dividiam a largura por peso fixo e o Apagar (icone
+        // + padding + texto) nao cabia: virava "Ap...". Agora a
+        // largura necessaria e MEDIDA com a fonte real (inclui
+        // escala de fonte do aparelho): se os tres nao couberem
+        // numa linha, empilha -- Voltar + Selecionar todas em cima,
+        // Apagar inteiro embaixo. Padding horizontal menor e texto
+        // podendo quebrar em 2 linhas como rede de seguranca:
+        // nunca corta com reticencias.
+        Button[] selBtns = {back, all, gallerySelDelete};
+        for (Button b : selBtns) {
+            b.setPadding(dp(6), dp(6), dp(6), dp(6));
+            b.setSingleLine(true);
+            b.setMaxLines(1);
+            b.setEllipsize(null);
+            b.setMinHeight(dp(46));
+        }
+        float density = getResources().getDisplayMetrics().density;
+        float fontScale = getResources().getConfiguration().fontScale;
+        android.graphics.Paint measure = new android.graphics.Paint();
+        measure.setTextSize(12 * tvTextScale() * fontScale * density);
+        measure.setTypeface(back.getTypeface());
+        // v0.72-teste: o Apagar recebe PRIMEIRO a largura exata
+        // que precisa (lixeira + "Apagar" + bola que cresce pros
+        // lados com os digitos); Voltar/Selecionar todas dividem
+        // o resto (Selecionar todas pode quebrar em 2 linhas).
+        // Antes pesos fixos davam ao Apagar menos que o medido e
+        // cortava "Apag:" mesmo com a soma cabendo.
+        String[] labels = {"Voltar", "Selecionar todas",
+                "Apagar"};
+        int[] need = new int[3];
+        for (int i = 0; i < labels.length; i++) {
+            int textDp = Math.round(
+                    measure.measureText(labels[i]) / density);
+            need[i] = textDp + 12; // padding 6+6
+        }
+        // v0.74-teste: equilibrio dos tres (Christian: Voltar
+        // oval deitado e Selecionar todas quebrando). Fonte 12,
+        // padding enxuto, mesma altura 46dp, todos numa linha:
+        // Voltar compacto proporcional (~66dp, nem oval em pe
+        // nem deitado), Selecionar todas inteiro, Apagar+bola
+        // intacto (bola reservada p/ 2 digitos, cresce depois).
+        // v0.77-teste: Voltar mais estreito (a escrita tinha
+        // espaco de sobra) e Apagar mais largo com respiro
+        // confortavel em volta de lixeira+rotulo (estava justo).
+        need[0] = Math.max(need[0] + 12, 60);
+        back.setPadding(dp(10), dp(6), dp(10), dp(6));
+        gallerySelDelete.setCompoundDrawablePadding(dp(6));
+        gallerySelDelete.setPadding(dp(14), dp(6), dp(14), dp(6));
+        // v0.76-teste: sem bola de contagem no Apagar (o topo
+        // "N selecionados" ja mostra); so lixeira + rotulo.
+        // v0.77: +28dp de folga pro Apagar respirar.
+        need[2] += 20 + 6 + 6 + 28;
+        gallerySelDelete.setSingleLine(true);
+        gallerySelDelete.setMaxLines(1);
+        gallerySelDelete.setEllipsize(null);
+        gallerySelDelete.setMinWidth(dp(need[2]));
+        int pagePadDp = isTv()
+                ? Math.max(48, screenWidthDp() * 5 / 100) : 20;
+        int availDp = screenWidthDp() - pagePadDp * 2 - 36;
+        // Minimo pros outros dois sem cortar palavra: Voltar
+        // inteiro + "Selecionar" (quebra antes de "todas").
+        // v0.75-teste: sem corte embaixo dos botoes -- a linha e
+        // a barra nao clipam filhos/padding e os botoes nao tem
+        // sombra de elevacao pra ser cortada na borda inferior.
+        row.setClipChildren(false);
+        row.setClipToPadding(false);
+        bar.setClipChildren(false);
+        bar.setClipToPadding(false);
+        for (Button b : selBtns) {
+            b.setElevation(0);
+            b.setStateListAnimator(null);
+        }
+        if (need[0] + need[1] + need[2] + 16 <= availDp) {
+            // v0.75-teste: o espaco que sobrava a direita do
+            // Apagar (larguras exatas somavam menos que a barra)
+            // e distribuido entre Voltar e Selecionar todas --
+            // metade pra cada -- preenchendo a barra inteira.
+            // Apagar mantem a largura exata com a bola intacta.
+            // v0.77-teste: do excedente, Voltar leva no maximo
+            // 10dp (nao incha de novo); o resto vai pro
+            // Selecionar todas, equilibrando a barra cheia.
+            int extra = availDp - (need[0] + need[1] + need[2] + 16);
+            int backExtra = Math.min(extra / 4, 10);
+            int wBack = need[0] + backExtra;
+            int wAll = need[1] + (extra - backExtra);
+            row.addView(back, new LinearLayout.LayoutParams(
+                    dp(wBack), dp(46)));
+            LinearLayout.LayoutParams ap = new LinearLayout.LayoutParams(
+                    dp(wAll), dp(46));
+            ap.leftMargin = dp(8);
+            row.addView(all, ap);
+            LinearLayout.LayoutParams dp2 = new LinearLayout.LayoutParams(
+                    dp(need[2]), dp(46));
+            dp2.leftMargin = dp(8);
+            row.addView(gallerySelDelete, dp2);
+            LinearLayout.LayoutParams rowLp = matchWrap(10);
+            rowLp.bottomMargin = dp(2);
+            bar.addView(row, rowLp);
+        } else {
+            all.setSingleLine(false);
+            all.setMaxLines(2);
+            row.addView(back, new LinearLayout.LayoutParams(
+                    0, dp(46), 1f));
+            LinearLayout.LayoutParams ap = new LinearLayout.LayoutParams(
+                    0, dp(46), 1.6f);
+            ap.leftMargin = dp(8);
+            row.addView(all, ap);
+            bar.addView(row, matchWrap(10));
+            LinearLayout.LayoutParams delLp = matchWrap(8);
+            delLp.bottomMargin = dp(2);
+            bar.addView(gallerySelDelete, delLp);
+        }
+        updateGallerySelCount();
+    }
+
+    private void updateGallerySelCount() {
+        int n = gallerySelected.size();
+        if (gallerySelCount != null)
+            gallerySelCount.setText(n == 1
+                    ? "1 selecionado" : n + " selecionados");
+        if (gallerySelDelete != null) {
+            // v0.76-teste: Apagar so lixeira + rotulo, sem bola;
+            // a contagem fica so no indicador do topo.
+            gallerySelDelete.setText("Apagar");
+            android.graphics.drawable.Drawable[] cd =
+                    gallerySelDelete.getCompoundDrawables();
+            gallerySelDelete.setCompoundDrawables(cd[0], null,
+                    null, null);
+            gallerySelDelete.setCompoundDrawablePadding(dp(6));
+            gallerySelDelete.setContentDescription(n == 1
+                    ? "Apagar 1 item selecionado"
+                    : "Apagar " + n + " itens selecionados");
+        }
+    }
+
+    private void styleGalleryCell(View cell, TextView check,
+                                  PublicStorage.GalleryItem item) {
+        boolean sel = gallerySelecting
+                && gallerySelected.contains(item.uri.toString());
+        GradientDrawable bg = rounded(sel ? softBlue() : card(), 16);
+        bg.setStroke(sel ? Math.max(2, dp(3)) : Math.max(1, dp(1)),
+                sel ? Color.rgb(37, 99, 235)
+                        : isDark() ? Color.rgb(51, 65, 85)
+                                : Color.rgb(203, 213, 225));
+        cell.setBackground(bg);
+        if (check != null) {
+            check.setVisibility(gallerySelecting
+                    ? View.VISIBLE : View.GONE);
+            check.setText(sel ? "\u2713" : "");
+            GradientDrawable circle = rounded(sel
+                    ? Color.rgb(37, 99, 235)
+                    : Color.argb(200, 255, 255, 255), 999);
+            circle.setStroke(Math.max(1, dp(2)),
+                    Color.rgb(37, 99, 235));
+            check.setBackground(circle);
+            check.setTextColor(Color.WHITE);
+        }
+    }
+
+    private void refreshGallerySelection() {
+        if (galleryItems != null) {
+            for (PublicStorage.GalleryItem it : galleryItems) {
+                View cell = galleryCellViews.get(it.uri.toString());
+                if (cell != null)
+                    styleGalleryCell(cell,
+                            galleryCheckViews.get(it.uri.toString()),
+                            it);
+            }
+        }
+        updateGallerySelCount();
+    }
+
+    private void exitGallerySelection() {
+        gallerySelecting = false;
+        gallerySelected.clear();
+        gallerySelCount = null;
+        gallerySelDelete = null;
+        if (screen == 8) showScreen(8);
+    }
+
+    private void confirmDeleteGallerySelection() {
+        final List<PublicStorage.GalleryItem> doomed =
+                new ArrayList<PublicStorage.GalleryItem>();
+        if (galleryItems != null) {
+            for (PublicStorage.GalleryItem it : galleryItems)
+                if (gallerySelected.contains(it.uri.toString()))
+                    doomed.add(it);
+        }
+        if (doomed.isEmpty()) {
+            toast("Nenhum item selecionado.");
+            return;
+        }
+        int n = doomed.size();
+        new android.app.AlertDialog.Builder(MainActivity.this)
+                .setTitle(n == 1 ? "Apagar 1 item?"
+                        : "Apagar " + n + " itens?")
+                .setMessage("Apaga da Galeria NV-CAT e da galeria "
+                        + "do aparelho. As gravações contínuas não "
+                        + "são afetadas.")
+                .setNegativeButton("Cancelar", null)
+                .setPositiveButton("Apagar",
+                        new android.content.DialogInterface
+                                .OnClickListener() {
+                            @Override public void onClick(
+                                    android.content.DialogInterface d,
+                                    int which) {
+                                new Thread(new Runnable() {
+                                    @Override public void run() {
+                                        int ok = 0;
+                                        for (PublicStorage.GalleryItem it
+                                                : doomed)
+                                            if (PublicStorage
+                                                    .deleteGalleryItem(
+                                                            MainActivity.this,
+                                                            it))
+                                                ok++;
+                                        final int done = ok;
+                                        handler.post(new Runnable() {
+                                            @Override public void run() {
+                                                toast(done == doomed.size()
+                                                        ? done + (done == 1
+                                                                ? " item apagado."
+                                                                : " itens apagados.")
+                                                        : "Apaguei " + done
+                                                                + " de "
+                                                                + doomed.size()
+                                                                + ".");
+                                                exitGallerySelection();
+                                            }
+                                        });
+                                    }
+                                }, "nvcat-galeria-apagar-lote").start();
+                            }
+                        })
+                .show();
+    }
+
+    private void buildGallery(LinearLayout content) {
+        header(content, "Galeria NV-CAT",
+                "Fotos e trechos de todas as câmeras");
+        LinearLayout info = cardBox(softBlue());
+        content.addView(info, matchWrap(16));
+        info.addView(iconTitle(R.drawable.ic_galeria,
+                "Onde ficam as fotos e os trechos"));
+        info.addView(text("Fotos: " + PublicStorage.GALLERY_PHOTOS_REL
+                + "  ·  Trechos: " + PublicStorage.GALLERY_CLIPS_REL
+                + "\nAparecem também na galeria do aparelho. As "
+                + "gravações contínuas não entram aqui nem na "
+                + "galeria do aparelho.", 13, muted(), false),
+                matchWrap(6));
+        // Filtro: tudo / fotos / trechos.
+        LinearLayout chips = new LinearLayout(this);
+        chips.setOrientation(LinearLayout.HORIZONTAL);
+        chips.setGravity(Gravity.CENTER_VERTICAL);
+        String[] labels = {"Tudo", "Fotos", "Trechos"};
+        for (int i = 0; i < labels.length; i++) {
+            final int filter = i;
+            boolean selected = galleryFilter == i;
+            Button chip = oneLine(pillButton(labels[i],
+                    selected ? Color.BLACK : card(),
+                    selected ? Color.WHITE : fg()), 14);
+            chip.setContentDescription("Mostrar " + labels[i]
+                    .toLowerCase(Locale.US) + " na Galeria NV-CAT"
+                    + (selected ? ", selecionado" : ""));
+            chip.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    if (galleryFilter == filter) return;
+                    galleryFilter = filter;
+                    gallerySelecting = false;
+                    gallerySelected.clear();
+                    showScreen(8);
+                }
+            });
+            LinearLayout.LayoutParams cp =
+                    new LinearLayout.LayoutParams(0, dp(46), 1f);
+            if (i > 0) cp.leftMargin = dp(8);
+            chips.addView(chip, cp);
+        }
+        content.addView(chips, matchWrap(14));
+        if (gallerySelecting) buildGallerySelectionBar(content);
+        final LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        content.addView(box, matchWrap(14));
+        box.addView(text("Carregando galeria\u2026", 15, fg(), true));
+        new Thread(new Runnable() {
+            @Override public void run() {
+                final List<PublicStorage.GalleryItem> all =
+                        PublicStorage.queryGallery(MainActivity.this);
+                handler.post(new Runnable() {
+                    @Override public void run() {
+                        if (screen == 8) fillGallery(box, all);
+                    }
+                });
+            }
+        }, "nvcat-galeria-lista").start();
+    }
+
+    private void fillGallery(LinearLayout box,
+                             List<PublicStorage.GalleryItem> all) {
+        box.removeAllViews();
+        List<PublicStorage.GalleryItem> items =
+                new ArrayList<PublicStorage.GalleryItem>();
+        for (PublicStorage.GalleryItem item : all) {
+            if (galleryFilter == 1 && item.video) continue;
+            if (galleryFilter == 2 && !item.video) continue;
+            items.add(item);
+        }
+        galleryItems = items;
+        galleryCellViews.clear();
+        galleryCheckViews.clear();
+        if (items.isEmpty()) {
+            LinearLayout empty = cardBox(card());
+            box.addView(empty, matchWrap(0));
+            empty.addView(text(galleryFilter == 1
+                    ? "Nenhuma foto ainda."
+                    : galleryFilter == 2
+                            ? "Nenhum trecho exportado ainda."
+                            : "Nada por aqui ainda.", 16, fg(), true));
+            empty.addView(text("Tire uma foto na tela ao vivo de uma "
+                    + "câmera ou exporte um trecho com \"Gravar "
+                    + "trecho\" na reprodução: eles aparecem aqui e "
+                    + "na galeria do aparelho.", 14, muted(), false),
+                    matchWrap(6));
+            return;
+        }
+        int cols = clampDp(screenWidthDp() / 115, 3, 6);
+        int padDp = isTv()
+                ? Math.max(48, screenWidthDp() * 5 / 100) : 20;
+        int cellDp = Math.max(72,
+                (screenWidthDp() - padDp * 2 - (cols - 1) * 8) / cols);
+        int imgH = cellDp * 3 / 4;
+        SimpleDateFormat fmt = new SimpleDateFormat(
+                "dd/MM HH:mm", Locale.US);
+        LinearLayout row = null;
+        for (int i = 0; i < items.size(); i++) {
+            if (i % cols == 0) {
+                row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                LinearLayout.LayoutParams rp = matchWrap(i == 0 ? 0 : 10);
+                box.addView(row, rp);
+            }
+            final PublicStorage.GalleryItem item = items.get(i);
+            LinearLayout cell = new LinearLayout(this);
+            cell.setOrientation(LinearLayout.VERTICAL);
+            // v0.61-teste: cartaozinho em volta da foto, com
+            // rodape de informacoes (data/canal/tamanho). Branco
+            // no claro; no escuro a superficie acompanha o tema
+            // (card()) pra nao virar um bloco branco no meio da
+            // tela escura, e o texto do rodape segue fg()/muted().
+            // Fundo/contorno pelo helper (selecao v0.69 muda).
+            cell.setPadding(dp(6), dp(6), dp(6), dp(7));
+            cell.setClipToOutline(true);
+            cell.setElevation(dp(2));
+            cell.setFocusable(true);
+            cell.setFocusableInTouchMode(false);
+            cell.setContentDescription((item.video ? "Trecho " : "Foto ")
+                    + item.name + ", "
+                    + fmt.format(new Date(item.modifiedMs)));
+            if (isTv()) {
+                cell.setOnFocusChangeListener(
+                        new View.OnFocusChangeListener() {
+                            @Override public void onFocusChange(
+                                    View v, boolean has) {
+                                animateTvFocus(v, has, 1.06f);
+                            }
+                        });
+            }
+            FrameLayout wrap = new FrameLayout(this);
+            wrap.setBackground(rounded(isDark()
+                    ? Color.rgb(15, 23, 42)
+                    : Color.rgb(226, 232, 240), 11));
+            wrap.setClipToOutline(true);
+            final ImageView img = new ImageView(this);
+            img.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            img.setImageResource(R.drawable.ic_galeria);
+            img.setTag(item.uri.toString());
+            wrap.addView(img, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+            if (item.video) {
+                ImageView badge = new ImageView(this);
+                badge.setImageResource(R.drawable.ic_play);
+                badge.setBackground(rounded(
+                        Color.argb(170, 0, 0, 0), 999));
+                badge.setPadding(dp(5), dp(5), dp(5), dp(5));
+                FrameLayout.LayoutParams bp =
+                        new FrameLayout.LayoutParams(dp(30), dp(30));
+                bp.gravity = Gravity.BOTTOM | Gravity.LEFT;
+                bp.leftMargin = dp(6);
+                bp.bottomMargin = dp(6);
+                wrap.addView(badge, bp);
+            }
+            // Selo de selecao (v0.69): circulo no canto superior
+            // direito; azul com check quando selecionado.
+            TextView check = text("", 15, Color.WHITE, true);
+            check.setGravity(Gravity.CENTER);
+            FrameLayout.LayoutParams ckp =
+                    new FrameLayout.LayoutParams(dp(28), dp(28));
+            ckp.gravity = Gravity.TOP | Gravity.RIGHT;
+            ckp.topMargin = dp(6);
+            ckp.rightMargin = dp(6);
+            wrap.addView(check, ckp);
+            galleryCellViews.put(item.uri.toString(), cell);
+            galleryCheckViews.put(item.uri.toString(), check);
+            styleGalleryCell(cell, check, item);
+            cell.addView(wrap, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(imgH)));
+            // Rodape do cartaozinho: data em cima, canal/tamanho
+            // embaixo, cores do tema (legivel claro e escuro).
+            TextView date = text(fmt.format(new Date(item.modifiedMs)),
+                    11, fg(), true);
+            date.setGravity(Gravity.CENTER);
+            date.setSingleLine(true);
+            date.setEllipsize(TextUtils.TruncateAt.END);
+            cell.addView(date, matchWrap(6));
+            String canal = "";
+            java.util.regex.Matcher canalMatch =
+                    java.util.regex.Pattern.compile("canal(\\d+)")
+                            .matcher(item.name == null ? "" : item.name);
+            if (canalMatch.find())
+                canal = "Canal " + canalMatch.group(1) + " \u00b7 ";
+            TextView info = text(canal
+                    + (item.video ? "Trecho \u00b7 " : "")
+                    + formatSize(item.size)
+                    + (item.legacy ? " \u00b7 antiga" : ""),
+                    10, muted(), false);
+            info.setGravity(Gravity.CENTER);
+            info.setSingleLine(true);
+            info.setEllipsize(TextUtils.TruncateAt.END);
+            cell.addView(info, matchWrap(1));
+            final TextView checkRef = check;
+            cell.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    if (gallerySelecting) {
+                        String key = item.uri.toString();
+                        if (gallerySelected.contains(key))
+                            gallerySelected.remove(key);
+                        else
+                            gallerySelected.add(key);
+                        styleGalleryCell(v, checkRef, item);
+                        updateGallerySelCount();
+                    } else {
+                        openGalleryItem(item);
+                    }
+                }
+            });
+            cell.setOnLongClickListener(
+                    new View.OnLongClickListener() {
+                        @Override public boolean onLongClick(View v) {
+                            buzzStrong();
+                            if (!gallerySelecting) {
+                                gallerySelecting = true;
+                                gallerySelected.clear();
+                                gallerySelected.add(item.uri.toString());
+                                showScreen(8);
+                            } else {
+                                String key = item.uri.toString();
+                                if (gallerySelected.contains(key))
+                                    gallerySelected.remove(key);
+                                else
+                                    gallerySelected.add(key);
+                                styleGalleryCell(v, checkRef, item);
+                                updateGallerySelCount();
+                            }
+                            return true;
+                        }
+                    });
+            LinearLayout.LayoutParams cellParams =
+                    new LinearLayout.LayoutParams(0,
+                            ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i % cols > 0) cellParams.leftMargin = dp(8);
+            row.addView(cell, cellParams);
+            loadGalleryThumb(img, item, dp(cellDp));
+        }
+        // Completa a ultima linha para as celulas nao esticarem.
+        int rest = items.size() % cols;
+        if (rest > 0 && row != null) {
+            for (int i = rest; i < cols; i++) {
+                View spacer = new View(this);
+                LinearLayout.LayoutParams sp =
+                        new LinearLayout.LayoutParams(0, 1, 1f);
+                sp.leftMargin = dp(8);
+                row.addView(spacer, sp);
+            }
+        }
+    }
+
+    private void loadGalleryThumb(final ImageView img,
+                                  final PublicStorage.GalleryItem item,
+                                  final int targetPx) {
+        // Miniatura da grade e foto grande do visualizador tem
+        // caches separados (senao o visualizador mostraria a
+        // miniatura esticada).
+        // Chave por resolucao: a tela cheia (2048) nao reaproveita
+        // a foto menor do visualizador antigo e borra no zoom.
+        final String key = item.uri.toString() + "#" + targetPx;
+        // v0.62-teste: tag = chave completa, senao o retorno
+        // assincrono nunca casava com a tag (so a uri) e a foto
+        // em alta resolucao nao entrava na primeira abertura.
+        img.setTag(key);
+        Bitmap cached = galleryThumbs.get(key);
+        if (cached != null) {
+            img.setImageBitmap(cached);
+            return;
+        }
+        new Thread(new Runnable() {
+            @Override public void run() {
+                final Bitmap bmp = decodeGalleryBitmap(item, targetPx);
+                if (bmp == null) return;
+                synchronized (galleryThumbs) {
+                    if (galleryThumbs.size() > 120) galleryThumbs.clear();
+                    galleryThumbs.put(key, bmp);
+                }
+                handler.post(new Runnable() {
+                    @Override public void run() {
+                        if (key.equals(img.getTag()))
+                            img.setImageBitmap(bmp);
+                    }
+                });
+            }
+        }, "nvcat-galeria-thumb").start();
+    }
+
+    private Bitmap decodeGalleryBitmap(PublicStorage.GalleryItem item,
+                                       int targetPx) {
+        try {
+            if (item.video) {
+                android.media.MediaMetadataRetriever retriever =
+                        new android.media.MediaMetadataRetriever();
+                try {
+                    retriever.setDataSource(this, item.uri);
+                    Bitmap frame = retriever.getFrameAtTime(0,
+                            android.media.MediaMetadataRetriever
+                                    .OPTION_CLOSEST_SYNC);
+                    if (frame == null) return null;
+                    return scaleBitmapTo(frame, targetPx);
+                } finally {
+                    try { retriever.release(); }
+                    catch (Exception ignored) {}
+                }
+            }
+            android.graphics.BitmapFactory.Options bounds =
+                    new android.graphics.BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            InputStream in = getContentResolver()
+                    .openInputStream(item.uri);
+            if (in == null) return null;
+            android.graphics.BitmapFactory.decodeStream(in, null, bounds);
+            in.close();
+            int sample = 1;
+            while (bounds.outWidth / (sample * 2) >= targetPx
+                    && bounds.outHeight / (sample * 2) >= targetPx)
+                sample *= 2;
+            android.graphics.BitmapFactory.Options opts =
+                    new android.graphics.BitmapFactory.Options();
+            opts.inSampleSize = sample;
+            in = getContentResolver().openInputStream(item.uri);
+            if (in == null) return null;
+            Bitmap bmp = android.graphics.BitmapFactory
+                    .decodeStream(in, null, opts);
+            in.close();
+            return bmp;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private Bitmap scaleBitmapTo(Bitmap bmp, int targetPx) {
+        int w = bmp.getWidth();
+        int h = bmp.getHeight();
+        if (w <= targetPx && h <= targetPx) return bmp;
+        float scale = (float) targetPx / Math.max(w, h);
+        return Bitmap.createScaledBitmap(bmp,
+                Math.max(1, Math.round(w * scale)),
+                Math.max(1, Math.round(h * scale)), true);
+    }
+
+    // ---------- Foto da galeria em tela cheia (v0.61-teste) ----------
+    // Horizontal, fundo preto, so o botao voltar no topo esquerdo
+    // (some/aparece ao tocar na tela, some sozinho apos alguns
+    // segundos). Pinca da zoom, arrastar move com zoom, toque
+    // duplo alterna zoom.
+    // v0.63-teste: desenho DIRETO no canvas, sem drawable.
+    // A v0.62 calculava fit-center certo no papel, mas o
+    // ImageView (bounds do drawable escalados por densidade +
+    // matriz) ainda esticava a foto na tela 2.16:1 do A06.
+    // Agora nao ha drawable nem scaleType no caminho: o
+    // retangulo de destino sai dos pixels reais do bitmap e
+    // da tela, mesma escala nos dois eixos (16:9 exato,
+    // letterbox). Zoom/pan sao transformacao sobre esse
+    // retangulo encaixado.
+    private class ZoomImageView extends ImageView {
+        private Bitmap bmp = null;
+        private float zoom = 1f;
+        private float panX = 0f, panY = 0f;
+        private float lastX = 0f, lastY = 0f;
+        private boolean dragging = false;
+        private String lastFitLog = "";
+        Runnable onTapToggle = null;
+        private final android.view.ScaleGestureDetector pinch;
+        private final android.view.GestureDetector taps;
+        private final android.graphics.Paint paint =
+                new android.graphics.Paint(
+                        android.graphics.Paint.FILTER_BITMAP_FLAG);
+
+        ZoomImageView(Context c) {
+            super(c);
+            setBackgroundColor(Color.BLACK);
+            pinch = new android.view.ScaleGestureDetector(c,
+                    new android.view.ScaleGestureDetector
+                            .SimpleOnScaleGestureListener() {
+                        @Override public boolean onScale(
+                                android.view.ScaleGestureDetector d) {
+                            applyZoom(d.getScaleFactor(),
+                                    d.getFocusX(), d.getFocusY());
+                            return true;
+                        }
+                        @Override public void onScaleEnd(
+                                android.view.ScaleGestureDetector d) {
+                            if (zoom < 1.02f) resetZoom();
+                            else clampPan();
+                        }
+                    });
+            taps = new android.view.GestureDetector(c,
+                    new android.view.GestureDetector
+                            .SimpleOnGestureListener() {
+                        @Override public boolean onDown(MotionEvent e) {
+                            return true;
+                        }
+                        @Override public boolean onSingleTapConfirmed(
+                                MotionEvent e) {
+                            if (onTapToggle != null) onTapToggle.run();
+                            return true;
+                        }
+                        @Override public boolean onDoubleTap(
+                                MotionEvent e) {
+                            if (zoom > 1.05f) resetZoom();
+                            else applyZoom(2.5f / zoom,
+                                    e.getX(), e.getY());
+                            return true;
+                        }
+                    });
+        }
+
+        @Override public void setImageBitmap(Bitmap b) {
+            bmp = b;
+            resetZoom();
+        }
+
+        @Override public void setImageResource(int resId) {
+            try {
+                bmp = android.graphics.BitmapFactory.decodeResource(
+                        getResources(), resId);
+            } catch (Exception e) {
+                bmp = null;
+            }
+            resetZoom();
+        }
+
+        // Retangulo encaixado (fit-center, letterbox): escala
+        // unica = min(telaW/bmpW, telaH/bmpH). Ex.: bitmap
+        // 1280x720 em tela 1560x720 -> escala 1.0, destino
+        // 1280x720 centrado, barras de 140px dos lados.
+        private android.graphics.RectF fitRect() {
+            if (bmp == null || getWidth() == 0 || getHeight() == 0)
+                return null;
+            float scale = Math.min(
+                    (float) getWidth() / bmp.getWidth(),
+                    (float) getHeight() / bmp.getHeight());
+            float w = bmp.getWidth() * scale;
+            float h = bmp.getHeight() * scale;
+            float left = (getWidth() - w) / 2f;
+            float top = (getHeight() - h) / 2f;
+            return new android.graphics.RectF(
+                    left, top, left + w, top + h);
+        }
+
+        @Override protected void onDraw(android.graphics.Canvas cv) {
+            cv.drawColor(Color.BLACK);
+            android.graphics.RectF fit = fitRect();
+            if (fit == null) return;
+            String log = "Galeria tela cheia: bitmap "
+                    + bmp.getWidth() + "x" + bmp.getHeight()
+                    + " tela " + getWidth() + "x" + getHeight()
+                    + " exibido " + Math.round(fit.width()) + "x"
+                    + Math.round(fit.height()) + " em ("
+                    + Math.round(fit.left) + ","
+                    + Math.round(fit.top) + ") zoom=" + zoom;
+            if (!log.equals(lastFitLog)) {
+                lastFitLog = log;
+                DiagLog.log(log);
+            }
+            cv.save();
+            // Zoom em volta do centro da tela + pan.
+            cv.translate(getWidth() / 2f + panX,
+                    getHeight() / 2f + panY);
+            cv.scale(zoom, zoom);
+            cv.translate(-getWidth() / 2f, -getHeight() / 2f);
+            cv.drawBitmap(bmp, null, fit, paint);
+            cv.restore();
+        }
+
+        @Override protected void onSizeChanged(int w, int h,
+                int oldw, int oldh) {
+            super.onSizeChanged(w, h, oldw, oldh);
+            resetZoom();
+        }
+
+        private void resetZoom() {
+            zoom = 1f;
+            panX = 0f;
+            panY = 0f;
+            invalidate();
+        }
+
+        private void applyZoom(float factor, float focusX,
+                               float focusY) {
+            float target = Math.max(1f, Math.min(5f, zoom * factor));
+            if (target == zoom) return;
+            // Mantem o ponto sob os dedos parado na tela.
+            float cx = getWidth() / 2f;
+            float cy = getHeight() / 2f;
+            panX = focusX - cx
+                    - (focusX - cx - panX) * target / zoom;
+            panY = focusY - cy
+                    - (focusY - cy - panY) * target / zoom;
+            zoom = target;
+            clampPan();
+            invalidate();
+        }
+
+        private void clampPan() {
+            android.graphics.RectF fit = fitRect();
+            if (fit == null) return;
+            float dispW = fit.width() * zoom;
+            float dispH = fit.height() * zoom;
+            float maxX = Math.max(0f, (dispW - getWidth()) / 2f);
+            float maxY = Math.max(0f, (dispH - getHeight()) / 2f);
+            // Com zoom a foto pode passar da tela; sem zoom o
+            // pan e zero e o letterbox fica centrado.
+            panX = Math.max(-maxX, Math.min(maxX, panX));
+            panY = Math.max(-maxY, Math.min(maxY, panY));
+            invalidate();
+        }
+
+        @Override public boolean onTouchEvent(MotionEvent e) {
+            if (getParent() != null)
+                getParent().requestDisallowInterceptTouchEvent(true);
+            pinch.onTouchEvent(e);
+            taps.onTouchEvent(e);
+            int action = e.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
+                lastX = e.getX(); lastY = e.getY();
+                dragging = zoom > 1.01f;
+            } else if (action == MotionEvent.ACTION_POINTER_DOWN) {
+                dragging = false;
+            } else if (action == MotionEvent.ACTION_MOVE) {
+                if (dragging && e.getPointerCount() == 1
+                        && !pinch.isInProgress()) {
+                    panX += e.getX() - lastX;
+                    panY += e.getY() - lastY;
+                    clampPan();
+                }
+                lastX = e.getX(); lastY = e.getY();
+            } else if (action == MotionEvent.ACTION_UP
+                    || action == MotionEvent.ACTION_CANCEL) {
+                dragging = false;
+                if (zoom < 1.02f) resetZoom();
+            }
+            return true;
+        }
+    }
+
+    // v0.63-teste: foto do painel de detalhes com a MESMA
+    // regra da tela cheia: proporcao da fonte (16:9), nunca
+    // estica. Altura medida = largura x bmpH/bmpW (padrao
+    // 16:9 antes de carregar) e desenho direto no canvas.
+    private class AspectFitImageView extends ImageView {
+        private Bitmap bmp = null;
+        private final android.graphics.Paint paint =
+                new android.graphics.Paint(
+                        android.graphics.Paint.FILTER_BITMAP_FLAG);
+        AspectFitImageView(Context c) { super(c); }
+        @Override public void setImageBitmap(Bitmap b) {
+            bmp = b;
+            requestLayout();
+            invalidate();
+        }
+        @Override public void setImageResource(int resId) {
+            try {
+                bmp = android.graphics.BitmapFactory.decodeResource(
+                        getResources(), resId);
+            } catch (Exception e) { bmp = null; }
+            invalidate();
+        }
+        @Override protected void onMeasure(int wSpec, int hSpec) {
+            int w = MeasureSpec.getSize(wSpec);
+            float ratio = (bmp != null && bmp.getWidth() > 0
+                    && bmp.getHeight() > 0
+                    && bmp.getWidth() > bmp.getHeight())
+                    ? (float) bmp.getHeight() / bmp.getWidth()
+                    : 9f / 16f;
+            setMeasuredDimension(w, Math.round(w * ratio));
+        }
+        @Override protected void onDraw(android.graphics.Canvas cv) {
+            if (bmp == null) return;
+            float scale = Math.min(
+                    (float) getWidth() / bmp.getWidth(),
+                    (float) getHeight() / bmp.getHeight());
+            float w = bmp.getWidth() * scale;
+            float h = bmp.getHeight() * scale;
+            float left = (getWidth() - w) / 2f;
+            float top = (getHeight() - h) / 2f;
+            cv.drawBitmap(bmp, null,
+                    new android.graphics.RectF(
+                            left, top, left + w, top + h), paint);
+        }
+    }
+
+    private void buildGalleryPhotoFullscreen(FrameLayout root) {
+        final PublicStorage.GalleryItem item = galleryViewerItem;
+        root.setBackgroundColor(Color.BLACK);
+        final ZoomImageView img = new ZoomImageView(this);
+        img.setImageResource(R.drawable.ic_galeria);
+        img.setContentDescription(item == null ? "Foto"
+                : "Foto " + item.name
+                        + ". Toque para mostrar ou esconder o botão "
+                        + "voltar. Pinça para dar zoom.");
+        if (item != null) img.setTag(item.uri.toString());
+        root.addView(img, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        // So o voltar, topo esquerdo, sobre a foto.
+        // Fundo preto + voltar branco sobre preto translucido:
+        // visivel nos dois temas e sobre foto clara ou escura.
+        final Button back = circleButton("",
+                Color.argb(205, 0, 0, 0), Color.WHITE, 48);
+        back.setContentDescription("Voltar ao painel da foto");
+        back.setTag("galeria_foto_voltar");
+        setBtnIconCenter(back, R.drawable.ic_back, Color.WHITE);
+        back.setElevation(dp(8));
+        actionButton(back, Color.argb(205, 0, 0, 0), Color.WHITE,
+                new Runnable() {
+                    // v0.62-teste: volta pro painel de detalhes,
+                    // nao pra grade.
+                    @Override public void run() { showScreen(9); }
+                });
+        FrameLayout.LayoutParams bp =
+                new FrameLayout.LayoutParams(dp(48), dp(48));
+        bp.gravity = Gravity.TOP | Gravity.LEFT;
+        bp.leftMargin = dp(16);
+        bp.topMargin = dp(16);
+        root.addView(back, bp);
+        // Some sozinho; tocar na tela alterna mostrar/esconder.
+        final Runnable[] hideBack = new Runnable[1];
+        hideBack[0] = new Runnable() {
+            @Override public void run() {
+                if (screen != 10) return;
+                back.animate().alpha(0f).setDuration(250)
+                        .withEndAction(new Runnable() {
+                            @Override public void run() {
+                                if (back.getAlpha() == 0f)
+                                    back.setVisibility(View.GONE);
+                            }
+                        }).start();
+            }
+        };
+        handler.postDelayed(hideBack[0], 3500);
+        img.onTapToggle = new Runnable() {
+            @Override public void run() {
+                handler.removeCallbacks(hideBack[0]);
+                if (back.getVisibility() == View.VISIBLE
+                        && back.getAlpha() > 0.5f) {
+                    hideBack[0].run();
+                } else {
+                    back.setVisibility(View.VISIBLE);
+                    back.animate().alpha(1f).setDuration(200).start();
+                    handler.postDelayed(hideBack[0], 3500);
+                }
+            }
+        };
+        if (item != null) {
+            // Resolucao alta pro zoom nao borrar.
+            loadGalleryThumb(img, item, 2048);
+        }
+    }
+
+    // v0.79-teste: retoma posicao/pausa do trecho ao trocar
+    // entre painel e tela cheia. Pausado: deixa o primeiro
+    // quadro aparecer antes de pausar (senao fica preto).
+    private void applyGalleryClipResume(final Button playPause) {
+        if (galleryViewerItem == null || !galleryViewerItem.video
+                || segmentPlayer == null
+                || !galleryViewerItem.uri.toString()
+                        .equals(galleryClipResumeUri))
+            return;
+        final SegmentPlayer p = segmentPlayer;
+        if (galleryClipResumeMs > 0)
+            p.seekToMs(galleryClipResumeMs);
+        if (galleryClipResumePaused) {
+            playPause.setText("Tocar");
+            setBtnIcon(playPause, R.drawable.ic_play, Color.WHITE);
+            handler.postDelayed(new Runnable() {
+                @Override public void run() {
+                    if (segmentPlayer == p
+                            && galleryClipResumePaused
+                            && (screen == 9 || screen == 10))
+                        p.pause();
+                }
+            }, 700);
+        }
+    }
+
+    // v0.79-teste: trecho em tela cheia horizontal igual a
+    // foto. Tocar no video do painel abre; painel de controles
+    // proprio (-10s/Pausar/+10s/barra/tempos) sobreposto embaixo
+    // + voltar no topo esquerdo. Tocar fora do painel mostra/
+    // esconde os dois; somem sozinhos tocando, ficam se pausado.
+    // Video 16:9 sem esticar (fit-center, barras pretas).
+    private void buildGalleryClipFullscreen(FrameLayout root) {
+        final PublicStorage.GalleryItem item = galleryViewerItem;
+        root.setBackgroundColor(Color.BLACK);
+        final TextureView texture = new TextureView(this);
+        texture.setContentDescription(item == null ? "Trecho"
+                : "Trecho " + item.name
+                        + ". Toque para mostrar ou esconder "
+                        + "os controles.");
+        root.addView(texture, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        final TextView vStatus = text("Abrindo trecho\u2026",
+                14, Color.WHITE, true);
+        vStatus.setGravity(Gravity.CENTER);
+        root.addView(vStatus, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        // Voltar: mesmo circulo da tela cheia da foto.
+        final Button back = circleButton("",
+                Color.argb(205, 0, 0, 0), Color.WHITE, 48);
+        back.setContentDescription("Voltar ao painel do trecho");
+        back.setTag("galeria_trecho_voltar");
+        setBtnIconCenter(back, R.drawable.ic_back, Color.WHITE);
+        back.setElevation(dp(8));
+        actionButton(back, Color.argb(205, 0, 0, 0), Color.WHITE,
+                new Runnable() {
+                    @Override public void run() { showScreen(9); }
+                });
+        FrameLayout.LayoutParams bp =
+                new FrameLayout.LayoutParams(dp(48), dp(48));
+        bp.gravity = Gravity.TOP | Gravity.LEFT;
+        bp.leftMargin = dp(16);
+        bp.topMargin = dp(16);
+        root.addView(back, bp);
+        // Painel de controles no nosso estilo, embaixo.
+        final LinearLayout controls = new LinearLayout(this);
+        controls.setOrientation(LinearLayout.VERTICAL);
+        controls.setBackground(rounded(softBlue(), 18));
+        controls.setPadding(dp(12), dp(10), dp(12), dp(10));
+        controls.setElevation(dp(8));
+        controls.setClickable(true);
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        btnRow.setGravity(Gravity.CENTER_VERTICAL);
+        final Button back10 = oneLine(pillButton("-10s",
+                card(), fg()), 14);
+        back10.setContentDescription("Voltar 10 segundos");
+        final Button playPause = oneLine(pillButton("",
+                Color.BLACK, Color.WHITE), 14);
+        setBtnIcon(playPause, R.drawable.ic_pause, Color.WHITE);
+        playPause.setText("Pausar");
+        playPause.setContentDescription("Pausar o trecho");
+        final Button fwd10 = oneLine(pillButton("+10s",
+                card(), fg()), 14);
+        fwd10.setContentDescription("Avancar 10 segundos");
+        btnRow.addView(back10, new LinearLayout.LayoutParams(
+                0, dp(46), 1f));
+        LinearLayout.LayoutParams ppParams =
+                new LinearLayout.LayoutParams(0, dp(46), 1.3f);
+        ppParams.leftMargin = dp(8); ppParams.rightMargin = dp(8);
+        btnRow.addView(playPause, ppParams);
+        btnRow.addView(fwd10, new LinearLayout.LayoutParams(
+                0, dp(46), 1f));
+        controls.addView(btnRow);
+        LinearLayout seekRow = new LinearLayout(this);
+        seekRow.setOrientation(LinearLayout.HORIZONTAL);
+        seekRow.setGravity(Gravity.CENTER_VERTICAL);
+        final TextView posLabel = text("0:00", 13, fg(), true);
+        final TextView durLabel = text("0:00", 13, muted(), false);
+        final SeekBar seek = new SeekBar(this);
+        seek.setMax(1000);
+        seek.setContentDescription("Posicao do trecho");
+        seekRow.addView(posLabel);
+        LinearLayout.LayoutParams seekParams =
+                new LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        seekParams.leftMargin = dp(8); seekParams.rightMargin = dp(8);
+        seekRow.addView(seek, seekParams);
+        seekRow.addView(durLabel);
+        controls.addView(seekRow, matchWrap(6));
+        FrameLayout.LayoutParams cp = new FrameLayout.LayoutParams(
+                screenWidthDp() > 700 ? dp(640)
+                        : ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        cp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+        cp.leftMargin = dp(16); cp.rightMargin = dp(16);
+        cp.bottomMargin = dp(16);
+        root.addView(controls, cp);
+
+        final boolean[] ended = {false};
+        final boolean[] scrubbing = {false};
+        final int[] videoSize = {16, 9};
+        // Fit-center sem esticar: escala unica nos dois eixos.
+        final Runnable applyFit = new Runnable() {
+            @Override public void run() {
+                int w = texture.getWidth();
+                int h = texture.getHeight();
+                if (w <= 0 || h <= 0) return;
+                float aspect = (float) videoSize[0] / videoSize[1];
+                float targetW = Math.min(w, h * aspect);
+                float targetH = targetW / aspect;
+                android.graphics.Matrix m =
+                        new android.graphics.Matrix();
+                m.setScale(targetW / w, targetH / h, w / 2f, h / 2f);
+                texture.setTransform(m);
+            }
+        };
+        texture.post(applyFit);
+        // Mostrar/esconder: toque fora do painel alterna;
+        // tocando some sozinho em 3,5s; pausado fica visivel.
+        final Runnable[] hideControls = new Runnable[1];
+        final Runnable[] showControls = new Runnable[1];
+        hideControls[0] = new Runnable() {
+            @Override public void run() {
+                if (screen != 10) return;
+                if (segmentPlayer != null
+                        && segmentPlayer.isPaused()) {
+                    handler.postDelayed(hideControls[0], 3500);
+                    return;
+                }
+                controls.animate().alpha(0f).setDuration(250)
+                        .withEndAction(new Runnable() {
+                            @Override public void run() {
+                                if (controls.getAlpha() == 0f)
+                                    controls.setVisibility(View.GONE);
+                            }
+                        }).start();
+                back.animate().alpha(0f).setDuration(250)
+                        .withEndAction(new Runnable() {
+                            @Override public void run() {
+                                if (back.getAlpha() == 0f)
+                                    back.setVisibility(View.GONE);
+                            }
+                        }).start();
+            }
+        };
+        showControls[0] = new Runnable() {
+            @Override public void run() {
+                handler.removeCallbacks(hideControls[0]);
+                controls.setVisibility(View.VISIBLE);
+                back.setVisibility(View.VISIBLE);
+                controls.animate().alpha(1f).setDuration(200).start();
+                back.animate().alpha(1f).setDuration(200).start();
+                handler.postDelayed(hideControls[0], 3500);
+            }
+        };
+        texture.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (controls.getVisibility() == View.VISIBLE
+                        && controls.getAlpha() > 0.5f) {
+                    handler.removeCallbacks(hideControls[0]);
+                    hideControls[0].run();
+                } else {
+                    showControls[0].run();
+                }
+            }
+        });
+        handler.postDelayed(hideControls[0], 3500);
+        final Runnable[] ticker = new Runnable[1];
+        ticker[0] = new Runnable() {
+            @Override public void run() {
+                if (screen != 10) return;
+                if (segmentPlayer != null && !scrubbing[0]) {
+                    long dur = Math.max(1,
+                            segmentPlayer.durationMs());
+                    long pos = Math.min(dur,
+                            segmentPlayer.positionMs());
+                    seek.setProgress((int) (pos * 1000 / dur));
+                    posLabel.setText(fmtTime((int) pos));
+                    durLabel.setText(fmtTime((int) dur));
+                }
+                handler.postDelayed(ticker[0], 250);
+            }
+        };
+        handler.post(ticker[0]);
+        playPause.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (ended[0]) {
+                    galleryClipEnded = false;
+                    galleryClipResumeMs = 0;
+                    galleryClipResumePaused = false;
+                    showScreen(10);
+                    return;
+                }
+                if (segmentPlayer == null) return;
+                if (segmentPlayer.isPaused()) {
+                    galleryClipResumePaused = false;
+                    segmentPlayer.resume();
+                    playPause.setText("Pausar");
+                    setBtnIcon(playPause, R.drawable.ic_pause,
+                            Color.WHITE);
+                    showControls[0].run();
+                } else {
+                    galleryClipResumePaused = true;
+                    segmentPlayer.pause();
+                    playPause.setText("Tocar");
+                    setBtnIcon(playPause, R.drawable.ic_play,
+                            Color.WHITE);
+                    handler.removeCallbacks(hideControls[0]);
+                }
+            }
+        });
+        back10.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                showControls[0].run();
+                if (segmentPlayer != null && !ended[0])
+                    segmentPlayer.seekToMs(Math.max(0,
+                            segmentPlayer.positionMs() - 10000));
+            }
+        });
+        fwd10.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                showControls[0].run();
+                if (segmentPlayer != null && !ended[0])
+                    segmentPlayer.seekToMs(
+                            segmentPlayer.positionMs() + 10000);
+            }
+        });
+        seek.setOnSeekBarChangeListener(
+                new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar sb,
+                    int progress, boolean fromUser) {
+                if (fromUser && segmentPlayer != null) {
+                    long dur = Math.max(1,
+                            segmentPlayer.durationMs());
+                    posLabel.setText(fmtTime(
+                            (int) (progress * dur / 1000)));
+                }
+            }
+            @Override public void onStartTrackingTouch(SeekBar sb) {
+                scrubbing[0] = true;
+                handler.removeCallbacks(hideControls[0]);
+            }
+            @Override public void onStopTrackingTouch(SeekBar sb) {
+                scrubbing[0] = false;
+                if (segmentPlayer != null && !ended[0]) {
+                    long dur = Math.max(1,
+                            segmentPlayer.durationMs());
+                    segmentPlayer.seekToMs(
+                            sb.getProgress() * dur / 1000);
+                }
+                showControls[0].run();
+            }
+        });
+        texture.setSurfaceTextureListener(
+                new TextureView.SurfaceTextureListener() {
+            @Override public void onSurfaceTextureAvailable(
+                    SurfaceTexture st, int w, int h) {
+                if (screen != 10 || item == null) return;
+                stopSegmentPlayer();
+                File f = item.filePath != null
+                        && !item.filePath.isEmpty()
+                        ? new File(item.filePath)
+                        : new File(item.name);
+                segmentPlayer = new SegmentPlayer(
+                        MainActivity.this, f, item.uri,
+                        new Surface(st),
+                        new SegmentPlayer.Listener() {
+                    @Override public void onPrepared(long durMs,
+                            int vw, int vh) {
+                        if (vw > 0 && vh > 0) {
+                            videoSize[0] = vw;
+                            videoSize[1] = vh;
+                            texture.post(applyFit);
+                        }
+                        durLabel.setText(fmtTime((int) durMs));
+                        DiagLog.log("Galeria trecho tela cheia: "
+                                + vw + "x" + vh + " dur="
+                                + (durMs / 1000) + "s");
+                        applyGalleryClipResume(playPause);
+                    }
+                    @Override public void onPreparing(
+                            boolean preparing) {
+                        vStatus.setVisibility(preparing
+                                ? View.VISIBLE : View.GONE);
+                        if (preparing)
+                            vStatus.setText(
+                                    "Preparando imagem\u2026");
+                    }
+                    @Override public void onError(String friendly) {
+                        vStatus.setVisibility(View.VISIBLE);
+                        vStatus.setText(friendly);
+                        ended[0] = true;
+                        galleryClipEnded = true;
+                        playPause.setText("Tocar");
+                        setBtnIcon(playPause, R.drawable.ic_play,
+                                Color.WHITE);
+                        showControls[0].run();
+                    }
+                    @Override public void onCompletion() {
+                        ended[0] = true;
+                        galleryClipEnded = true;
+                        playPause.setText("Tocar de novo");
+                        setBtnIcon(playPause, R.drawable.ic_play,
+                                Color.WHITE);
+                        showControls[0].run();
+                    }
+                });
+                segmentPlayer.start();
+            }
+            @Override public void onSurfaceTextureSizeChanged(
+                    SurfaceTexture st, int w, int h) {
+                texture.post(applyFit);
+            }
+            @Override public boolean onSurfaceTextureDestroyed(
+                    SurfaceTexture st) {
+                stopSegmentPlayer();
+                return true;
+            }
+            @Override public void onSurfaceTextureUpdated(
+                    SurfaceTexture st) {}
+        });
+    }
+
+    private void buildGalleryViewer(LinearLayout content) {
+        final PublicStorage.GalleryItem item = galleryViewerItem;
+        header(content, "Galeria NV-CAT",
+                item == null ? "" : item.video ? "Trecho exportado"
+                        : "Foto da câmera");
+        Button back = oneLine(pillButton("Voltar à galeria",
+                card(), fg()), 14);
+        setBtnIcon(back, R.drawable.ic_back, fg());
+        back.setContentDescription("Voltar à Galeria NV-CAT");
+        back.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { showScreen(8); }
+        });
+        LinearLayout.LayoutParams backParams = matchWrap(16);
+        backParams.height = dp(48);
+        content.addView(back, backParams);
+        if (item == null) {
+            content.addView(text("Nenhuma foto ou trecho selecionado.",
+                    15, muted(), false), matchWrap(16));
+            return;
+        }
+        LinearLayout card = cardBox(card());
+        content.addView(card, matchWrap(14));
+        if (item.video) {
+            // v0.78-teste: trecho toca no decodificador proprio
+            // (SegmentPlayer), nao no MediaPlayer/VideoView: o
+            // trecho exportado e HEVC fragmentado e o player
+            // padrao do Android mostra preto (mesma causa dos
+            // segmentos). Controles no nosso estilo, abaixo do
+            // video, sem overlay do sistema sobre os botoes.
+            final FrameLayout vFrame = new FrameLayout(this);
+            vFrame.setBackground(rounded(Color.BLACK, 18));
+            vFrame.setClipToOutline(true);
+            int videoH = clampDp((screenWidthDp() - 76) * 9 / 16,
+                    160, 520);
+            card.addView(vFrame, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(videoH)));
+            final TextureView texture = new TextureView(this);
+            vFrame.addView(texture, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+            final TextView vStatus = text("Abrindo trecho\u2026",
+                    14, Color.WHITE, true);
+            vStatus.setGravity(Gravity.CENTER);
+            vFrame.addView(vStatus, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+            // Controles proprios: -10s, play/pausa, +10s, barra, tempos.
+            LinearLayout controls = new LinearLayout(this);
+            controls.setOrientation(LinearLayout.VERTICAL);
+            controls.setBackground(rounded(softBlue(), 18));
+            controls.setPadding(dp(12), dp(10), dp(12), dp(10));
+            LinearLayout.LayoutParams ctrlParams = matchWrap(12);
+            card.addView(controls, ctrlParams);
+            LinearLayout btnRow = new LinearLayout(this);
+            btnRow.setOrientation(LinearLayout.HORIZONTAL);
+            btnRow.setGravity(Gravity.CENTER_VERTICAL);
+            final Button back10 = oneLine(pillButton("-10s",
+                    card(), fg()), 14);
+            back10.setContentDescription("Voltar 10 segundos");
+            final Button playPause = oneLine(pillButton("",
+                    Color.BLACK, Color.WHITE), 14);
+            setBtnIcon(playPause, R.drawable.ic_pause, Color.WHITE);
+            playPause.setText("Pausar");
+            playPause.setContentDescription("Pausar o trecho");
+            final Button fwd10 = oneLine(pillButton("+10s",
+                    card(), fg()), 14);
+            fwd10.setContentDescription("Avancar 10 segundos");
+            btnRow.addView(back10, new LinearLayout.LayoutParams(
+                    0, dp(46), 1f));
+            LinearLayout.LayoutParams ppParams =
+                    new LinearLayout.LayoutParams(0, dp(46), 1.3f);
+            ppParams.leftMargin = dp(8); ppParams.rightMargin = dp(8);
+            btnRow.addView(playPause, ppParams);
+            btnRow.addView(fwd10, new LinearLayout.LayoutParams(
+                    0, dp(46), 1f));
+            controls.addView(btnRow);
+            LinearLayout seekRow = new LinearLayout(this);
+            seekRow.setOrientation(LinearLayout.HORIZONTAL);
+            seekRow.setGravity(Gravity.CENTER_VERTICAL);
+            final TextView posLabel = text("0:00", 13, fg(), true);
+            final TextView durLabel = text("0:00", 13, muted(), false);
+            final SeekBar seek = new SeekBar(this);
+            seek.setMax(1000);
+            seek.setContentDescription("Posicao do trecho");
+            seekRow.addView(posLabel);
+            LinearLayout.LayoutParams seekParams =
+                    new LinearLayout.LayoutParams(0,
+                            ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            seekParams.leftMargin = dp(8); seekParams.rightMargin = dp(8);
+            seekRow.addView(seek, seekParams);
+            seekRow.addView(durLabel);
+            controls.addView(seekRow, matchWrap(6));
+            final boolean[] ended = {false};
+            final boolean[] scrubbing = {false};
+            final Runnable[] ticker = new Runnable[1];
+            ticker[0] = new Runnable() {
+                @Override public void run() {
+                    if (screen != 9) return;
+                    if (segmentPlayer != null && !scrubbing[0]) {
+                        long dur = Math.max(1,
+                                segmentPlayer.durationMs());
+                        long pos = Math.min(dur,
+                                segmentPlayer.positionMs());
+                        seek.setProgress((int) (pos * 1000 / dur));
+                        posLabel.setText(fmtTime((int) pos));
+                        durLabel.setText(fmtTime((int) dur));
+                    }
+                    handler.postDelayed(ticker[0], 250);
+                }
+            };
+            handler.post(ticker[0]);
+            final Runnable toggle = new Runnable() {
+                @Override public void run() {
+                    if (ended[0]) {
+                        galleryClipEnded = false;
+                        galleryClipResumeMs = 0;
+                        galleryClipResumePaused = false;
+                        showScreen(9);
+                        return;
+                    }
+                    if (segmentPlayer == null) return;
+                    if (segmentPlayer.isPaused()) {
+                        galleryClipResumePaused = false;
+                        segmentPlayer.resume();
+                        playPause.setText("Pausar");
+                        setBtnIcon(playPause, R.drawable.ic_pause,
+                                Color.WHITE);
+                    } else {
+                        galleryClipResumePaused = true;
+                        segmentPlayer.pause();
+                        playPause.setText("Tocar");
+                        setBtnIcon(playPause, R.drawable.ic_play,
+                                Color.WHITE);
+                    }
+                }
+            };
+            playPause.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { toggle.run(); }
+            });
+            // v0.79-teste: tocar no video abre a tela cheia
+            // horizontal, igual a foto do painel.
+            texture.setContentDescription("Trecho " + item.name
+                    + ". Toque para ver em tela cheia.");
+            texture.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    showScreen(10);
+                }
+            });
+            back10.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    if (segmentPlayer != null && !ended[0])
+                        segmentPlayer.seekToMs(Math.max(0,
+                                segmentPlayer.positionMs() - 10000));
+                }
+            });
+            fwd10.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    if (segmentPlayer != null && !ended[0])
+                        segmentPlayer.seekToMs(
+                                segmentPlayer.positionMs() + 10000);
+                }
+            });
+            seek.setOnSeekBarChangeListener(
+                    new SeekBar.OnSeekBarChangeListener() {
+                @Override public void onProgressChanged(SeekBar sb,
+                        int progress, boolean fromUser) {
+                    if (fromUser && segmentPlayer != null) {
+                        long dur = Math.max(1,
+                                segmentPlayer.durationMs());
+                        posLabel.setText(fmtTime(
+                                (int) (progress * dur / 1000)));
+                    }
+                }
+                @Override public void onStartTrackingTouch(SeekBar sb) {
+                    scrubbing[0] = true;
+                }
+                @Override public void onStopTrackingTouch(SeekBar sb) {
+                    scrubbing[0] = false;
+                    if (segmentPlayer != null && !ended[0]) {
+                        long dur = Math.max(1,
+                                segmentPlayer.durationMs());
+                        segmentPlayer.seekToMs(
+                                sb.getProgress() * dur / 1000);
+                    }
+                }
+            });
+            texture.setSurfaceTextureListener(
+                    new TextureView.SurfaceTextureListener() {
+                @Override public void onSurfaceTextureAvailable(
+                        SurfaceTexture st, int w, int h) {
+                    if (screen != 9) return;
+                    stopSegmentPlayer();
+                    File f = item.filePath != null
+                            && !item.filePath.isEmpty()
+                            ? new File(item.filePath)
+                            : new File(item.name);
+                    segmentPlayer = new SegmentPlayer(
+                            MainActivity.this, f, item.uri,
+                            new Surface(st),
+                            new SegmentPlayer.Listener() {
+                        @Override public void onPrepared(long durMs,
+                                int vw, int vh) {
+                            durLabel.setText(fmtTime((int) durMs));
+                            DiagLog.log("Galeria trecho: " + vw + "x"
+                                    + vh + " dur=" + (durMs / 1000)
+                                    + "s (decodificador proprio)");
+                            applyGalleryClipResume(playPause);
+                        }
+                        @Override public void onPreparing(
+                                boolean preparing) {
+                            vStatus.setVisibility(preparing
+                                    ? View.VISIBLE : View.GONE);
+                            if (preparing)
+                                vStatus.setText("Preparando imagem\u2026");
+                        }
+                        @Override public void onError(String friendly) {
+                            vStatus.setVisibility(View.VISIBLE);
+                            vStatus.setText(friendly);
+                            ended[0] = true;
+                            galleryClipEnded = true;
+                            playPause.setText("Tocar");
+                            setBtnIcon(playPause, R.drawable.ic_play,
+                                    Color.WHITE);
+                        }
+                        @Override public void onCompletion() {
+                            ended[0] = true;
+                            galleryClipEnded = true;
+                            playPause.setText("Tocar de novo");
+                            setBtnIcon(playPause, R.drawable.ic_play,
+                                    Color.WHITE);
+                        }
+                    });
+                    segmentPlayer.start();
+                }
+                @Override public void onSurfaceTextureSizeChanged(
+                        SurfaceTexture st, int w, int h) {}
+                @Override public boolean onSurfaceTextureDestroyed(
+                        SurfaceTexture st) {
+                    stopSegmentPlayer();
+                    return true;
+                }
+                @Override public void onSurfaceTextureUpdated(
+                        SurfaceTexture st) {}
+            });
+        } else {
+            final AspectFitImageView img =
+                    new AspectFitImageView(this);
+            img.setImageResource(R.drawable.ic_galeria);
+            img.setTag(item.uri.toString());
+            // v0.62-teste: tocar na foto do painel abre a tela
+            // cheia horizontal (voltar + pinca).
+            img.setClickable(true);
+            img.setFocusable(true);
+            img.setFocusableInTouchMode(false);
+            img.setContentDescription("Foto " + item.name
+                    + ". Toque para ver em tela cheia.");
+            img.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    showScreen(10);
+                }
+            });
+            if (isTv()) {
+                img.setOnFocusChangeListener(
+                        new View.OnFocusChangeListener() {
+                            @Override public void onFocusChange(
+                                    View v, boolean has) {
+                                animateTvFocus(v, has, 1.03f);
+                            }
+                        });
+            }
+            card.addView(img, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+            loadGalleryThumb(img, item,
+                    getResources().getDisplayMetrics().widthPixels);
+        }
+        SimpleDateFormat fmt = new SimpleDateFormat(
+                "dd/MM/yyyy HH:mm:ss", Locale.US);
+        card.addView(text(item.name, 15, fg(), true), matchWrap(12));
+        card.addView(text(fmt.format(new Date(item.modifiedMs))
+                + " · " + formatSize(item.size)
+                + (item.legacy
+                        ? " · pasta antiga da câmera (fora da galeria "
+                                + "do aparelho)"
+                        : " · " + (item.video
+                                ? PublicStorage.GALLERY_CLIPS_REL
+                                : PublicStorage.GALLERY_PHOTOS_REL)),
+                13, muted(), false), matchWrap(4));
+        // Anterior / proxima dentro da lista atual da galeria.
+        final int index = galleryItems == null ? -1
+                : galleryItems.indexOf(item);
+        LinearLayout navRow = new LinearLayout(this);
+        navRow.setOrientation(LinearLayout.HORIZONTAL);
+        Button prev = oneLine(pillButton("Anterior", softBlue(), fg()), 14);
+        setBtnIcon(prev, R.drawable.ic_prev, fg());
+        prev.setEnabled(index > 0);
+        prev.setAlpha(index > 0 ? 1f : 0.4f);
+        prev.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (index > 0)
+                    openGalleryItem(galleryItems.get(index - 1));
+            }
+        });
+        Button next = oneLine(pillButton("Próxima", softBlue(), fg()), 14);
+        setBtnIcon(next, R.drawable.ic_next, fg());
+        boolean hasNext = galleryItems != null
+                && index >= 0 && index < galleryItems.size() - 1;
+        next.setEnabled(hasNext);
+        next.setAlpha(hasNext ? 1f : 0.4f);
+        next.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (galleryItems != null && index >= 0
+                        && index < galleryItems.size() - 1)
+                    openGalleryItem(galleryItems.get(index + 1));
+            }
+        });
+        navRow.addView(prev, new LinearLayout.LayoutParams(0, dp(48), 1f));
+        LinearLayout.LayoutParams nextParams =
+                new LinearLayout.LayoutParams(0, dp(48), 1f);
+        nextParams.leftMargin = dp(8);
+        navRow.addView(next, nextParams);
+        card.addView(navRow, matchWrap(14));
+        LinearLayout actionRow = new LinearLayout(this);
+        actionRow.setOrientation(LinearLayout.HORIZONTAL);
+        Button share = oneLine(pillButton("Compartilhar",
+                Color.BLACK, Color.WHITE), 14);
+        share.setContentDescription("Compartilhar "
+                + (item.video ? "o trecho" : "a foto"));
+        share.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                Intent i = new Intent(Intent.ACTION_SEND);
+                i.setType(item.video ? "video/mp4" : "image/jpeg");
+                i.putExtra(Intent.EXTRA_STREAM, item.uri);
+                i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                startActivity(Intent.createChooser(i,
+                        item.video ? "Compartilhar trecho"
+                                : "Compartilhar foto"));
+            }
+        });
+        Button delete = oneLine(pillButton("Apagar",
+                softPink(), Color.rgb(211, 47, 47)), 14);
+        setBtnIcon(delete, R.drawable.ic_trash, Color.rgb(211, 47, 47));
+        delete.setContentDescription("Apagar "
+                + (item.video ? "o trecho" : "a foto") + " da galeria");
+        delete.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                new android.app.AlertDialog.Builder(MainActivity.this)
+                        .setTitle(item.video ? "Apagar trecho?"
+                                : "Apagar foto?")
+                        .setMessage(item.name + "\n\nApaga da Galeria "
+                                + "NV-CAT e da galeria do aparelho. "
+                                + "As gravações contínuas não são "
+                                + "afetadas.")
+                        .setNegativeButton("Cancelar", null)
+                        .setPositiveButton("Apagar",
+                                new android.content.DialogInterface
+                                        .OnClickListener() {
+                                    @Override public void onClick(
+                                            android.content.DialogInterface d,
+                                            int which) {
+                                        new Thread(new Runnable() {
+                                            @Override public void run() {
+                                                final boolean ok =
+                                                        PublicStorage
+                                                        .deleteGalleryItem(
+                                                                MainActivity.this,
+                                                                item);
+                                                handler.post(new Runnable() {
+                                                    @Override public void run() {
+                                                        toast(ok
+                                                                ? "Apagado da galeria."
+                                                                : "Não consegui apagar.");
+                                                        if (ok) showScreen(8);
+                                                    }
+                                                });
+                                            }
+                                        }, "nvcat-galeria-apagar").start();
+                                    }
+                                })
+                        .show();
+            }
+        });
+        actionRow.addView(share,
+                new LinearLayout.LayoutParams(0, dp(48), 1f));
+        LinearLayout.LayoutParams deleteParams =
+                new LinearLayout.LayoutParams(0, dp(48), 1f);
+        deleteParams.leftMargin = dp(8);
+        actionRow.addView(delete, deleteParams);
+        card.addView(actionRow, matchWrap(10));
+        // Veio direto do icone voando (sem passar pela grade):
+        // carrega a lista em fundo para Anterior/Proxima valerem.
+        if (index < 0) {
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    final List<PublicStorage.GalleryItem> all =
+                            PublicStorage.queryGallery(MainActivity.this);
+                    handler.post(new Runnable() {
+                        @Override public void run() {
+                            if (screen != 9
+                                    || galleryViewerItem != item) return;
+                            galleryItems = all;
+                            for (PublicStorage.GalleryItem candidate : all) {
+                                if (candidate.uri.equals(item.uri)) {
+                                    galleryViewerItem = candidate;
+                                    break;
+                                }
+                            }
+                            showScreen(9);
+                        }
+                    });
+                }
+            }, "nvcat-galeria-lista").start();
+        }
+    }
+
+    // v0.82-teste (14/12/2026): Ajustes limpos a pedido do
+    // Christian -- muitas opcoes que nao se usam mais e seletor
+    // de armazenamento colorido demais/pouco intuitivo. Fica o
+    // essencial: tema, onde gravar (radio neutro), abrir a
+    // pasta, diagnostico, tutorial e sobre. Saem daqui:
+    // copiar gravacoes antigas, copiar caminho, organizacao
+    // das pastas/LEIA-ME (continua no Diagnostico) e caminhos
+    // redundantes. Comportamento de gravacao intacto.
+    private int neutralSurface() {
+        return isDark() ? Color.rgb(38, 52, 78) : Color.rgb(238, 243, 249);
+    }
     private void buildSettings(LinearLayout content) {
         header(content, "Ajustes", "Tema, armazenamento e sobre");
         LinearLayout themeBox = cardBox(card());
@@ -5894,7 +8860,8 @@ public class MainActivity extends Activity {
         row.setPadding(0, dp(10), 0, 0);
         for (int i = 0; i < names.length; i++) {
             final int m = i;
-            Button b = oneLine(pillButton(names[i], mode == i ? Color.BLACK : softBlue(),
+            Button b = oneLine(pillButton(names[i],
+                    mode == i ? Color.BLACK : neutralSurface(),
                     mode == i ? Color.WHITE : fg()), 14);
             b.setPadding(dp(4), dp(8), dp(4), dp(8));
             b.setTag("theme_" + i);
@@ -5914,6 +8881,10 @@ public class MainActivity extends Activity {
         LinearLayout storageBox = cardBox(card());
         content.addView(storageBox, matchWrap(14));
         buildStoragePicker(storageBox);
+        // v1.12-teste: site local (gravacoes locais na rede de casa).
+        LinearLayout localSiteBox = cardBox(card());
+        content.addView(localSiteBox, matchWrap(14));
+        buildLocalSitePanel(localSiteBox);
         Button diagBtn2 = oneLine(pillButton("Diagnóstico", Color.rgb(220,235,248), Color.rgb(36,54,77)), 16);
         diagBtn2.setTag("settings_diag");
         setBtnIconColor(diagBtn2, R.drawable.ic_diag);
@@ -5922,157 +8893,552 @@ public class MainActivity extends Activity {
         });
         content.addView(diagBtn2, matchWrap(14));
         Button tutorialBtn = oneLine(pillButton("Rever tutorial",
-                softPink(), fg()), 16);
+                neutralSurface(), fg()), 16);
         tutorialBtn.setTag("settings_tutorial");
         tutorialBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { showOnboarding(0, 3); }
         });
         content.addView(tutorialBtn, matchWrap(14));
-        addProtocolCard(content);
-        LinearLayout about = cardBox(softPeach());
+        LinearLayout about = cardBox(card());
         content.addView(about, matchWrap(14));
         about.addView(text("NV-CAT v" + appVersion(), 17, fg(), true));
-        about.addView(text("Player embutido H.264/H.265 (MediaCodec), PTZ ONVIF, "
-                + "gravação NVR com identidade por MAC + prova de senha DESCRIBE.\n"
-                + "Áudio ao vivo ainda não entra nesta versão.\nBy @thianmatos",
+        about.addView(text("Gravador local de câmeras IP (ONVIF/RTSP), "
+                + "com identidade por MAC + prova de senha.\n"
+                + "By @thianmatos",
                 14, muted(), false));
     }
 
     // ---------- Escolha de armazenamento (sistema do Meu Android NAS) ----------
+    // Cartao de radio neutro: circulo vazio ou preenchido com
+    // check, nome em negrito e detalhe (espaco livre) embaixo.
+    // Sem cor forte, sem caminho tecnico, sem reticencias:
+    // a altura acompanha o texto (fonte grande quebra linha).
+    private View storageRadio(String tag, String name, String detail,
+                              boolean selected, boolean enabled,
+                              final Runnable action) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(16), dp(14), dp(16), dp(14));
+        int bg = selected
+                ? (isDark() ? Color.rgb(44, 66, 102)
+                            : Color.rgb(222, 236, 250))
+                : neutralSurface();
+        GradientDrawable bgd = rounded(bg, 20);
+        bgd.setStroke(dp(selected ? 2 : 1),
+                selected ? Color.rgb(56, 110, 180)
+                         : (isDark() ? Color.rgb(74, 94, 128)
+                                     : Color.rgb(203, 216, 230)));
+        row.setBackground(bgd);
+        row.setTag(tag);
+        row.setContentDescription(name + (selected ? ", selecionado" : ""));
+        // Circulo do radio desenhado em codigo.
+        TextView radio = new TextView(this);
+        radio.setText(selected ? "\u2713" : "");
+        radio.setTextColor(Color.WHITE);
+        radio.setTextSize(14 * tvTextScale());
+        radio.setTypeface(Typeface.DEFAULT_BOLD);
+        radio.setGravity(Gravity.CENTER);
+        radio.setIncludeFontPadding(false);
+        GradientDrawable circle = new GradientDrawable();
+        circle.setShape(GradientDrawable.OVAL);
+        if (selected) {
+            circle.setColor(Color.rgb(56, 110, 180));
+        } else {
+            circle.setColor(Color.TRANSPARENT);
+            circle.setStroke(dp(2), isDark() ? Color.rgb(120, 142, 172)
+                                             : Color.rgb(150, 168, 190));
+        }
+        radio.setBackground(circle);
+        row.addView(radio, new LinearLayout.LayoutParams(dp(26), dp(26)));
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        TextView nameView = text(name, 15,
+                enabled ? fg() : muted(), true);
+        texts.addView(nameView);
+        if (detail != null && !detail.isEmpty())
+            texts.addView(text(detail, 13, muted(), false));
+        LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        tp.leftMargin = dp(12);
+        row.addView(texts, tp);
+        if (enabled && action != null) {
+            row.setClickable(true);
+            row.setFocusable(true);
+            row.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { action.run(); }
+            });
+            if (isTv()) tvCardFocus(row, bg, 20, 1.03f);
+        } else {
+            row.setAlpha(0.65f);
+        }
+        return row;
+    }
+
     private void buildStoragePicker(LinearLayout storageBox) {
-        storageBox.addView(iconTitle(R.drawable.ic_floppy, "Armazenamento das gravações"));
-        storageBox.addView(text("Recomendado: pasta pública Download/Gravações NV-CAT, "
-                + "fácil de achar em " + PublicStorage.HUMAN_PATH + ". "
-                + "MicroSD/pendrive/HD gravam na pasta do app do volume "
-                + "(limite do Android).",
-                14, muted(), false));
-        storageBox.addView(text("Atual: " + NvrService.storageLabel(this),
-                14, fg(), true), matchWrap(10));
-        if (NvrService.publicMode(this))
-            storageBox.addView(exactPathLine(PublicStorage.ROOT_PATH, fg()));
-        else
-            storageBox.addView(pathLine(recordingsRoot().getAbsolutePath(), fg()));
-        storageBox.addView(text("Livre: " + storageFreeLabel(), 14, fg(), true));
+        storageBox.addView(iconTitle(R.drawable.ic_floppy,
+                "Onde gravar"));
+        storageBox.addView(text("Escolha onde as gravações ficam. "
+                + "Trocar vale na próxima gravação e não move "
+                + "nem apaga nada.",
+                13, muted(), false), matchWrap(6));
 
         final String mode = NvrService.storageMode(this);
-        final List<NvrService.Volume> volumes = NvrService.storageVolumes(this);
+        final List<NvrService.Volume> volumes =
+                NvrService.storageVolumes(this);
         if (PublicStorage.supported()) {
             boolean pubSelected = NvrService.MODE_PUBLIC.equals(mode);
-            Button pub = pillButton((pubSelected ? "Selecionado: " : "")
-                    + "Pasta pública Download/Gravações NV-CAT (recomendado)"
-                    + "\nFácil de achar: " + PublicStorage.HUMAN_PATH
-                    + "\n" + PublicStorage.ROOT_PATH,
-                    pubSelected ? Color.BLACK : softGreen(),
-                    pubSelected ? Color.WHITE : fg());
-            pub.setTag("storage_public");
-            pub.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL);
-            pub.setTextSize(14 * tvTextScale());
-            pub.setMaxLines(3);
-            pub.setEllipsize(TextUtils.TruncateAt.END);
-            pub.setOnClickListener(new View.OnClickListener() {
-                @Override public void onClick(View view) {
-                    chooseStorage(NvrService.MODE_PUBLIC,
-                            volumes.isEmpty() ? null : volumes.get(0));
-                }
-            });
-            LinearLayout.LayoutParams pp = matchWrap(10);
-            pp.height = dp(76);
-            storageBox.addView(pub, pp);
+            long free = volumes.isEmpty() ? 0 : volumes.get(0).freeBytes;
+            storageBox.addView(storageRadio("storage_public",
+                    "Pasta pública (recomendado)",
+                    "Download/Gravações NV-CAT · "
+                            + NvrService.formatBytes(free) + " livres",
+                    pubSelected, true, new Runnable() {
+                        @Override public void run() {
+                            chooseStorage(NvrService.MODE_PUBLIC,
+                                    volumes.isEmpty() ? null
+                                            : volumes.get(0));
+                        }
+                    }), matchWrap(12));
         }
         boolean hasRemovable = false;
-        for (NvrService.Volume v : volumes) if (v.removable) hasRemovable = true;
+        for (NvrService.Volume v : volumes)
+            if (v.removable) hasRemovable = true;
 
         for (final NvrService.Volume v : volumes) {
-            boolean selected = v.removable
+            final boolean selected = v.removable
                     ? (NvrService.MODE_VOLUME.equals(mode)
                             && v.base.getAbsolutePath().equals(
                                     prefs().getString("storage_path", "")))
                     : NvrService.MODE_INTERNAL.equals(mode);
-            String label = (selected ? "Selecionado: " : "") + v.label
-                    + "\n" + NvrService.formatBytes(v.freeBytes) + " livres de "
+            String name = v.removable ? v.label
+                    : "Interno do aparelho";
+            String detail = NvrService.formatBytes(v.freeBytes)
+                    + " livres de "
                     + NvrService.formatBytes(v.totalBytes)
                     + (v.mounted ? "" : " · não montado")
-                    + "\n" + shortPath(v.recordingsDir().getAbsolutePath());
-            Button option = pillButton(label, selected ? Color.BLACK : softBlue(),
-                    selected ? Color.WHITE : fg());
-            option.setTag("storage_" + v.base.getAbsolutePath());
-            option.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL);
-            option.setTextSize(14 * tvTextScale());
-            option.setMaxLines(3);
-            option.setEllipsize(TextUtils.TruncateAt.END);
-            option.setOnClickListener(new View.OnClickListener() {
-                @Override public void onClick(View view) {
-                    chooseStorage(v.removable ? NvrService.MODE_VOLUME
-                            : NvrService.MODE_INTERNAL, v);
-                }
-            });
-            LinearLayout.LayoutParams op = matchWrap(10);
-            op.height = dp(76);
-            storageBox.addView(option, op);
+                    + (v.removable ? " · pasta do app no volume" : "");
+            storageBox.addView(storageRadio(
+                    "storage_" + v.base.getAbsolutePath(),
+                    name, detail, selected, v.mounted,
+                    new Runnable() {
+                        @Override public void run() {
+                            chooseStorage(v.removable
+                                    ? NvrService.MODE_VOLUME
+                                    : NvrService.MODE_INTERNAL, v);
+                        }
+                    }), matchWrap(10));
         }
 
         if (!hasRemovable) {
-            Button none = pillButton("Removível (microSD/pendrive/HD)\n"
-                    + "Nenhum conectado agora — conecte e toque em Atualizar lista.",
-                    softPink(), fg());
-            none.setTag("storage_none");
-            none.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL);
-            none.setTextSize(14 * tvTextScale());
-            none.setMaxLines(2);
-            none.setEllipsize(TextUtils.TruncateAt.END);
-            none.setOnClickListener(new View.OnClickListener() {
-                @Override public void onClick(View v) {
-                    toast("Nenhum armazenamento removível conectado agora.");
-                }
-            });
-            LinearLayout.LayoutParams np = matchWrap(10);
-            np.height = dp(64);
-            storageBox.addView(none, np);
+            storageBox.addView(storageRadio("storage_none",
+                    "Cartão / pendrive / HD",
+                    "Nenhum conectado agora",
+                    false, false, null), matchWrap(10));
         }
 
         boolean allSelected = NvrService.MODE_ALL.equals(mode);
-        long freeAll = 0, totalAll = 0;
-        for (NvrService.Volume v : volumes) { freeAll += v.freeBytes; totalAll += v.totalBytes; }
-        Button all = pillButton((allSelected ? "Selecionado: " : "") + "Todos os armazenamentos"
-                + "\nGrava no volume com mais espaço livre; reproduz de todos."
-                + "\n" + NvrService.formatBytes(freeAll) + " livres de "
-                + NvrService.formatBytes(totalAll) + " somando tudo",
-                allSelected ? Color.BLACK : softGreen(),
-                allSelected ? Color.WHITE : fg());
-        all.setTag("storage_all");
-        all.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL);
-        all.setTextSize(14 * tvTextScale());
-        all.setMaxLines(3);
-        all.setEllipsize(TextUtils.TruncateAt.END);
-        all.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                chooseStorage(NvrService.MODE_ALL, NvrService.selectedVolume(MainActivity.this));
-            }
-        });
-        LinearLayout.LayoutParams alp = matchWrap(10);
-        alp.height = dp(76);
-        storageBox.addView(all, alp);
+        long freeAll = 0;
+        for (NvrService.Volume v : volumes) freeAll += v.freeBytes;
+        storageBox.addView(storageRadio("storage_all",
+                "Todos os armazenamentos",
+                "Grava onde tiver mais espaço · "
+                        + NvrService.formatBytes(freeAll) + " livres",
+                allSelected, true, new Runnable() {
+                    @Override public void run() {
+                        chooseStorage(NvrService.MODE_ALL,
+                                NvrService.selectedVolume(
+                                        MainActivity.this));
+                    }
+                }), matchWrap(10));
+
+        // v1.04-teste: Google Drive (nuvem) -- radio neutro igual
+        // aos outros; selecionar abre o painel do Drive abaixo.
+        boolean driveSelected = NvrService.MODE_DRIVE.equals(mode);
+        String driveDetail = DriveStorage.loggedIn(this)
+                ? (DriveStorage.accountEmail(this).isEmpty()
+                        ? "Conta Google conectada"
+                        : DriveStorage.accountEmail(this))
+                        + " · teto " + DriveStorage.capGb(this) + " GB"
+                : "Segmentos sobem pra nuvem com fila offline";
+        storageBox.addView(storageRadio("storage_drive",
+                "Google Drive (nuvem)", driveDetail,
+                driveSelected, true, new Runnable() {
+                    @Override public void run() {
+                        NvrService.setStorageChoice(MainActivity.this,
+                                NvrService.MODE_DRIVE, null);
+                        DiagLog.log("Armazenamento: escolha drive.");
+                        toast("Armazenamento alterado: Google Drive (nuvem). "
+                                + "Vale na próxima gravação; a cópia local "
+                                + "fica mantida nesta versão de teste.");
+                        DriveStorage.kick(MainActivity.this);
+                        if (screen == 3) showScreen(3);
+                    }
+                }), matchWrap(10));
+        if (driveSelected) buildDrivePanel(storageBox);
 
         if (PublicStorage.supported()) {
-            storageBox.addView(text("Pasta pública Download/Gravações NV-CAT",
-                    15, fg(), true), matchWrap(16));
-            storageBox.addView(text("Abrir, copiar o caminho ou trazer as "
-                    + "gravações antigas da pasta escondida do app para cá "
-                    + "(originais mantidos).", 13, muted(), false));
-            addPublicFolderButtons(storageBox);
+            Button open = oneLine(pillButton(
+                    "Abrir pasta das gravações",
+                    neutralSurface(), fg()), 14);
+            open.setTag("storage_open_folder");
+            open.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    openPublicFolder();
+                }
+            });
+            storageBox.addView(open, matchWrap(14));
         }
-        Button refresh = oneLine(pillButton("Atualizar lista", softPeach(), fg()), 14);
+        Button refresh = oneLine(pillButton("Atualizar lista",
+                neutralSurface(), fg()), 14);
         setBtnIcon(refresh, R.drawable.ic_rotate, fg());
         refresh.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { showScreen(3); }
         });
-        storageBox.addView(refresh, matchWrap(12));
-        storageBox.addView(text("Trocar não move nem apaga nada e vale na "
-                + "próxima vez que ligar a gravação. Gravações antigas "
-                + "continuam aparecendo em Gravações.",
-                13, muted(), false), matchWrap(12));
+        storageBox.addView(refresh, matchWrap(10));
     }
 
+
+    // v1.04-teste: painel do Google Drive dentro de Onde gravar.
+    // Login, teto de GB, so-Wi-Fi, backup e estado da fila.
+    // Responsivo: chips dividem a largura e quebram sem cortar.
+    private void buildDrivePanel(LinearLayout storageBox) {
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setPadding(dp(16), dp(14), dp(16), dp(14));
+        GradientDrawable bgd = rounded(neutralSurface(), 20);
+        bgd.setStroke(dp(1), isDark() ? Color.rgb(74, 94, 128)
+                                      : Color.rgb(203, 216, 230));
+        panel.setBackground(bgd);
+        panel.setTag("drive_panel");
+        storageBox.addView(panel, matchWrap(10));
+
+        boolean logged = DriveStorage.loggedIn(this);
+        panel.addView(text(logged
+                ? "Conta: " + (DriveStorage.accountEmail(this).isEmpty()
+                        ? "Google conectada"
+                        : DriveStorage.accountEmail(this))
+                : "Nenhuma conta Google conectada ainda.",
+                14, fg(), true));
+        panel.addView(text("Cada segmento de 1 minuto entra numa fila "
+                + "e sobe pra pasta NV-CAT do seu Drive. Sem internet, "
+                + "a fila espera e retoma sozinha quando voltar.",
+                13, muted(), false), matchWrap(6));
+
+        if (!logged) {
+            Button login = oneLine(pillButton("Entrar com Google",
+                    Color.BLACK, Color.WHITE), 15);
+            login.setTag("drive_login");
+            login.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    Intent i = DriveStorage.loginIntent(MainActivity.this);
+                    if (i == null) {
+                        toast("Não consegui preparar o login Google. "
+                                + "Veja o Diagnóstico.");
+                        DiagLog.log("Drive: login nao preparado "
+                                + "(PKCE falhou).");
+                        return;
+                    }
+                    try { startActivity(i); }
+                    catch (Exception e) {
+                        toast("Não consegui abrir o navegador do login.");
+                    }
+                }
+            });
+            panel.addView(login, matchWrap(12));
+        } else {
+            Button out = oneLine(pillButton("Sair da conta Google",
+                    neutralSurface(), fg()), 14);
+            out.setTag("drive_logout");
+            out.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    DriveStorage.logout(MainActivity.this);
+                    toast("Conta Google desconectada. A fila continua "
+                            + "guardada e retoma no próximo login.");
+                    if (screen == 3) showScreen(3);
+                }
+            });
+            panel.addView(out, matchWrap(12));
+        }
+
+        panel.addView(text("Quanto da nuvem usar (teto)", 14, fg(), true),
+                matchWrap(14));
+        panel.addView(text("Passou do teto, os segmentos mais antigos "
+                + "são apagados do Drive.", 13, muted(), false),
+                matchWrap(4));
+        LinearLayout chips = new LinearLayout(this);
+        chips.setOrientation(LinearLayout.HORIZONTAL);
+        chips.setPadding(0, dp(10), 0, 0);
+        int cap = DriveStorage.capGb(this);
+        for (int i = 0; i < DriveStorage.CAP_CHOICES_GB.length; i++) {
+            final int gb = DriveStorage.CAP_CHOICES_GB[i];
+            Button chip = oneLine(pillButton(gb + " GB",
+                    cap == gb ? Color.BLACK : neutralSurface(),
+                    cap == gb ? Color.WHITE : fg()), 13);
+            chip.setPadding(dp(2), dp(8), dp(2), dp(8));
+            chip.setTag("drive_cap_" + gb);
+            chip.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    DriveStorage.setCapGb(MainActivity.this, gb);
+                    toast("Teto do Drive: " + gb + " GB.");
+                    if (screen == 3) showScreen(3);
+                }
+            });
+            LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) cp.leftMargin = dp(6);
+            chips.addView(chip, cp);
+        }
+        panel.addView(chips);
+
+        Button wifi = oneLine(pillButton(
+                "Só no Wi-Fi: " + (DriveStorage.wifiOnly(this)
+                        ? "ligado" : "desligado"),
+                neutralSurface(), fg()), 14);
+        wifi.setTag("drive_wifi_only");
+        wifi.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                DriveStorage.setWifiOnly(MainActivity.this,
+                        !DriveStorage.wifiOnly(MainActivity.this));
+                if (screen == 3) showScreen(3);
+            }
+        });
+        panel.addView(wifi, matchWrap(12));
+
+        Button backup = oneLine(pillButton(
+                "Backup pra nuvem em outro armazenamento: "
+                        + (DriveStorage.backupEnabled(this)
+                                ? "ligado" : "desligado"),
+                neutralSurface(), fg()), 13);
+        backup.setTag("drive_backup");
+        backup.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                DriveStorage.setBackupEnabled(MainActivity.this,
+                        !DriveStorage.backupEnabled(MainActivity.this));
+                if (screen == 3) showScreen(3);
+            }
+        });
+        panel.addView(backup, matchWrap(10));
+
+        int pending = DriveStorage.pendingCount(this);
+        String status = "Fila: " + pending + " pendente(s) · "
+                + NvrService.formatBytes(
+                        DriveStorage.pendingBytes(this))
+                + "\nEnviados: " + DriveStorage.uploadedCount(this)
+                + " (" + NvrService.formatBytes(
+                        DriveStorage.uploadedBytes(this)) + ")";
+        String err = DriveStorage.lastError(this);
+        if (!err.isEmpty()) status += "\nÚltimo erro: " + err;
+        if (!DriveStorage.configured())
+            status += "\nLogin Google indisponível nesta versão.";
+        panel.addView(text(status, 13, muted(), false), matchWrap(12));
+
+        Button sendNow = oneLine(pillButton("Enviar fila agora",
+                neutralSurface(), fg()), 14);
+        sendNow.setTag("drive_send_now");
+        sendNow.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                DriveStorage.kick(MainActivity.this);
+                toast("Fila do Drive acionada.");
+            }
+        });
+        panel.addView(sendNow, matchWrap(10));
+    }
+
+    // v1.12-teste: painel do site local nos Ajustes. Fluxo
+    // principal SOB DEMANDA: o site (login Google) pede, o app
+    // liga o servidor local por uma janela e desliga sozinho.
+    // Interruptor manual fica como override/teste. Responsivo:
+    // botoes de largura total, textos quebram sem cortar.
+    private void buildLocalSitePanel(LinearLayout box) {
+        box.addView(text("Site local", 17, fg(), true));
+        box.addView(text("Assista as gravações guardadas neste "
+                + "aparelho pelo navegador, com a linha do tempo. "
+                + "Só gravações locais: nada da nuvem entra aqui.\n\n"
+                + "Ele fica desligado e liga sozinho quando você "
+                + "pedir pelo site (entrado com sua conta Google): "
+                + "o site avisa pelo seu Drive, este aparelho abre "
+                + "o endereço da rede de casa por uma janela e "
+                + "desliga sozinho depois de 30 minutos sem uso "
+                + "(no máximo 2 horas por pedido).",
+                13, muted(), false), matchWrap(6));
+
+        final boolean remoteOn = LocalSiteServer.remoteEnabled(this);
+        final boolean manualOn = LocalSiteServer.enabled(this);
+        final boolean hasPass = LocalSiteServer.hasPassword(this);
+        final boolean running = LocalSiteServer.running();
+        final String mode = LocalSiteServer.mode();
+        final String url = LocalSiteServer.localUrl(this);
+        final boolean driveOn = DriveStorage.loggedIn(this);
+
+        Button remoteToggle = oneLine(pillButton(
+                "Permitir ativação pelo site: "
+                        + (remoteOn ? "ligado" : "desligado"),
+                remoteOn ? Color.BLACK : neutralSurface(),
+                remoteOn ? Color.WHITE : fg()), 14);
+        remoteToggle.setTag("local_site_remote_toggle");
+        remoteToggle.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                boolean turnOn = !LocalSiteServer.remoteEnabled(
+                        MainActivity.this);
+                LocalSiteServer.setRemoteEnabled(
+                        MainActivity.this, turnOn);
+                toast(turnOn
+                        ? "Ativação pelo site permitida. Ela só "
+                                + "funciona com o Google Drive "
+                                + "conectado e a senha definida."
+                        : "Ativação pelo site bloqueada. O site "
+                                + "não consegue mais ligar o site "
+                                + "local.");
+                if (screen == 3) showScreen(3);
+            }
+        });
+        box.addView(remoteToggle, matchWrap(12));
+
+        Button manualToggle = oneLine(pillButton(
+                "Ligar agora (manual/teste): "
+                        + (manualOn ? "ligado" : "desligado"),
+                manualOn ? Color.BLACK : neutralSurface(),
+                manualOn ? Color.WHITE : fg()), 14);
+        manualToggle.setTag("local_site_toggle");
+        manualToggle.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                boolean turnOn = !LocalSiteServer.enabled(
+                        MainActivity.this);
+                LocalSiteServer.setEnabled(MainActivity.this, turnOn);
+                if (turnOn && !LocalSiteServer.hasPassword(
+                        MainActivity.this))
+                    toast("Falta definir a senha abaixo para ele "
+                            + "começar a atender.");
+                else if (turnOn)
+                    toast("Site local ligado na mão: "
+                            + LocalSiteServer.localUrl(
+                                    MainActivity.this));
+                else
+                    toast("Site local desligado.");
+                if (screen == 3) showScreen(3);
+            }
+        });
+        box.addView(manualToggle, matchWrap(10));
+
+        String status;
+        if (running && "remote".equals(mode)) {
+            long exp = LocalSiteServer.expiresAtMs();
+            String until = exp > 0
+                    ? new java.text.SimpleDateFormat("HH:mm",
+                            java.util.Locale.US)
+                            .format(new java.util.Date(exp))
+                    : "";
+            status = "Ligado pelo site"
+                    + (until.isEmpty() ? "" : " (janela até "
+                            + until + ")")
+                    + ". Desliga sozinho após 30 minutos sem uso. "
+                    + "Abra no navegador do outro aparelho (mesma "
+                    + "rede Wi-Fi) e digite a senha:";
+        } else if (running) {
+            status = url.isEmpty()
+                    ? "Ligado na mão e atendendo na porta "
+                            + LocalSiteServer.PORT + ", mas não li "
+                            + "o IP deste aparelho. Confira o Wi-Fi "
+                            + "de casa."
+                    : "Ligado na mão e atendendo. Abra este "
+                            + "endereço no navegador do outro "
+                            + "aparelho (mesma rede Wi-Fi) e digite "
+                            + "a senha:";
+        } else if (!hasPass) {
+            status = "Desligado. Defina uma senha abaixo: sem "
+                    + "senha, nem o site nem o botão manual "
+                    + "conseguem ligar o site local.";
+        } else if (remoteOn && !driveOn) {
+            status = "Desligado. Para o site conseguir ligar, "
+                    + "conecte o Google Drive em Onde gravar. "
+                    + "Ou ligue na mão no botão acima.";
+        } else if (remoteOn) {
+            status = "Desligado, esperando pedido. Entre no site "
+                    + "com sua conta Google e peça o site local: "
+                    + "este aparelho liga sozinho em até cerca de "
+                    + "1 minuto (ele confere o pedido no Drive "
+                    + "periodicamente, para economizar bateria).";
+        } else {
+            status = "Desligado e ativação pelo site bloqueada. "
+                    + "Permita acima ou ligue na mão para testar.";
+        }
+        if (!running && !LocalSiteServer.lastError().isEmpty()
+                && (manualOn || remoteOn))
+            status += " " + LocalSiteServer.lastError();
+        box.addView(text(status, 13, muted(), false), matchWrap(10));
+        if (running && hasPass && !url.isEmpty()) {
+            TextView urlView = text(url, 16, fg(), true);
+            urlView.setTypeface(Typeface.MONOSPACE);
+            urlView.setTextIsSelectable(true);
+            box.addView(urlView, matchWrap(6));
+            Button copy = oneLine(pillButton("Copiar endereço",
+                    neutralSurface(), fg()), 14);
+            copy.setTag("local_site_copy_url");
+            copy.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    try {
+                        ClipboardManager cm = (ClipboardManager)
+                                getSystemService(
+                                        Context.CLIPBOARD_SERVICE);
+                        cm.setPrimaryClip(ClipData.newPlainText(
+                                "NV-CAT site local", url));
+                        toast("Endereço copiado: " + url);
+                    } catch (Exception e) {
+                        toast("Não consegui copiar o endereço.");
+                    }
+                }
+            });
+            box.addView(copy, matchWrap(10));
+        }
+
+        final EditText passField = field(box,
+                hasPass ? "Nova senha do site local"
+                        : "Senha do site local",
+                "", true);
+        passField.setTag("local_site_password");
+        Button save = oneLine(pillButton(
+                hasPass ? "Trocar senha do site local"
+                        : "Salvar senha do site local",
+                Color.BLACK, Color.WHITE), 15);
+        save.setTag("local_site_save_password");
+        save.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                String pw = passField.getText().toString();
+                if (pw.length() < 4) {
+                    toast("Senha muito curta: use pelo menos "
+                            + "4 caracteres (o ideal é uma senha "
+                            + "que só a casa conheça).");
+                    return;
+                }
+                LocalSiteServer.setPassword(MainActivity.this, pw);
+                passField.setText("");
+                if (LocalSiteServer.running())
+                    toast("Senha salva. Site local atendendo em "
+                            + LocalSiteServer.localUrl(
+                                    MainActivity.this));
+                else if (LocalSiteServer.remoteEnabled(
+                        MainActivity.this))
+                    toast("Senha salva. Agora o site (login "
+                            + "Google) já consegue ligar o site "
+                            + "local quando você pedir.");
+                else
+                    toast("Senha salva. Permita a ativação pelo "
+                            + "site ou ligue na mão para atender.");
+                if (screen == 3) showScreen(3);
+            }
+        });
+        box.addView(save, matchWrap(4));
+        box.addView(text("A senha fica guardada só como código "
+                + "embaralhado (hash) neste aparelho e continua "
+                + "sendo pedida no navegador, mesmo quando quem "
+                + "ligou foi o site. Trocar a senha encerra quem "
+                + "estava assistindo. O pedido do site e o aviso "
+                + "de onde o site local está passam pela pasta "
+                + "NV-CAT do seu Google Drive; o vídeo em si só "
+                + "anda na rede de casa.",
+                12, muted(), false), matchWrap(10));
+    }
 
     // ---------- Diagnostico / autoteste v0.5 ----------
     private void buildDiagnostics(LinearLayout content) {
@@ -6137,6 +9503,7 @@ public class MainActivity extends Activity {
         });
         box.addView(self, matchWrap(6));
         Button probe = oneLine(pillButton("Sondar IP (ONVIF 5000 + RTSP 554)", softBlue(), fg()), 13);
+        setBtnIcon(probe, R.drawable.ic_search, fg());
         probe.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 final String ipV = probeIp.getText().toString().trim();
@@ -6196,6 +9563,7 @@ public class MainActivity extends Activity {
         logView.setTypeface(Typeface.MONOSPACE);
         logBox.addView(logView, matchWrap(8));
         Button copy = oneLine(pillButton("Copiar registro", Color.BLACK, Color.WHITE), 14);
+        setBtnIcon(copy, R.drawable.ic_copy, Color.WHITE);
         copy.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 String all = DiagLog.all();
@@ -6225,35 +9593,6 @@ public class MainActivity extends Activity {
         logBox.addView(refresh, matchWrap(10));
     }
 
-
-    // Botoes da pasta publica: abrir no gerenciador, copiar o
-    // caminho exato e copiar as gravacoes antigas (migracao).
-    private void addPublicFolderButtons(LinearLayout box) {
-        Button open = oneLine(pillButton("Abrir pasta Download/Gravações NV-CAT",
-                softGreen(), fg()), 14);
-        open.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { openPublicFolder(); }
-        });
-        box.addView(open, matchWrap(10));
-        Button copy = oneLine(pillButton("Copiar caminho da pasta",
-                softBlue(), fg()), 14);
-        copy.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
-                cm.setPrimaryClip(ClipData.newPlainText("NV-CAT pasta",
-                        PublicStorage.ROOT_PATH));
-                toast("Caminho copiado: " + PublicStorage.ROOT_PATH);
-            }
-        });
-        box.addView(copy, matchWrap(10));
-        Button migrate = oneLine(pillButton(
-                "Copiar gravações antigas para Download/Gravações NV-CAT",
-                softPeach(), fg()), 13);
-        migrate.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { migrateOldRecordings(); }
-        });
-        box.addView(migrate, matchWrap(10));
-    }
 
     private void openPublicFolder() {
         PublicStorage.ensureReadme(this);
@@ -6363,16 +9702,43 @@ public class MainActivity extends Activity {
         }
     }
 
+    private boolean storageProbeRunning = false;
+
     private void chooseStorage(final String mode, final NvrService.Volume volume) {
+        // v0.84: um teste por vez; toques repetidos nao empilham
+        // toasts nem repetem o teste em loop.
+        if (storageProbeRunning) return;
+        storageProbeRunning = true;
         // Teste de escrita fora da thread da tela (volume USB pode demorar).
         toast("Testando o armazenamento…");
         new Thread(new Runnable() {
             @Override public void run() {
-                final boolean ok = NvrService.MODE_PUBLIC.equals(mode)
-                        ? PublicStorage.ensureReadme(MainActivity.this)
-                        : (volume != null && NvrService.probeWritable(volume));
+                // v0.84: publico testa com temporario unico (LEIA-ME
+                // existente de outro pacote nao reprova mais);
+                // "Todos" aceita qualquer destino gravavel.
+                final boolean ok;
+                if (NvrService.MODE_PUBLIC.equals(mode)) {
+                    ok = PublicStorage.probeWritablePublic(MainActivity.this);
+                    if (ok) PublicStorage.ensureReadme(MainActivity.this);
+                } else if (NvrService.MODE_ALL.equals(mode)) {
+                    boolean any = volume != null
+                            && NvrService.probeWritable(volume);
+                    if (!any) {
+                        for (NvrService.Volume v :
+                                NvrService.storageVolumes(MainActivity.this)) {
+                            if (NvrService.probeWritable(v)) { any = true; break; }
+                        }
+                    }
+                    ok = any || PublicStorage.probeWritablePublic(
+                            MainActivity.this);
+                } else {
+                    ok = volume != null && NvrService.probeWritable(volume);
+                }
+                DiagLog.log("Armazenamento: escolha " + mode
+                        + " teste=" + (ok ? "OK" : "FALHOU"));
                 handler.post(new Runnable() {
                     @Override public void run() {
+                        storageProbeRunning = false;
                         if (!ok) {
                             toast("Não consegui gravar nesse armazenamento. "
                                     + "Confira se ele está conectado/montado e tente de novo.");

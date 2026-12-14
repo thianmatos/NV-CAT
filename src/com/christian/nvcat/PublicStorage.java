@@ -5,11 +5,14 @@ import android.content.ContentValues;
 import android.content.Context;
 import android.database.Cursor;
 import android.net.Uri;
+import android.media.MediaScannerConnection;
 import android.os.Build;
+import android.os.Environment;
 import android.provider.MediaStore;
 
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.ArrayList;
@@ -63,13 +66,55 @@ public class PublicStorage {
         return mime;
     }
 
+    // v0.84: .nomedia pode existir no disco criado por OUTRO pacote
+    // (oficial x teste): o MediaStore nao mostra a linha pra este
+    // app e o insert morre com "Failed to build unique file".
+    // Existir no disco = sucesso. Cache por processo: nunca tenta
+    // de novo na mesma abertura (sem loop de erro no log).
+    private static final java.util.Map<String, Boolean> noMediaDone =
+            java.util.Collections.synchronizedMap(
+                    new java.util.HashMap<String, Boolean>());
+
+    public static boolean existsOnDisk(String relDir, String name) {
+        try {
+            return new File("/storage/emulated/0/" + relDir + "/" + name)
+                    .exists();
+        } catch (Exception e) { return false; }
+    }
+
     public static boolean ensureNoMedia(Context ctx, String relDir) {
         if (!supported() || ctx == null || relDir == null) return false;
         String d = relDir.endsWith("/")
                 ? relDir.substring(0, relDir.length() - 1) : relDir;
-        if (find(ctx, d, ".nomedia") != null) return true;
-        return publishBytes(ctx, new byte[0], d, ".nomedia",
-                "application/octet-stream") != null;
+        Boolean cached = noMediaDone.get(d);
+        if (cached != null) return cached.booleanValue();
+        boolean ok = existsOnDisk(d, ".nomedia")
+                || find(ctx, d, ".nomedia") != null
+                || publishBytes(ctx, new byte[0], d, ".nomedia",
+                        "application/octet-stream") != null
+                || existsOnDisk(d, ".nomedia");
+        // Marca mesmo em falha: uma tentativa por pasta por abertura.
+        noMediaDone.put(d, Boolean.valueOf(ok));
+        return ok;
+    }
+
+    // v0.84: teste de escrita real na pasta publica com arquivo
+    // temporario de nome unico, apagado em seguida. Nao depende do
+    // LEIA-ME/.nomedia ja existirem (colisao de nome unico do
+    // MediaStore nao e falta de permissao).
+    public static boolean probeWritablePublic(Context ctx) {
+        if (!supported() || ctx == null) return false;
+        String name = ".nvcat-probe-" + System.currentTimeMillis() + ".txt";
+        Entry e = publishBytes(ctx, new byte[]{1}, ROOT_REL, name,
+                "text/plain");
+        if (e == null) {
+            DiagLog.log("Armazenamento: teste de escrita na pasta "
+                    + "publica falhou (" + name + ").");
+            return false;
+        }
+        delete(ctx, e);
+        DiagLog.log("Armazenamento: teste de escrita na pasta publica OK.");
+        return true;
     }
 
     // .nomedia no diretorio e em todos os pais ate a raiz NV-CAT.
@@ -95,8 +140,14 @@ public class PublicStorage {
     // da colecao de videos/imagens da galeria SEM apagar arquivo
     // nem a linha da colecao Downloads (o app continua achando,
     // tocando e apagando normalmente). Roda em thread de fundo.
+    private static final java.util.concurrent.atomic.AtomicBoolean
+            hideFromGalleryRan =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+
     public static void hideFromGallery(Context ctx) {
         if (!supported() || ctx == null) return;
+        // v0.84: uma vez por abertura do app, sem repetir em loop.
+        if (!hideFromGalleryRan.compareAndSet(false, true)) return;
         try {
             Set<String> dirs = new HashSet<String>();
             dirs.add(ROOT_REL);
@@ -325,6 +376,20 @@ public class PublicStorage {
             ctx.getContentResolver().update(uri, done, null, null);
             return find(ctx, relDir, name);
         } catch (Exception e) {
+            // v0.84: arquivo ja existe no disco (criado por outro
+            // pacote/versao) e o MediaStore recusa nome duplicado:
+            // para marcadores/LEIA-ME isso e sucesso, nao erro, e
+            // nao pode repetir em loop nem reprovar o armazenamento.
+            if (existsOnDisk(relDir, name)
+                    && (".nomedia".equals(name)
+                            || "LEIA-ME.txt".equals(name))) {
+                Entry e2 = new Entry();
+                e2.name = name;
+                e2.relPath = relDir + "/";
+                e2.size = new File("/storage/emulated/0/" + relDir
+                        + "/" + name).length();
+                return e2;
+            }
             DiagLog.log("Pasta publica: erro ao gravar " + name + ": " + e);
             return null;
         }
@@ -436,6 +501,281 @@ public class PublicStorage {
     public static boolean deleteByPath(Context ctx, String absolutePath) {
         Entry e = findByPath(ctx, absolutePath);
         return e != null && delete(ctx, e);
+    }
+
+    // ---------- Galeria NV-CAT (v0.58-teste) ----------
+    // Fotos tiradas ao vivo e trechos exportados ("gravacao da
+    // gravacao") ganham pastas proprias, unicas para todas as
+    // cameras, VISIVEIS na galeria do aparelho: Pictures/NV-CAT
+    // (fotos) e Movies/NV-CAT (trechos), publicadas nas colecoes
+    // de imagens/videos do MediaStore com MIME real e SEM
+    // .nomedia -- o contrario dos segmentos, que continuam
+    // escondidos em Download/Gravações NV-CAT. A Galeria NV-CAT
+    // dentro do app lista so estas pastas (+ fotos/exportacoes
+    // antigas das pastas por canal, para nada sumir).
+    public static final String GALLERY_PHOTOS_REL = "Pictures/NV-CAT";
+    public static final String GALLERY_CLIPS_REL = "Movies/NV-CAT";
+    public static final String GALLERY_PHOTOS_HUMAN =
+            "Imagens > NV-CAT (galeria do aparelho)";
+    public static final String GALLERY_CLIPS_HUMAN =
+            "Filmes > NV-CAT (galeria do aparelho)";
+
+    public static class GalleryItem {
+        public Uri uri;
+        public String name = "";
+        public boolean video = false;
+        public boolean legacy = false; // pasta antiga por canal
+        public long size = 0;
+        public long modifiedMs = 0;
+        public String filePath = ""; // so no caminho antigo (SDK<29)
+    }
+
+    private static Uri galleryCollection(boolean video) {
+        return video
+                ? MediaStore.Video.Media.getContentUri(
+                        MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                : MediaStore.Images.Media.getContentUri(
+                        MediaStore.VOLUME_EXTERNAL_PRIMARY);
+    }
+
+    // Publica foto/trecho na pasta da galeria. Retorna o item ou
+    // null; nunca apaga a origem (quem chama decide).
+    public static GalleryItem publishToGallery(Context ctx, File src,
+                                               boolean video) {
+        if (ctx == null || src == null || !src.isFile()) return null;
+        String rel = video ? GALLERY_CLIPS_REL : GALLERY_PHOTOS_REL;
+        String mime = video ? "video/mp4" : "image/jpeg";
+        if (!supported()) return publishToGalleryLegacy(ctx, src, video);
+        try {
+            ContentValues v = new ContentValues();
+            v.put(MediaStore.MediaColumns.DISPLAY_NAME, src.getName());
+            v.put(MediaStore.MediaColumns.MIME_TYPE, mime);
+            v.put(MediaStore.MediaColumns.RELATIVE_PATH, rel);
+            v.put(MediaStore.MediaColumns.IS_PENDING, 1);
+            Uri uri = ctx.getContentResolver().insert(
+                    galleryCollection(video), v);
+            if (uri == null) return null;
+            InputStream in = new FileInputStream(src);
+            OutputStream out = ctx.getContentResolver()
+                    .openOutputStream(uri, "w");
+            if (out == null) { in.close(); return null; }
+            byte[] buf = new byte[65536];
+            int n;
+            long copied = 0;
+            while ((n = in.read(buf)) > 0) { out.write(buf, 0, n); copied += n; }
+            out.flush();
+            out.close();
+            in.close();
+            ContentValues done = new ContentValues();
+            done.put(MediaStore.MediaColumns.IS_PENDING, 0);
+            ctx.getContentResolver().update(uri, done, null, null);
+            if (copied != src.length()) {
+                DiagLog.log("Galeria NV-CAT: copia incompleta de "
+                        + src.getName() + " (" + copied + "/"
+                        + src.length() + " bytes)");
+                try { ctx.getContentResolver().delete(uri, null, null); }
+                catch (Exception ignored) {}
+                return null;
+            }
+            GalleryItem item = queryGalleryItem(ctx, uri, video);
+            if (item == null) {
+                item = new GalleryItem();
+                item.uri = uri;
+                item.name = src.getName();
+                item.video = video;
+                item.size = src.length();
+                item.modifiedMs = System.currentTimeMillis();
+            }
+            DiagLog.log("Galeria NV-CAT: " + item.name + " publicado em "
+                    + rel + " (" + item.size + " bytes, visivel na "
+                    + "galeria do aparelho).");
+            return item;
+        } catch (Exception e) {
+            DiagLog.log("Galeria NV-CAT: erro ao publicar "
+                    + src.getName() + ": " + e);
+            return null;
+        }
+    }
+
+    // Android 6-9: copia para a pasta publica de imagens/filmes e
+    // pede varredura de midia (aparece na galeria do aparelho).
+    private static GalleryItem publishToGalleryLegacy(Context ctx, File src,
+                                                      boolean video) {
+        try {
+            File dir = new File(Environment.getExternalStoragePublicDirectory(
+                    video ? Environment.DIRECTORY_MOVIES
+                            : Environment.DIRECTORY_PICTURES), "NV-CAT");
+            if (!dir.exists()) dir.mkdirs();
+            File dst = new File(dir, src.getName());
+            int suffix = 1;
+            while (dst.exists() && dst.length() != src.length()) {
+                String n = src.getName();
+                int dot = n.lastIndexOf('.');
+                dst = new File(dir, n.substring(0, dot) + " (" + suffix++
+                        + ")" + n.substring(dot));
+            }
+            if (!dst.exists()) {
+                InputStream in = new FileInputStream(src);
+                OutputStream out = new FileOutputStream(dst);
+                byte[] buf = new byte[65536];
+                int n;
+                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                out.flush();
+                out.close();
+                in.close();
+            }
+            MediaScannerConnection.scanFile(ctx,
+                    new String[]{dst.getAbsolutePath()},
+                    new String[]{video ? "video/mp4" : "image/jpeg"}, null);
+            GalleryItem item = new GalleryItem();
+            item.uri = Uri.fromFile(dst);
+            item.name = dst.getName();
+            item.video = video;
+            item.size = dst.length();
+            item.modifiedMs = dst.lastModified();
+            item.filePath = dst.getAbsolutePath();
+            return item;
+        } catch (Exception e) {
+            DiagLog.log("Galeria NV-CAT (legado): erro ao publicar "
+                    + src.getName() + ": " + e);
+            return null;
+        }
+    }
+
+    private static GalleryItem queryGalleryItem(Context ctx, Uri uri,
+                                                boolean video) {
+        Cursor c = null;
+        try {
+            c = ctx.getContentResolver().query(uri, new String[]{
+                    MediaStore.MediaColumns.DISPLAY_NAME,
+                    MediaStore.MediaColumns.SIZE,
+                    MediaStore.MediaColumns.DATE_MODIFIED},
+                    null, null, null);
+            if (c == null || !c.moveToFirst()) return null;
+            GalleryItem item = new GalleryItem();
+            item.uri = uri;
+            item.name = c.isNull(0) ? "" : c.getString(0);
+            item.video = video;
+            item.size = c.isNull(1) ? 0 : c.getLong(1);
+            item.modifiedMs = (c.isNull(2) ? 0 : c.getLong(2)) * 1000L;
+            return item;
+        } catch (Exception e) {
+            return null;
+        } finally {
+            if (c != null) c.close();
+        }
+    }
+
+    // Tudo que a Galeria NV-CAT mostra: fotos de Pictures/NV-CAT,
+    // trechos de Movies/NV-CAT e, para nao sumir nada antigo, as
+    // fotos/exportacoes das pastas por canal (escondidas da
+    // galeria do aparelho). Mais recentes primeiro. Sem permissao
+    // extra: o MediaStore devolve a midia do proprio app.
+    public static List<GalleryItem> queryGallery(Context ctx) {
+        List<GalleryItem> out = new ArrayList<GalleryItem>();
+        if (ctx == null) return out;
+        if (supported()) {
+            queryGalleryDir(ctx, false, out);
+            queryGalleryDir(ctx, true, out);
+        } else {
+            listGalleryDirLegacy(false, out);
+            listGalleryDirLegacy(true, out);
+        }
+        java.util.Set<String> seen = new HashSet<String>();
+        for (GalleryItem item : out)
+            seen.add(item.name + "|" + item.size + "|" + item.video);
+        for (Entry e : queryAll(ctx)) {
+            String rel = e.relPath.endsWith("/") ? e.relPath
+                    : e.relPath + "/";
+            String n = e.name.toLowerCase(Locale.US);
+            boolean photo = rel.contains("/fotos/")
+                    && (n.endsWith(".jpg") || n.endsWith(".jpeg")
+                            || n.endsWith(".png"));
+            boolean clip = rel.contains("/exportacoes/")
+                    && n.endsWith(".mp4") && e.size >= 1024;
+            if (!photo && !clip) continue;
+            if (!seen.add(e.name + "|" + e.size + "|" + clip)) continue;
+            GalleryItem item = new GalleryItem();
+            item.uri = e.uri;
+            item.name = e.name;
+            item.video = clip;
+            item.legacy = true;
+            item.size = e.size;
+            item.modifiedMs = e.modifiedMs;
+            out.add(item);
+        }
+        Collections.sort(out, new Comparator<GalleryItem>() {
+            @Override public int compare(GalleryItem a, GalleryItem b) {
+                return Long.compare(b.modifiedMs, a.modifiedMs);
+            }
+        });
+        return out;
+    }
+
+    private static void queryGalleryDir(Context ctx, boolean video,
+                                        List<GalleryItem> out) {
+        String rel = video ? GALLERY_CLIPS_REL : GALLERY_PHOTOS_REL;
+        Cursor c = null;
+        try {
+            c = ctx.getContentResolver().query(galleryCollection(video),
+                    new String[]{MediaStore.MediaColumns._ID,
+                            MediaStore.MediaColumns.DISPLAY_NAME,
+                            MediaStore.MediaColumns.SIZE,
+                            MediaStore.MediaColumns.DATE_MODIFIED},
+                    MediaStore.MediaColumns.RELATIVE_PATH + " = ? OR "
+                            + MediaStore.MediaColumns.RELATIVE_PATH + " = ?",
+                    new String[]{rel + "/", rel},
+                    MediaStore.MediaColumns.DATE_MODIFIED + " DESC");
+            if (c == null) return;
+            while (c.moveToNext()) {
+                GalleryItem item = new GalleryItem();
+                item.uri = ContentUris.withAppendedId(
+                        galleryCollection(video), c.getLong(0));
+                item.name = c.isNull(1) ? "" : c.getString(1);
+                item.video = video;
+                item.size = c.isNull(2) ? 0 : c.getLong(2);
+                item.modifiedMs = (c.isNull(3) ? 0 : c.getLong(3)) * 1000L;
+                if (!item.name.isEmpty()) out.add(item);
+            }
+        } catch (Exception e) {
+            DiagLog.log("Galeria NV-CAT: erro ao listar " + rel + ": " + e);
+        } finally {
+            if (c != null) c.close();
+        }
+    }
+
+    private static void listGalleryDirLegacy(boolean video,
+                                             List<GalleryItem> out) {
+        try {
+            File dir = new File(Environment.getExternalStoragePublicDirectory(
+                    video ? Environment.DIRECTORY_MOVIES
+                            : Environment.DIRECTORY_PICTURES), "NV-CAT");
+            File[] kids = dir.listFiles();
+            if (kids == null) return;
+            for (File f : kids) {
+                if (!f.isFile()) continue;
+                GalleryItem item = new GalleryItem();
+                item.uri = Uri.fromFile(f);
+                item.name = f.getName();
+                item.video = video;
+                item.size = f.length();
+                item.modifiedMs = f.lastModified();
+                item.filePath = f.getAbsolutePath();
+                out.add(item);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    public static boolean deleteGalleryItem(Context ctx, GalleryItem item) {
+        if (ctx == null || item == null) return false;
+        try {
+            if (item.filePath != null && !item.filePath.isEmpty())
+                return new File(item.filePath).delete();
+            return item.uri != null
+                    && ctx.getContentResolver().delete(item.uri, null, null) > 0;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     // Retencao na pasta publica: teto ~10 GB por canal, apaga os

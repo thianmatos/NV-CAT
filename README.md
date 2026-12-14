@@ -12,6 +12,11 @@
 - **Gravação 24/7** — botão único liga/desliga tudo; segmentos de 1 minuto em MP4 fragmentado (se faltar energia, você perde no máximo o fragmento atual), organizados em pastas por canal/dia e **fora da galeria**.
 - **Reprodução** — linha do tempo pelo relógio, com zoom (24h/6h/1h/10min), velocidades 0.5x–4x e **Gravar trecho** para exportar um clipe.
 - **Câmeras difíceis bem-vindas** — inclusive as que não mandam quadro-chave (IDR): o NV-CAT decodifica por intra-refresh ao vivo e na reprodução.
+- **Nuvem grátis no SEU Google Drive (v1.12)** — opcional: os segmentos sobem para o Drive da sua própria conta, com teto de GB configurável (apaga os mais antigos), envio só no Wi-Fi e fila que retoma sozinha. Sem servidor do desenvolvedor, sem custo, sem ninguém vendo suas gravações. Se quiser mais espaço, você compra do Google direto.
+- **Site companheiro (v1.12)** — https://thianmatos.github.io/nvcat-site/ : entre com o Google e escolha **Uso armazenamento Local** ou **Uso armazenamento em Nuvem (Google Drive)**. No modo local, o site pede pelo Drive e o app liga o servidor local sob demanda (desligado por padrão, senha configurável, desliga sozinho sem uso) e devolve o link clicável — sem digitar IP.
+- **Timeline completa** — barra de rolagem puxadora ao lado do zoom, reprodução vertical ou horizontal, botão **Reproduzir Gravação**, fim real de cada segmento na faixa azul, velocidades 0.5x–4x e exportação de trecho.
+- **Galeria NV-CAT** — fotos e trechos com marca d'água só do logo, animação de foto saindo da câmera, seleção múltipla para apagar.
+- **Áudio gravado** junto com o vídeo, botão Luz/Áudio no ao vivo e PTZ rápido enquanto segura a seta.
 - **Primeira abertura guiada** — painel de boas-vindas e mini tutorial explicando cada função (dá pra rever em Ajustes). O app abre em **modo claro** na primeira vez; o tema é seu pra trocar depois.
 
 ## Instalação

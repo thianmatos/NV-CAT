@@ -97,6 +97,13 @@ public class CamRecorder {
         volatile boolean identityPending = false;
         volatile boolean identityVerifyRunning = false;
         volatile String recordStream = "", liveStream = "";
+        // v0.85: audio da camera. Nasce MUTADO; o botao do painel
+        // ao vivo desmuta. audioAvailable = SDP tinha trilha de
+        // audio suportada e o SETUP dela foi aceito.
+        public volatile boolean audioMuted = true;
+        public volatile boolean audioAvailable = false;
+        public volatile String audioCodec = "";
+        volatile AudioPipe audioPipe = null;
         volatile int generation = 0;
         public volatile long lastFrameAt = 0;
         public volatile long framesReceived = 0;
@@ -122,6 +129,56 @@ public class CamRecorder {
     private static final Session[] SESSIONS = new Session[MAX_CHANNELS];
     static {
         for (int i = 0; i < MAX_CHANNELS; i++) SESSIONS[i] = new Session();
+    }
+
+    public static void setAudioMuted(int channel, boolean muted) {
+        Session s = session(channel);
+        s.audioMuted = muted;
+        AudioPipe pipe = s.audioPipe;
+        if (pipe != null) pipe.setMuted(muted);
+        DiagLog.log("[canal " + (channel + 1) + "] Audio ao vivo "
+                + (muted ? "MUTADO" : "LIGADO") + ".");
+    }
+    public static boolean isAudioMuted(int channel) {
+        return session(channel).audioMuted;
+    }
+    public static boolean audioAvailable(int channel) {
+        return session(channel).audioAvailable;
+    }
+
+    // v0.90: passo PTZ na sessao RTSP viva deste IP (ao vivo ou
+    // gravacao, tanto faz: e a mesma sessao autenticada).
+    // Retorna CSeq enviado, ou -1 sem sessao tocando (grade sem
+    // sessao, UDP, camera offline) p/ o chamador cair no ONVIF.
+    public static int ptzSessionStep(String ip, String user,
+                                     String pass, String dir) {
+        // v0.92: DESATIVADO. Na v0.91 ptzCmd nesta sessao fez a
+        // camera fechar o TCP do video. PTZ agora vai na sessao
+        // de controle paralela (Onvif.runControlPtz). Nunca
+        // mandar ptzCmd na sessao do ao vivo de novo.
+        if (true) return -1;
+        for (int i = 0; i < MAX_CHANNELS; i++) {
+            Session s = SESSIONS[i];
+            Rtsp r = s.activeRtsp;
+            if (r == null || !r.playing || !r.interleaved) continue;
+            if (ip == null || !ip.equals(s.camIp)) continue;
+            String url = s.activeRtspUrl;
+            if (url == null || url.isEmpty()) continue;
+            return r.sendPtzCmd(url, dir, user, pass);
+        }
+        return -1;
+    }
+
+    // Ultima resposta de PTZ na sessao ("cseq|RTSP/1.0 ..."),
+    // consumida pelo leitor interleaved; "" se nenhuma ainda.
+    public static String ptzSessionLastResponse(String ip) {
+        for (int i = 0; i < MAX_CHANNELS; i++) {
+            Session s = SESSIONS[i];
+            Rtsp r = s.activeRtsp;
+            if (r != null && ip != null && ip.equals(s.camIp))
+                return r.lastPtzResponse;
+        }
+        return "";
     }
 
     public static Session session(int channel) {
@@ -2042,6 +2099,7 @@ public class CamRecorder {
                                      String ip) {
         long t0 = System.currentTimeMillis();
         String result = "sem sessao";
+        if (rtsp != null) rtsp.playing = false;
         if (rtsp != null && rtsp.socket != null
                 && !rtsp.socket.isClosed()) {
             try {
@@ -2083,25 +2141,52 @@ public class CamRecorder {
         String session = "";
         String authHeader = "";
         String base;
+        // v0.57: RTP interleaved que chegou ANTES da resposta do
+        // PLAY (camera comeca a enviar video junto/antes do 200).
+        // Guardado aqui e entregue ao pipeline depois, em ordem.
+        // Cada item: 1 byte de canal interleaved + pacote RTP.
+        final java.util.ArrayDeque<byte[]> earlyRtp = new java.util.ArrayDeque<>();
+        int earlyRtpCount = 0;
+        int lastChannel = 0; // canal do ultimo readInterleaved
+        // v0.90: PTZ dentro da sessao RTSP autenticada (hipotese
+        // YooFree). A thread PTZ escreve no MESMO socket do ao
+        // vivo; writeLock serializa TODAS as escritas (request,
+        // keepalive, PTZ) para nunca entrelacar bytes de dois
+        // pedidos. A leitura continua so da thread da sessao:
+        // readInterleaved ja consome respostas RTSP no fluxo.
+        final Object writeLock = new Object();
+        volatile boolean playing = false; // PLAY aceito, fluxo vivo
+        // CSeq -> metodo dos pedidos sem leitura sincrona
+        // (keepalive/PTZ); a resposta e casada em readInterleaved.
+        final java.util.concurrent.ConcurrentHashMap<Integer, String>
+                pendingMethods =
+                new java.util.concurrent.ConcurrentHashMap<Integer, String>();
+        volatile String lastPtzResponse = ""; // "cseq|RTSP/1.0 200 OK"
 
         String request(String method, String url, String extra) throws Exception {
-            cseq++;
-            StringBuilder sb = new StringBuilder();
-            sb.append(method).append(" ").append(url).append(" RTSP/1.0\r\n");
-            sb.append("CSeq: ").append(cseq).append("\r\n");
-            sb.append("User-Agent: MeuAndroidCam\r\n");
-            if (!session.isEmpty()) sb.append("Session: ").append(session).append("\r\n");
-            if (!authHeader.isEmpty()) sb.append("Authorization: ").append(authHeader).append("\r\n");
-            if (extra != null) sb.append(extra);
-            sb.append("\r\n");
-            out.write(sb.toString().getBytes("UTF-8"));
-            out.flush();
-            String status = readLineRaw();
+            synchronized (writeLock) {
+                cseq++;
+                StringBuilder sb = new StringBuilder();
+                sb.append(method).append(" ").append(url).append(" RTSP/1.0\r\n");
+                sb.append("CSeq: ").append(cseq).append("\r\n");
+                sb.append("User-Agent: MeuAndroidCam\r\n");
+                if (!session.isEmpty()) sb.append("Session: ").append(session).append("\r\n");
+                if (!authHeader.isEmpty()) sb.append("Authorization: ").append(authHeader).append("\r\n");
+                if (extra != null) sb.append(extra);
+                sb.append("\r\n");
+                out.write(sb.toString().getBytes("UTF-8"));
+                out.flush();
+            }
+            String status = readLineSkippingInterleaved(method);
             if (status == null) throw new Exception("Câmera fechou a conexão");
+            // v0.57: PLAY inferido (RTP ja fluindo sem resposta
+            // textual): nao ha cabecalhos para ler; o fluxo segue
+            // direto para o pipeline via earlyRtp/readInterleaved.
+            if (status.contains("(inferido:")) return status + "\n\n";
             StringBuilder headers = new StringBuilder(status).append("\n");
             int len = 0;
             String line;
-            while ((line = readLineRaw()) != null && !line.isEmpty()) {
+            while ((line = readLineSkippingInterleaved(method)) != null && !line.isEmpty()) {
                 headers.append(line).append("\n");
                 String low = line.toLowerCase(Locale.US);
                 if (low.startsWith("content-length:"))
@@ -2122,6 +2207,73 @@ public class CamRecorder {
             }
             return headers.toString() + "\n" + body;
         }
+        // v0.57: le uma linha de resposta RTSP pulando frames
+        // interleaved ($ canal len16) que a camera enviou antes/
+        // junto da resposta (log 14/12: PLAY "recusado" era video
+        // binario). Frames do canal 0 (RTP) sao bufferizados em
+        // earlyRtp e entregues ao pipeline em readInterleaved();
+        // canal 1 (RTCP) descartado. Se a camera nunca mandar a
+        // resposta do PLAY mas ja estiver enviando RTP em volume,
+        // o PLAY e dado como aceito (inferido) em vez de derrubar
+        // a sessao. Fora do modo interleaved, comportamento igual
+        // ao anterior (readLineRaw puro).
+        String readLineSkippingInterleaved(String method) throws Exception {
+            if (!interleaved) return readLineRaw();
+            long deadline = System.currentTimeMillis() + 8000;
+            while (true) {
+                int c = in.read();
+                if (c < 0) return null;
+                if (c == '$') {
+                    int ch = in.read();
+                    int hi = in.read(), lo = in.read();
+                    if (ch < 0 || hi < 0 || lo < 0)
+                        throw new Exception("Fluxo TCP truncado");
+                    int flen = (hi << 8) | lo;
+                    byte[] pkt = new byte[flen];
+                    int read = 0;
+                    while (read < flen) {
+                        int n = in.read(pkt, read, flen - read);
+                        if (n < 0) throw new Exception("Fluxo TCP truncado");
+                        read += n;
+                    }
+                    if (ch == 0 || ch == 2) {
+                        byte[] tagged = new byte[pkt.length + 1];
+                        tagged[0] = (byte) ch;
+                        System.arraycopy(pkt, 0, tagged, 1, pkt.length);
+                        earlyRtp.add(tagged);
+                        earlyRtpCount++;
+                        // teto de memoria: ~1200 pacotes; alem disso
+                        // descarta os mais antigos (o decoder ressincroniza
+                        // no proximo quadro-chave; legado continua do
+                        // intra-refresh).
+                        while (earlyRtp.size() > 1200) earlyRtp.poll();
+                    }
+                    if ("PLAY".equals(method) && earlyRtpCount >= 60
+                            && System.currentTimeMillis() > deadline - 5000) {
+                        // 3s+ de RTP sem resposta textual: camera ja
+                        // esta transmitindo; PLAY aceito de fato.
+                        return "RTSP/1.0 200 OK (inferido: camera ja enviando RTP, "
+                                + earlyRtpCount + " pacotes antes da resposta)";
+                    }
+                    if (System.currentTimeMillis() > deadline
+                            && "PLAY".equals(method) && earlyRtpCount > 0) {
+                        return "RTSP/1.0 200 OK (inferido: camera ja enviando RTP, "
+                                + earlyRtpCount + " pacotes antes da resposta)";
+                    }
+                    continue;
+                }
+                // primeiro byte da linha: le o resto
+                StringBuilder line = new StringBuilder();
+                if (c != '\r' && c != '\n') line.append((char) c);
+                if (c == '\n') return line.toString();
+                int d;
+                while ((d = in.read()) >= 0) {
+                    if (d == '\n') break;
+                    if (d != '\r') line.append((char) d);
+                }
+                return line.toString();
+            }
+        }
         String readLineRaw() throws Exception {
             StringBuilder sb = new StringBuilder();
             int c;
@@ -2137,6 +2289,13 @@ public class CamRecorder {
         // TV v0.4: le um pacote RTP interleaved ($ canal len16).
         // Respostas RTSP (keepalive) no meio do fluxo sao puladas.
         byte[] readInterleaved() throws Exception {
+            byte[] early = earlyRtp.poll();
+            if (early != null) {
+                lastChannel = early[0] & 0xFF;
+                byte[] pkt = new byte[early.length - 1];
+                System.arraycopy(early, 1, pkt, 0, pkt.length);
+                return pkt;
+            }
             while (true) {
                 int c = in.read();
                 if (c < 0) throw new Exception("Camera fechou a conexao TCP");
@@ -2153,14 +2312,22 @@ public class CamRecorder {
                         if (n < 0) throw new Exception("Fluxo TCP truncado");
                         read += n;
                     }
-                    if (ch == 0) return pkt; // 1 = RTCP, ignora
+                    if (ch == 0 || ch == 2) { // 0 video, 2 audio
+                        lastChannel = ch;
+                        return pkt;
+                    } // 1/3 = RTCP, ignora
                 } else if (c == 'R') {
                     // resposta RTSP: consome ate linha vazia + body
                     String first = "R" + readLineRaw();
-                    int len = 0; String line;
+                    int len = 0; String line; int respCseq = -1;
                     while ((line = readLineRaw()) != null && !line.isEmpty()) {
-                        if (line.toLowerCase(Locale.US).startsWith("content-length:"))
+                        String low = line.toLowerCase(Locale.US);
+                        if (low.startsWith("content-length:"))
                             len = Integer.parseInt(line.substring(15).trim());
+                        if (low.startsWith("cseq:"))
+                            try { respCseq = Integer.parseInt(
+                                    line.substring(5).trim()); }
+                            catch (Exception ignored) {}
                     }
                     while (len > 0) {
                         byte[] skip = new byte[Math.min(len, 4096)];
@@ -2168,22 +2335,85 @@ public class CamRecorder {
                         if (n < 0) break;
                         len -= n;
                     }
+                    // v0.90: casa a resposta com o pedido (keepalive
+                    // some em silencio; PTZ loga, e o diagnostico
+                    // da hipotese sessao).
+                    String m = respCseq >= 0
+                            ? pendingMethods.remove(respCseq) : null;
+                    if (m != null && m.startsWith("SET_PARAMETER")) {
+                        lastPtzResponse = respCseq + "|" + first;
+                        DiagLog.log("PTZ sessao resposta CSeq=" + respCseq
+                                + " (" + m + "): " + first);
+                    }
                 }
                 // outros bytes: ressincroniza procurando $ ou R
             }
         }
         void sendOnly(String method, String url) {
             try {
-                cseq++;
-                StringBuilder sb = new StringBuilder();
-                sb.append(method).append(" ").append(url).append(" RTSP/1.0\r\n");
-                sb.append("CSeq: ").append(cseq).append("\r\n");
-                if (!session.isEmpty()) sb.append("Session: ").append(session).append("\r\n");
-                if (!authHeader.isEmpty()) sb.append("Authorization: ").append(authHeader).append("\r\n");
-                sb.append("\r\n");
-                out.write(sb.toString().getBytes("UTF-8"));
-                out.flush();
+                synchronized (writeLock) {
+                    cseq++;
+                    pendingMethods.put(cseq, method);
+                    StringBuilder sb = new StringBuilder();
+                    sb.append(method).append(" ").append(url).append(" RTSP/1.0\r\n");
+                    sb.append("CSeq: ").append(cseq).append("\r\n");
+                    if (!session.isEmpty()) sb.append("Session: ").append(session).append("\r\n");
+                    if (!authHeader.isEmpty()) sb.append("Authorization: ").append(authHeader).append("\r\n");
+                    sb.append("\r\n");
+                    out.write(sb.toString().getBytes("UTF-8"));
+                    out.flush();
+                }
             } catch (Exception ignored) {}
+        }
+        // v0.90: passo PTZ dentro da sessao autenticada que ja
+        // esta tocando (hipotese YooFree; codigo original, so o
+        // formato do protocolo): SET_PARAMETER no mesmo socket,
+        // CSeq crescente, Session do SETUP, Digest recalculado
+        // para SET_PARAMETER+url (o authHeader guardado e do
+        // PLAY, nao serve), "Content-type: ptzCmd: DIR" com
+        // espaco. Nao le resposta: quem consome e o
+        // readInterleaved da thread da sessao (loga a resposta).
+        // Retorna o CSeq enviado, ou -1 se nao escreveu.
+        int sendPtzCmd(String url, String dir, String user, String pass) {
+            try {
+                // v0.91: bytes identicos aos do cliente que funciona
+                // nessas cameras (formato de protocolo, codigo
+                // original): URL SEM a porta :554 e SEM header
+                // Authorization. Na v0.90 mandavamos rtsp://ip:554/...
+                // com Digest recalculado e a camera respondeu 200
+                // generico sem mover; o cliente de referencia abre a
+                // sessao sem DESCRIBE/sem auth e o PTZ sai limpo:
+                // SET_PARAMETER rtsp://ip/onvif1, CSeq, Session,
+                // Content-type: ptzCmd: DIR. Uma variavel por vez:
+                // so o pedido PTZ muda, sessao de video intacta.
+                String ptzUrl = url.replaceFirst(
+                        "^(rtsp://[^/:]+):554(/.*)$", "$1$2");
+                String auth = "";
+                synchronized (writeLock) {
+                    if (!playing || socket == null || socket.isClosed())
+                        return -1;
+                    cseq++;
+                    pendingMethods.put(cseq, "SET_PARAMETER ptzCmd: " + dir);
+                    StringBuilder sb = new StringBuilder();
+                    sb.append("SET_PARAMETER ").append(ptzUrl)
+                            .append(" RTSP/1.0\r\n");
+                    sb.append("CSeq: ").append(cseq).append("\r\n");
+                    if (!session.isEmpty())
+                        sb.append("Session: ").append(session).append("\r\n");
+                    if (!auth.isEmpty())
+                        sb.append("Authorization: ").append(auth).append("\r\n");
+                    sb.append("Content-type: ptzCmd: ").append(dir)
+                            .append("\r\n");
+                    sb.append("\r\n");
+                    out.write(sb.toString().getBytes("UTF-8"));
+                    out.flush();
+                    return cseq;
+                }
+            } catch (Exception e) {
+                DiagLog.log("PTZ sessao ptzCmd: " + dir
+                        + " erro ao escrever: " + e);
+                return -1;
+            }
         }
     }
 
@@ -2197,6 +2427,7 @@ public class CamRecorder {
 
     private static void record(final Session session, Context ctx, String name, String ip, String user,
                                String pass, String stream, String baseDir) throws Exception {
+        session.audioMuted = true; // toda sessao nasce mutada
         if (ip == null || ip.trim().isEmpty())
             throw new Exception("IP do canal vazio — configure o IP ou marque 'Fixar senha' para a varredura achar a câmera.");
         String path = stream.startsWith("/") ? stream : "/" + stream;
@@ -2309,6 +2540,7 @@ public class CamRecorder {
         // SETUP/PLAY/timeout vazava o socket e a camera segurava
         // a sessao, recusando a proxima conexao.
         DatagramSocket udp = null;
+        AudioPipe audioPipeF = null;
         try {
         String resp = dr.resp;
         url = dr.uri; // a forma aceita passa a ser usada no SETUP/PLAY
@@ -2351,13 +2583,57 @@ public class CamRecorder {
 
         // faixa de video e parametros H.264
         String control = null;
+        // v0.85: trilha de audio do SDP (m=audio), se houver.
+        String audioControl = null;
+        int audioCodec = AudioPipe.CODEC_NONE;
+        int audioRate = 0, audioChannels = 1;
+        byte[] audioAsc = null;
+        String audioSdpDesc = "";
         byte[] sps = null, pps = null, vps = null;
         boolean hevc = sdp.toUpperCase(Locale.US).contains("H265") || sdp.toUpperCase(Locale.US).contains("HEVC");
         boolean inVideo = false;
+        boolean inAudio = false;
         for (String l : sdp.split("\n")) {
             l = l.trim();
-            if (l.startsWith("m=video")) inVideo = true;
-            else if (l.startsWith("m=")) inVideo = false;
+            if (l.startsWith("m=video")) { inVideo = true; inAudio = false; }
+            else if (l.startsWith("m=audio")) { inAudio = true; inVideo = false; }
+            else if (l.startsWith("m=")) { inVideo = false; inAudio = false; }
+            if (inAudio) {
+                if (l.startsWith("a=control:"))
+                    audioControl = l.substring(10).trim();
+                String up = l.toUpperCase(Locale.US);
+                if (up.contains("A=RTpMAP:".toUpperCase(Locale.US))
+                        || up.startsWith("A=RTPMAP:")) {
+                    // a=rtpmap:8 PCMA/8000  |  a=rtpmap:97 MPEG4-GENERIC/16000/1
+                    String v = l.substring(l.indexOf(' ') + 1).trim();
+                    audioSdpDesc = v;
+                    String[] parts = v.split("/");
+                    String codecNameSdp = parts[0].trim().toUpperCase(Locale.US);
+                    if (parts.length > 1) {
+                        try { audioRate = Integer.parseInt(parts[1].trim()); }
+                        catch (Exception ignored) {}
+                    }
+                    if (parts.length > 2) {
+                        try { audioChannels = Integer.parseInt(parts[2].trim()); }
+                        catch (Exception ignored) {}
+                    }
+                    if (codecNameSdp.equals("PCMA")) audioCodec = AudioPipe.CODEC_PCMA;
+                    else if (codecNameSdp.equals("PCMU")) audioCodec = AudioPipe.CODEC_PCMU;
+                    else if (codecNameSdp.equals("MPEG4-GENERIC") || codecNameSdp.equals("AAC"))
+                        audioCodec = AudioPipe.CODEC_AAC;
+                }
+                if (up.contains("CONFIG=")) {
+                    String hex = l.substring(up.indexOf("CONFIG=") + 7)
+                            .split(";")[0].trim();
+                    try {
+                        audioAsc = new byte[hex.length() / 2];
+                        for (int i = 0; i < audioAsc.length; i++)
+                            audioAsc[i] = (byte) Integer.parseInt(
+                                    hex.substring(i * 2, i * 2 + 2), 16);
+                    } catch (Exception ignored) { audioAsc = null; }
+                }
+                continue;
+            }
             if (!inVideo) continue;
             if (l.startsWith("a=control:")) control = l.substring(10).trim();
             if (l.contains("sprop-vps=")) {
@@ -2387,6 +2663,50 @@ public class CamRecorder {
         else if (control.startsWith("rtsp://")) trackUrl = control;
         else trackUrl = url + (url.endsWith("/") ? "" : "/") + control;
 
+        String audioTrackUrl = null;
+        if (audioControl != null && !audioControl.equals("*")) {
+            audioTrackUrl = audioControl.startsWith("rtsp://")
+                    ? audioControl
+                    : url + (url.endsWith("/") ? "" : "/") + audioControl;
+        } else if (audioCodec != AudioPipe.CODEC_NONE) {
+            audioTrackUrl = url;
+        }
+        if (audioCodec != AudioPipe.CODEC_NONE && audioAsc != null) {
+            int r = AudioPipe.rateFromAsc(audioAsc);
+            if (r > 0) audioRate = r;
+            int c = AudioPipe.channelsFromAsc(audioAsc);
+            if (c > 0) audioChannels = c;
+        }
+        // Fila de quadros AAC prontos para o muxer (preenchida pelo
+        // AudioPipe no proprio loop; drenada a cada quadro de video).
+        final java.util.ArrayDeque<Object[]> pendingAac =
+                new java.util.ArrayDeque<Object[]>();
+        AudioPipe audioPipe = null;
+        if (audioCodec != AudioPipe.CODEC_NONE) {
+            audioPipe = new AudioPipe(audioCodec, audioRate, audioChannels,
+                    audioAsc, new AudioPipe.AacSink() {
+                        @Override public void onAac(byte[] frame, long nano) {
+                            pendingAac.add(new Object[]{frame, nano});
+                            while (pendingAac.size() > 300) pendingAac.poll();
+                        }
+                    });
+            audioPipe.setMuted(session.audioMuted);
+            session.audioPipe = audioPipe;
+            log(session, "Audio no SDP: " + audioSdpDesc + " -> "
+                    + audioPipe.codecName() + " " + audioPipe.sampleRate
+                    + "Hz x" + audioPipe.channels
+                    + " (mutado=" + session.audioMuted + ").");
+        } else {
+            session.audioAvailable = false;
+            session.audioCodec = "";
+            log(session, "Audio: camera sem trilha de audio suportada"
+                    + (audioSdpDesc.isEmpty() ? " no SDP."
+                            : " (" + audioSdpDesc + ").")
+                    + " Video segue normal.");
+        }
+        audioPipeF = audioPipe;
+        boolean audioActive = false;
+
         udp = new DatagramSocket();
         int clientPort = udp.getLocalPort();
         if (clientPort % 2 != 0) { udp.close(); udp = new DatagramSocket(clientPort + 1); clientPort++; }
@@ -2411,9 +2731,12 @@ public class CamRecorder {
         // Celular inalterado (UDP).
         boolean tvBox = ctx != null && (ctx.getPackageName().endsWith(".tv")
                 || ctx.getPackageName().endsWith(".teste")); // TV + teste celular; oficial intacto
+        // v0.85: audio so entra pelo TCP interleaved (canal 2); com
+        // trilha de audio, tenta TCP primeiro mesmo fora da TV/teste.
+        boolean wantTcp = tvBox || audioPipeF != null;
         boolean useTcp = false;
         String setup = null;
-        if (tvBox) {
+        if (wantTcp) {
             try {
                 setup = rtsp.request("SETUP", trackUrl,
                         "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n");
@@ -2438,6 +2761,43 @@ public class CamRecorder {
             if (!setup.contains("200")) throw new Exception("SETUP recusado: " + setup.split("\n")[0]);
             if (tvBox) log(session, "Transporte TV: UDP (fallback).");
         }
+        // v0.85: SETUP da trilha de audio (interleaved 2-3). Falha
+        // aqui NAO derruba o video: segue sem audio, com log.
+        if (audioPipeF != null && useTcp && audioTrackUrl != null) {
+            try {
+                if (rtsp.authHeader.startsWith("Digest")) {
+                    String realm = grab(rtsp.authHeader, "realm=\"", "\"");
+                    String nonce = grab(rtsp.authHeader, "nonce=\"", "\"");
+                    String ha1 = md5(user + ":" + realm + ":" + pass);
+                    String ha2 = md5("SETUP:" + audioTrackUrl);
+                    String response = md5(ha1 + ":" + nonce + ":" + ha2);
+                    rtsp.authHeader = "Digest username=\"" + user
+                            + "\", realm=\"" + realm + "\", nonce=\""
+                            + nonce + "\", uri=\"" + audioTrackUrl
+                            + "\", response=\"" + response + "\"";
+                }
+                String aSetup = rtsp.request("SETUP", audioTrackUrl,
+                        "Transport: RTP/AVP/TCP;unicast;interleaved=2-3\r\n");
+                if (aSetup.contains("200")) {
+                    audioActive = true;
+                    session.audioAvailable = true;
+                    session.audioCodec = audioPipeF.codecName();
+                    log(session, "Audio: SETUP aceito (interleaved 2-3), "
+                            + audioPipeF.codecName() + " "
+                            + audioPipeF.sampleRate + "Hz.");
+                } else {
+                    log(session, "Audio: SETUP recusado ("
+                            + aSetup.split("\n")[0]
+                            + "); segue so video.");
+                }
+            } catch (Exception e) {
+                log(session, "Audio: SETUP falhou (" + e.getMessage()
+                        + "); segue so video.");
+            }
+        } else if (audioPipeF != null) {
+            log(session, "Audio: transporte UDP sem canal de audio; "
+                    + "segue so video nesta sessao.");
+        }
         if (rtsp.authHeader.startsWith("Digest")) {
             String realm = grab(rtsp.authHeader, "realm=\"", "\"");
             String nonce = grab(rtsp.authHeader, "nonce=\"", "\"");
@@ -2450,6 +2810,7 @@ public class CamRecorder {
         }
         String play = rtsp.request("PLAY", url, "Range: npt=0.000-\r\n");
         if (!play.contains("200")) throw new Exception("PLAY recusado: " + play.split("\n")[0]);
+        rtsp.playing = true; // v0.90: sessao viva p/ PTZ na sessao
         // Keepalive/TEARDOWN nao podem prender o loop por 10s.
         try { rtsp.socket.setSoTimeout(useTcp ? 8000 : 2500); } catch (Exception ignored) {}
         log(session, "Recebendo vídeo da câmera.");
@@ -2609,7 +2970,9 @@ public class CamRecorder {
             lastPacket = System.currentTimeMillis();
             packetCount++;
             // perda de sequencia (TV): marca quadro corrompido
-            if (tvBox && pktLen >= 4) {
+            // (audio tem sequencia propria: fora desta conta)
+            if (tvBox && pktLen >= 4
+                    && !(useTcp && rtsp.lastChannel == 2)) {
                 int sq = ((pktData[2] & 0xFF) << 8) | (pktData[3] & 0xFF);
                 if (expectedSeq >= 0) {
                     int gap = (sq - expectedSeq) & 0xFFFF;
@@ -2633,6 +2996,22 @@ public class CamRecorder {
             byte[] data = pktData;
             int len = pktLen;
             if (len < 12) continue;
+            // v0.85: pacote de audio (canal interleaved 2): processa
+            // e continua -- nunca entra no pipeline de video nem na
+            // deteccao de perda (sequencia propria).
+            if (audioActive && useTcp && rtsp.lastChannel == 2) {
+                int acc = data[0] & 0x0F;
+                boolean aext = (data[0] & 0x10) != 0;
+                int aoff = 12 + acc * 4;
+                if (aext && len > aoff + 4) {
+                    int extLen = ((data[aoff + 2] & 0xFF) << 8)
+                            | (data[aoff + 3] & 0xFF);
+                    aoff += 4 + extLen * 4;
+                }
+                if (aoff < len && audioPipeF != null)
+                    audioPipeF.process(data, aoff, len - aoff);
+                continue;
+            }
             int cc = data[0] & 0x0F;
             boolean ext = (data[0] & 0x10) != 0;
             boolean marker = (data[1] & 0x80) != 0;
@@ -3007,9 +3386,16 @@ public class CamRecorder {
                 // v0.26: MP4 fragmentado proprio (moof/mdat a cada
                 // ~2s, sync por fragmento). Queda perde so o
                 // fragmento aberto; o resto continua tocavel.
-                muxer = new Fmp4.Writer(file, hevc, vps, sps, pps,
-                        wh[0], wh[1]);
-                log(session, "Gravador criado: MP4 fragmentado " + (hevc ? "H.265" : "H.264") + " "
+                muxer = audioActive && audioPipeF != null
+                        ? new Fmp4.Writer(file, hevc, vps, sps, pps,
+                                wh[0], wh[1], audioPipeF.sampleRate,
+                                audioPipeF.channels, audioPipeF.asc)
+                        : new Fmp4.Writer(file, hevc, vps, sps, pps,
+                                wh[0], wh[1]);
+                log(session, "Gravador criado: MP4 fragmentado " + (hevc ? "H.265" : "H.264")
+                        + (muxer.hasAudio() ? " + audio AAC "
+                                + audioPipeF.sampleRate + "Hz" : " sem audio")
+                        + " "
                         + wh[0] + "x" + wh[1] + " csd vps/sps/pps="
                         + (vps == null ? 0 : vps.length) + "/"
                         + (sps == null ? 0 : sps.length) + "/"
@@ -3093,6 +3479,20 @@ public class CamRecorder {
                 boolean syncSample = keyFrame
                         || (segmentNoIdr && segmentSamples == 0);
                 muxer.writeSample(sampleBytes, samplePts, syncSample);
+                // v0.85: drena o audio AAC pronto para este segmento
+                // (PTS de parede relativo ao inicio do segmento).
+                if (muxer.hasAudio()) {
+                    Object[] item;
+                    while ((item = pendingAac.poll()) != null) {
+                        long aNano = (Long) item[1];
+                        long aPtsUs = (aNano - segmentWallNano) / 1000;
+                        if (aPtsUs >= -200000)
+                            muxer.writeAudioSample((byte[]) item[0],
+                                    Math.max(0, aPtsUs));
+                    }
+                } else {
+                    pendingAac.clear();
+                }
                 segmentSamples++;
                 session.currentFragments = muxer.fragments;
             } catch (Exception e) {
@@ -3112,6 +3512,14 @@ public class CamRecorder {
         if (muxer != null) closeSegment(muxer, segmentFile, session, segmentSamples,
                         System.currentTimeMillis() - segmentStart);
         } finally {
+            if (audioPipeF != null) {
+                log(session, "Audio: fim da sessao, pacotes="
+                        + audioPipeF.packets + " quadrosAAC="
+                        + audioPipeF.aacFrames + ".");
+                audioPipeF.release();
+                if (session.audioPipe == audioPipeF) session.audioPipe = null;
+            }
+            session.audioAvailable = false;
             teardownRtsp(session, rtsp, udp, url, ip);
         }
     }
@@ -3188,6 +3596,28 @@ public class CamRecorder {
             if (!PublicStorage.deleteByPath(session.appContext,
                     done.getAbsolutePath())) done.delete();
             return null;
+        }
+        // v1.04-teste: Google Drive -- segmento fechado entra na
+        // fila persistente de upload (DriveStorage). No modo Drive
+        // ele fica no interno aguardando subir (copia local nao e
+        // apagada nesta versao de teste); com backup ligado em
+        // outro armazenamento, enfileira e segue o fluxo normal
+        // (na pasta publica o arquivo local some ao publicar, por
+        // isso o backup so vale fora dela).
+        if (session.appContext != null
+                && DriveStorage.active(session.appContext)) {
+            if (NvrService.driveMode(session.appContext)) {
+                DriveStorage.enqueue(session.appContext, done,
+                        session.channel, session.camName);
+                log(session, "Segmento pronto p/ fila do Drive: "
+                        + done.getAbsolutePath() + " (" + done.length()
+                        + " bytes)");
+                return done;
+            }
+            if (!NvrService.publicMode(session.appContext)) {
+                DriveStorage.enqueue(session.appContext, done,
+                        session.channel, session.camName);
+            }
         }
         if (session.appContext != null
                 && NvrService.publicMode(session.appContext)) {

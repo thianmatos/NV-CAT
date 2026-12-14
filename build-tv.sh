@@ -12,9 +12,15 @@ APP="$HOME/workspace/android-build/nv-cat"
 OUT="$APP/build-tv"
 APK="$HOME/workspace/your_files/NV-CAT TV v0.13.apk"
 rm -rf "$OUT"; mkdir -p "$OUT/classes" "$OUT/dex" "$OUT/gen"
+# Base oficial v1.12 e target 34 + specialUse; a TV continua
+# target 28/plataforma 33, entao reverte essas tres pecas aqui.
 sed -E -e 's/package="com.christian.nvcat"/package="com.christian.nvcat.tv"/' \
     -e 's/android:versionCode="[0-9]+"/android:versionCode="13"/' \
     -e 's/android:versionName="[^"]+"/android:versionName="0.13-tv"/' \
+    -e 's/android:targetSdkVersion="34"/android:targetSdkVersion="28"/' \
+    -e '/FOREGROUND_SERVICE_SPECIAL_USE/d' \
+    -e 's/ android:foregroundServiceType="specialUse"//' \
+    -e '/PROPERTY_SPECIAL_USE_FGS_SUBTYPE/d' \
     -e 's/android:label="NV-CAT"/android:label="NV-CAT TV"/' \
     -e 's/android:name=".MainActivity"/android:name="com.christian.nvcat.MainActivity" android:screenOrientation="landscape"/' \
     -e 's/android:name=".NvrService"/android:name="com.christian.nvcat.NvrService"/' \

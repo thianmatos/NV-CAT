@@ -28,6 +28,13 @@ public class Fmp4 {
         private final List<byte[]> fragData = new ArrayList<byte[]>();
         private final List<long[]> fragMeta = new ArrayList<long[]>();
         // meta: {ptsUs, durUs, chave}
+        // v0.85: trilha de audio AAC (track 2). Sem audio, tudo
+        // identico ao anterior (so video).
+        private final int audioRate;
+        private final int audioChannels;
+        private final List<byte[]> fragAudioData = new ArrayList<byte[]>();
+        private final List<long[]> fragAudioMeta = new ArrayList<long[]>();
+        public long audioSamples = 0;
         private byte[] pendingData;
         private long pendingPts;
         private boolean pendingKey;
@@ -41,9 +48,20 @@ public class Fmp4 {
 
         public Writer(File file, boolean hevc, byte[] vps, byte[] sps,
                       byte[] pps, int width, int height) throws IOException {
+            this(file, hevc, vps, sps, pps, width, height, 0, 0, null);
+        }
+
+        public Writer(File file, boolean hevc, byte[] vps, byte[] sps,
+                      byte[] pps, int width, int height,
+                      int audioRate, int audioChannels, byte[] asc)
+                throws IOException {
             this.hevc = hevc;
+            this.audioRate = audioRate;
+            this.audioChannels = audioChannels;
             out = new FileOutputStream(file);
-            byte[] head = concat(ftyp(hevc), moov(hevc, vps, sps, pps, width, height));
+            byte[] head = concat(ftyp(hevc),
+                    moov(hevc, vps, sps, pps, width, height,
+                            audioRate, audioChannels, asc));
             out.write(head);
             bytes += head.length;
             out.flush();
@@ -84,6 +102,17 @@ public class Fmp4 {
                 flushFragment();
         }
 
+        // Amostra AAC crua (sem ADTS) com PTS na linha do tempo do
+        // segmento (relogio de parede, igual ao video).
+        public void writeAudioSample(byte[] aac, long ptsUs) {
+            if (audioRate <= 0 || aac == null || aac.length == 0) return;
+            long dur = 1024L * 1000000L / audioRate;
+            fragAudioData.add(aac);
+            fragAudioMeta.add(new long[]{Math.max(0, ptsUs), dur, 1});
+            audioSamples++;
+        }
+        public boolean hasAudio() { return audioRate > 0; }
+
         private void addToFragment(byte[] data, long pts, long dur, boolean key) {
             if (fragData.isEmpty()) { fragStartPts = pts; fragDurUs = 0; }
             fragData.add(data);
@@ -95,58 +124,82 @@ public class Fmp4 {
             if (fragData.isEmpty()) return;
             sequence++;
             long baseDecode = fragMeta.get(0)[0] * TIMESCALE / 1000000L;
-            byte[] trunBody = trunBody(fragData, fragMeta);
-            // moof = mfhd + traf(tfhd+tfdt+trun); data-offset aponta
-            // para o primeiro byte de amostra (apos moof + cabecalho mdat)
+            byte[] trunBody = trunBody(fragData, fragMeta, TIMESCALE, false);
+            boolean withAudio = audioRate > 0 && !fragAudioData.isEmpty();
+            byte[] audioTrun = withAudio
+                    ? trunBody(fragAudioData, fragAudioMeta, audioRate, true)
+                    : null;
             int mfhdSize = 16;
             int tfhdSize = 16;
             int tfdtSize = 20;
             int trunSize = 8 + trunBody.length;
             int trafSize = 8 + tfhdSize + tfdtSize + trunSize;
-            int moofSize = 8 + mfhdSize + trafSize;
+            int audioTrafSize = withAudio
+                    ? 8 + tfhdSize + tfdtSize + 8 + audioTrun.length : 0;
+            int moofSize = 8 + mfhdSize + trafSize + audioTrafSize;
+            long videoBytes = 0;
+            for (byte[] d : fragData) videoBytes += d.length;
             int dataOffset = moofSize + 8;
+            int audioOffset = (int) (dataOffset + videoBytes);
             ByteArrayOutputStream moof = new ByteArrayOutputStream();
             writeBoxHeader(moof, moofSize, "moof");
             writeBoxHeader(moof, mfhdSize, "mfhd");
-            writeU32(moof, 0); // version/flags
+            writeU32(moof, 0);
             writeU32(moof, sequence);
             writeBoxHeader(moof, trafSize, "traf");
             writeBoxHeader(moof, tfhdSize, "tfhd");
-            writeU32(moof, 0x020000); // default-base-is-moof
-            writeU32(moof, 1); // track id
+            writeU32(moof, 0x020000);
+            writeU32(moof, 1);
             writeBoxHeader(moof, tfdtSize, "tfdt");
-            writeU32(moof, 0x01000000); // version 1
+            writeU32(moof, 0x01000000);
             writeU64(moof, baseDecode);
             writeBoxHeader(moof, trunSize, "trun");
             moof.write(trunBodyWithOffset(trunBody, dataOffset));
-            long mdatSize = 8;
-            for (byte[] d : fragData) mdatSize += d.length;
+            if (withAudio) {
+                long aBase = fragAudioMeta.get(0)[0] * audioRate / 1000000L;
+                writeBoxHeader(moof, audioTrafSize, "traf");
+                writeBoxHeader(moof, tfhdSize, "tfhd");
+                writeU32(moof, 0x020000);
+                writeU32(moof, 2); // track id do audio
+                writeBoxHeader(moof, tfdtSize, "tfdt");
+                writeU32(moof, 0x01000000);
+                writeU64(moof, aBase);
+                writeBoxHeader(moof, 8 + audioTrun.length, "trun");
+                moof.write(trunBodyWithOffset(audioTrun, audioOffset));
+            }
+            long mdatSize = 8 + videoBytes;
+            if (withAudio) for (byte[] d : fragAudioData) mdatSize += d.length;
             out.write(moof.toByteArray());
             ByteArrayOutputStream mh = new ByteArrayOutputStream();
             writeBoxHeader(mh, mdatSize, "mdat");
             out.write(mh.toByteArray());
             for (byte[] d : fragData) out.write(d);
+            if (withAudio) for (byte[] d : fragAudioData) out.write(d);
             out.flush();
-            out.getFD().sync(); // fragmento fechado sobrevive a queda
+            out.getFD().sync();
             bytes += moofSize + mdatSize;
             fragments++;
             fragData.clear();
             fragMeta.clear();
+            fragAudioData.clear();
+            fragAudioMeta.clear();
             fragStartPts = -1;
             fragDurUs = 0;
         }
 
-        private byte[] trunBody(List<byte[]> data, List<long[]> meta)
+        private byte[] trunBody(List<byte[]> data, List<long[]> meta,
+                                int timescale, boolean audio)
                 throws IOException {
             ByteArrayOutputStream b = new ByteArrayOutputStream();
             writeU32(b, 0x000701); // data-offset + duracao + tamanho + flags
             writeU32(b, data.size());
             writeU32(b, 0); // data-offset, preenchido depois
             for (int i = 0; i < data.size(); i++) {
-                long durTicks = Math.max(1, meta.get(i)[1] * TIMESCALE / 1000000L);
+                long durTicks = Math.max(1, meta.get(i)[1] * timescale / 1000000L);
                 writeU32(b, durTicks);
                 writeU32(b, data.get(i).length);
-                writeU32(b, meta.get(i)[2] == 1 ? 0x02400000L : 0x01810000L);
+                writeU32(b, audio ? 0x02000000L
+                        : meta.get(i)[2] == 1 ? 0x02400000L : 0x01810000L);
             }
             return b.toByteArray();
         }
@@ -199,7 +252,9 @@ public class Fmp4 {
     }
 
     private static byte[] moov(boolean hevc, byte[] vps, byte[] sps,
-                               byte[] pps, int w, int h) throws IOException {
+                               byte[] pps, int w, int h,
+                               int audioRate, int audioChannels, byte[] asc)
+            throws IOException {
         ByteArrayOutputStream mvhd = new ByteArrayOutputStream();
         writeU32(mvhd, 0);
         writeU32(mvhd, 0); writeU32(mvhd, 0); // creation/modification
@@ -211,7 +266,7 @@ public class Fmp4 {
         int[] matrix = {0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000};
         for (int m : matrix) writeU32(mvhd, m);
         for (int i = 0; i < 6; i++) writeU32(mvhd, 0);
-        writeU32(mvhd, 2); // next track id
+        writeU32(mvhd, audioRate > 0 ? 3 : 2); // next track id
 
         ByteArrayOutputStream tkhd = new ByteArrayOutputStream();
         writeU32(tkhd, 7); // enabled|in_movie|in_preview
@@ -293,6 +348,8 @@ public class Fmp4 {
         trak.write(box("tkhd", tkhd.toByteArray()));
         trak.write(box("mdia", mdia.toByteArray()));
 
+        byte[] audioTrak = audioRate > 0
+                ? audioTrak(audioRate, audioChannels, asc) : null;
         ByteArrayOutputStream mehd = new ByteArrayOutputStream();
         writeU32(mehd, 0);
         writeU32(mehd, 0);
@@ -306,12 +363,123 @@ public class Fmp4 {
         ByteArrayOutputStream mvex = new ByteArrayOutputStream();
         mvex.write(box("mehd", mehd.toByteArray()));
         mvex.write(box("trex", trex.toByteArray()));
+        if (audioRate > 0) {
+            ByteArrayOutputStream trex2 = new ByteArrayOutputStream();
+            writeU32(trex2, 0);
+            writeU32(trex2, 2);
+            writeU32(trex2, 1);
+            writeU32(trex2, 0);
+            writeU32(trex2, 0);
+            writeU32(trex2, 0x02000000L);
+            mvex.write(box("trex", trex2.toByteArray()));
+        }
 
         ByteArrayOutputStream moov = new ByteArrayOutputStream();
         moov.write(box("mvhd", mvhd.toByteArray()));
         moov.write(box("trak", trak.toByteArray()));
+        if (audioTrak != null) moov.write(audioTrak);
         moov.write(box("mvex", mvex.toByteArray()));
         return box("moov", moov.toByteArray());
+    }
+
+    // Trak de audio AAC (mp4a + esds com AudioSpecificConfig).
+    private static byte[] audioTrak(int rate, int channels, byte[] asc)
+            throws IOException {
+        int[] matrix = {0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000};
+        ByteArrayOutputStream tkhd = new ByteArrayOutputStream();
+        writeU32(tkhd, 7);
+        writeU32(tkhd, 0); writeU32(tkhd, 0);
+        writeU32(tkhd, 2);
+        writeU32(tkhd, 0);
+        writeU32(tkhd, 0);
+        writeU32(tkhd, 0); writeU32(tkhd, 0);
+        tkhd.write(new byte[]{0, 0, 0, 0, 0, 1, 0, 0}); // volume 1.0
+        for (int m : matrix) writeU32(tkhd, m);
+        writeU32(tkhd, 0); writeU32(tkhd, 0);
+        ByteArrayOutputStream mdhd = new ByteArrayOutputStream();
+        writeU32(mdhd, 0);
+        writeU32(mdhd, 0); writeU32(mdhd, 0);
+        writeU32(mdhd, rate); // timescale = sample rate
+        writeU32(mdhd, 0);
+        mdhd.write(new byte[]{0x55, (byte) 0xC4, 0, 0});
+        ByteArrayOutputStream hdlr = new ByteArrayOutputStream();
+        writeU32(hdlr, 0);
+        writeU32(hdlr, 0);
+        hdlr.write("soun".getBytes("US-ASCII"));
+        writeU32(hdlr, 0); writeU32(hdlr, 0); writeU32(hdlr, 0);
+        hdlr.write("SoundHandler\0".getBytes("US-ASCII"));
+        ByteArrayOutputStream smhd = new ByteArrayOutputStream();
+        writeU32(smhd, 0);
+        smhd.write(new byte[4]);
+        ByteArrayOutputStream url = new ByteArrayOutputStream();
+        writeU32(url, 1);
+        ByteArrayOutputStream dref = new ByteArrayOutputStream();
+        writeU32(dref, 0);
+        writeU32(dref, 1);
+        dref.write(box("url ", url.toByteArray()));
+        ByteArrayOutputStream dinf = new ByteArrayOutputStream();
+        dinf.write(box("dref", dref.toByteArray()));
+        // mp4a entry + esds
+        ByteArrayOutputStream entry = new ByteArrayOutputStream();
+        entry.write(new byte[6]);
+        entry.write(new byte[]{0, 1});
+        entry.write(new byte[8]);
+        entry.write((byte) (channels >> 8)); entry.write((byte) channels);
+        entry.write(new byte[]{0, 16}); // sample size
+        entry.write(new byte[4]);
+        writeU32(entry, (long) rate << 16);
+        entry.write(box("esds", esds(asc)));
+        ByteArrayOutputStream stsd = new ByteArrayOutputStream();
+        writeU32(stsd, 0);
+        writeU32(stsd, 1);
+        stsd.write(box("mp4a", entry.toByteArray()));
+        ByteArrayOutputStream stbl = new ByteArrayOutputStream();
+        stbl.write(box("stsd", stsd.toByteArray()));
+        stbl.write(emptyTable("stts"));
+        stbl.write(emptyTable("stsc"));
+        ByteArrayOutputStream stsz = new ByteArrayOutputStream();
+        writeU32(stsz, 0); writeU32(stsz, 0); writeU32(stsz, 0);
+        stbl.write(box("stsz", stsz.toByteArray()));
+        stbl.write(emptyTable("stco"));
+        ByteArrayOutputStream minf = new ByteArrayOutputStream();
+        minf.write(box("smhd", smhd.toByteArray()));
+        minf.write(box("dinf", dinf.toByteArray()));
+        minf.write(box("stbl", stbl.toByteArray()));
+        ByteArrayOutputStream mdia = new ByteArrayOutputStream();
+        mdia.write(box("mdhd", mdhd.toByteArray()));
+        mdia.write(box("hdlr", hdlr.toByteArray()));
+        mdia.write(box("minf", minf.toByteArray()));
+        ByteArrayOutputStream trak = new ByteArrayOutputStream();
+        trak.write(box("tkhd", tkhd.toByteArray()));
+        trak.write(box("mdia", mdia.toByteArray()));
+        return box("trak", trak.toByteArray());
+    }
+
+    private static byte[] esds(byte[] asc) throws IOException {
+        if (asc == null || asc.length == 0) asc = new byte[]{0x15, (byte) 0x88};
+        ByteArrayOutputStream decSpecific = new ByteArrayOutputStream();
+        decSpecific.write(0x05);
+        decSpecific.write(asc.length);
+        decSpecific.write(asc);
+        ByteArrayOutputStream decConfig = new ByteArrayOutputStream();
+        decConfig.write(0x04);
+        decConfig.write(13 + decSpecific.size());
+        decConfig.write(0x40); // MPEG-4 AAC
+        decConfig.write(0x15); // audio stream
+        decConfig.write(new byte[]{0, 0x10, 0}); // bufferSizeDB
+        writeU32(decConfig, 64000);
+        writeU32(decConfig, 64000);
+        decConfig.write(decSpecific.toByteArray());
+        ByteArrayOutputStream sl = new ByteArrayOutputStream();
+        sl.write(0x06); sl.write(1); sl.write(0x02);
+        ByteArrayOutputStream es = new ByteArrayOutputStream();
+        writeU32(es, 0); // version/flags
+        es.write(0x03);
+        es.write(3 + decConfig.size() + sl.size());
+        es.write(new byte[]{0, 2, 0}); // ES_ID=2, flags
+        es.write(decConfig.toByteArray());
+        es.write(sl.toByteArray());
+        return es.toByteArray();
     }
 
     private static byte[] emptyTable(String type) throws IOException {
@@ -407,6 +575,11 @@ public class Fmp4 {
         public long completeBytes = 0; // ate o fim do ultimo fragmento inteiro
         public long fileBytes = 0;
         public final List<Sample> samples = new ArrayList<Sample>();
+        // v0.85: trilha de audio AAC (track 2), se houver.
+        public final List<Sample> audioSamples = new ArrayList<Sample>();
+        public int audioRate = 0;
+        public int audioChannels = 0;
+        public byte[] audioAsc = null;
         public boolean playable() { return fragmented && fragments > 0
                 && !samples.isEmpty(); }
         // v0.31/v0.33: amostras intactas mas relogio quebrado nos
@@ -428,6 +601,9 @@ public class Fmp4 {
             return "fragmentado " + (hevc ? "H.265" : "H.264") + " "
                     + width + "x" + height + " fragmentos=" + fragments
                     + " amostras=" + samples.size()
+                    + (audioRate > 0 ? " audio=AAC " + audioRate + "Hz x"
+                            + audioChannels + " amostrasAudio="
+                            + audioSamples.size() : " semAudio")
                     + " dur=" + (durationUs / 1000000) + "s"
                     + (brokenTiming() ? " TIMING-QUEBRADO durCorrigida="
                         + (correctedDurationUs() / 1000000) + "s" : "")
@@ -470,6 +646,7 @@ public class Fmp4 {
         long pos = 0;
         long pendingMoofEnd = -1;
         List<Sample> pendingSamples = null;
+        List<Sample> pendingAudio = null;
         long pendingDurEnd = 0;
         while (pos + 8 <= d.length) {
             long size = u32(d, (int) pos);
@@ -492,7 +669,9 @@ public class Fmp4 {
             } else if ("moof".equals(type)) {
                 info.fragmented = true;
                 pendingSamples = new ArrayList<Sample>();
-                pendingDurEnd = parseMoof(d, body, end, pos, pendingSamples);
+                pendingAudio = new ArrayList<Sample>();
+                pendingDurEnd = parseMoof(d, body, end, pos,
+                        pendingSamples, pendingAudio, info);
                 pendingMoofEnd = pos + size;
             } else if ("mdat".equals(type)) {
                 if (pendingSamples != null && pendingMoofEnd == pos) {
@@ -500,8 +679,14 @@ public class Fmp4 {
                     for (Sample s : pendingSamples)
                         if (s.offset < body || s.offset + s.size > end)
                             allInside = false;
+                    if (pendingAudio != null)
+                        for (Sample s : pendingAudio)
+                            if (s.offset < body || s.offset + s.size > end)
+                                allInside = false;
                     if (allInside && !pendingSamples.isEmpty()) {
                         info.samples.addAll(pendingSamples);
+                        if (pendingAudio != null)
+                            info.audioSamples.addAll(pendingAudio);
                         info.fragments++;
                         if (pendingDurEnd > info.durationUs)
                             info.durationUs = pendingDurEnd;
@@ -509,6 +694,7 @@ public class Fmp4 {
                     }
                 }
                 pendingSamples = null;
+                pendingAudio = null;
                 pendingMoofEnd = -1;
             }
             pos += size;
@@ -595,7 +781,23 @@ public class Fmp4 {
             String type = typeAt(d, p);
             if (size < 8) break;
             int entryEnd = (int) Math.min(end, p + size);
-            if ("hvc1".equals(type) || "hev1".equals(type)
+            if ("mp4a".equals(type)) {
+                int body0 = p + 8;
+                if (body0 + 28 <= entryEnd) {
+                    info.audioChannels = u16(d, body0 + 16);
+                    info.audioRate = (int) (u32(d, body0 + 24) >> 16);
+                }
+                int q = body0 + 28;
+                while (q + 8 <= entryEnd) {
+                    long cs = u32(d, q);
+                    String ct = typeAt(d, q);
+                    if (cs < 8) break;
+                    if ("esds".equals(ct))
+                        info.audioAsc = ascFromEsds(d, q + 8,
+                                (int) Math.min(entryEnd, q + cs));
+                    q += cs;
+                }
+            } else if ("hvc1".equals(type) || "hev1".equals(type)
                     || "avc1".equals(type)) {
                 info.hevc = !"avc1".equals(type);
                 if (p + 8 + 28 <= entryEnd) {
@@ -616,6 +818,21 @@ public class Fmp4 {
             }
             p += size;
         }
+    }
+
+    private static byte[] ascFromEsds(byte[] d, int start, int end) {
+        // procura o descritor 0x05 (DecoderSpecificInfo = ASC)
+        for (int i = start; i + 2 < end; i++) {
+            if ((d[i] & 0xFF) == 0x05) {
+                int len = d[i + 1] & 0xFF;
+                if (len > 0 && len <= 16 && i + 2 + len <= end) {
+                    byte[] asc = new byte[len];
+                    System.arraycopy(d, i + 2, asc, 0, len);
+                    return asc;
+                }
+            }
+        }
+        return null;
     }
 
     private static byte[] csdFromHvcC(byte[] d, int start, int end) {
@@ -668,7 +885,8 @@ public class Fmp4 {
 
     // Le traf/tfdt/trun; retorna o fim (pts+duracao) do fragmento.
     private static long parseMoof(byte[] d, int start, int end, long moofPos,
-                                  List<Sample> out) {
+                                  List<Sample> out, List<Sample> audioOut,
+                                  Info info) {
         long baseDecode = 0;
         long durEndUs = 0;
         int p = start;
@@ -679,19 +897,29 @@ public class Fmp4 {
             int body = p + 8;
             int boxEnd = (int) (p + size);
             if ("traf".equals(type)) {
+                int trackId = 1;
+                long trafBase = 0;
                 int q = body;
                 while (q + 8 <= boxEnd) {
                     long qs = u32(d, q);
                     String qt = typeAt(d, q);
                     if (qs < 8 || q + qs > boxEnd) break;
                     int qb = q + 8;
-                    if ("tfdt".equals(qt)) {
+                    if ("tfhd".equals(qt)) {
+                        trackId = (int) u32(d, qb + 4);
+                    } else if ("tfdt".equals(qt)) {
                         int version = d[qb] & 0xFF;
-                        baseDecode = version == 1 ? u64(d, qb + 4)
+                        trafBase = version == 1 ? u64(d, qb + 4)
                                 : u32(d, qb + 4);
+                        baseDecode = trafBase;
                     } else if ("trun".equals(qt)) {
-                        durEndUs = parseTrun(d, qb, (int) (q + qs),
-                                moofPos, baseDecode, out);
+                        boolean audio = trackId == 2;
+                        int timescale = audio && info.audioRate > 0
+                                ? info.audioRate : TIMESCALE;
+                        long e2 = parseTrun(d, qb, (int) (q + qs),
+                                moofPos, trafBase,
+                                audio ? audioOut : out, timescale);
+                        if (!audio && e2 > durEndUs) durEndUs = e2;
                     }
                     q += qs;
                 }
@@ -702,7 +930,8 @@ public class Fmp4 {
     }
 
     private static long parseTrun(byte[] d, int body, int end, long moofPos,
-                                  long baseDecode, List<Sample> out) {
+                                  long baseDecode, List<Sample> out,
+                                  int timescale) {
         long flags = u32(d, body) & 0xFFFFFF;
         int count = (int) u32(d, body + 4);
         int p = body + 8;
@@ -727,12 +956,12 @@ public class Fmp4 {
             Sample s = new Sample();
             s.offset = (int) offset;
             s.size = size;
-            s.ptsUs = decode * 1000000L / TIMESCALE;
+            s.ptsUs = decode * 1000000L / timescale;
             s.key = (sflags & 0x00010000L) == 0;
             out.add(s);
             offset += size;
             decode += dur;
-            long endUs = decode * 1000000L / TIMESCALE;
+            long endUs = decode * 1000000L / timescale;
             if (endUs > durEnd) durEnd = endUs;
         }
         return durEnd;

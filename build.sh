@@ -1,20 +1,59 @@
 #!/usr/bin/env bash
+# Build OFICIAL: pacote com.christian.nvcat, nome NV-CAT.
+# A variante de teste (build-teste.sh) usa o mesmo codigo-fonte
+# com pacote/nome separados.
+# v1.12 oficial (14/12/2026): promove o Teste v1.12 (code 112)
+# sem mudanca de codigo -- site local sob demanda + presenca,
+# Google Drive (OAuth PKCE, client iOS oficial do bundle
+# com.christian.nvcat; DriveStorage escolhe o client pelo
+# pacote), timeline puxador, reproducao vertical/horizontal,
+# recEnd real, PTZ vel50 sequencial, Luz honesta. Manifesto
+# oficial sobe de 0.54/target28 para 1.12/target34 (min 23):
+# servico de gravacao foregroundServiceType=specialUse +
+# permissao FOREGROUND_SERVICE_SPECIAL_USE + subtipo, igual ao
+# teste desde a v0.57-teste (some o aviso de versao antiga).
+# Plataforma 34 no aapt2/javac (a 33 nao conhece specialUse).
 export LANG=C.UTF-8 LC_ALL=C.UTF-8
 set -e
 export JAVA_HOME="$HOME/workspace/android-build/tools/jdk-17.0.21.1+2"
 export PATH="$JAVA_HOME/bin:$PATH"
 BT="$HOME/workspace/android-build/sdk-manual/build-tools/android-14"
-AJAR="$HOME/workspace/android-build/sdk-manual/platforms/android-33-ext5/android.jar"
+AJAR="$HOME/workspace/android-build/sdk-manual/platforms/android-34/android.jar"
 APP="$HOME/workspace/android-build/nv-cat"
 OUT="$APP/build"
+APK="$HOME/workspace/your_files/NV-CAT v1.12.apk"
+# Falha alto se o manifesto oficial nao for o da v1.12.
+for esperado in 'package="com.christian.nvcat"' 'android:versionCode="112"' \
+    'android:versionName="1.12"' 'android:label="NV-CAT"' \
+    'android:minSdkVersion="23"' 'android:targetSdkVersion="34"' \
+    'android.permission.FOREGROUND_SERVICE_SPECIAL_USE' \
+    'android:foregroundServiceType="specialUse"' \
+    'android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE' \
+    'android:authorities="com.christian.nvcat.updatefiles"' \
+    'com.googleusercontent.apps.355967520448-sfevb6vnnlch4rscgpanobfdnunt0g98' \
+    '/oauth2redirect'; do
+  grep -qF "$esperado" "$APP/AndroidManifest.xml" || { echo "ERRO: manifesto sem $esperado" >&2; exit 1; }
+done
+# Oficial nao pode carregar o esquema OAuth da variante teste.
+if grep -qF '355967520448-vva632jitrurefvbv3rfm8cs02utfqd5' "$APP/AndroidManifest.xml"; then
+  echo "ERRO: manifesto oficial com esquema OAuth de teste" >&2; exit 1
+fi
+grep -E 'package=|versionCode|versionName|label=|targetSdk|foregroundServiceType|SPECIAL_USE' "$APP/AndroidManifest.xml"
 rm -rf "$OUT"; mkdir -p "$OUT/classes" "$OUT/dex" "$OUT/gen"
 "$BT/aapt2" compile --dir "$APP/res" -o "$OUT/res.zip"
-"$BT/aapt2" link -o "$OUT/app-unsigned.apk" -I "$AJAR" --manifest "$APP/AndroidManifest.xml" "$OUT/res.zip" --min-sdk-version 23 --target-sdk-version 28 --java "$OUT/gen"
-javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$AJAR" -d "$OUT/classes" $(find "$APP/src" "$OUT/gen" -name '*.java')
-"$BT/d8" --lib "$AJAR" --min-api 23 --output "$OUT/dex" $(find "$OUT/classes" -name '*.class')
+"$BT/aapt2" link -o "$OUT/app-unsigned.apk" -I "$AJAR" \
+  --manifest "$APP/AndroidManifest.xml" "$OUT/res.zip" \
+  --min-sdk-version 23 --target-sdk-version 34 --java "$OUT/gen"
+javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$AJAR" \
+  -d "$OUT/classes" $(find "$APP/src" "$OUT/gen" -name '*.java')
+"$BT/d8" --lib "$AJAR" --min-api 23 --output "$OUT/dex" \
+  $(find "$OUT/classes" -name '*.class')
 (cd "$OUT/dex" && zip -q "$OUT/app-unsigned.apk" classes.dex)
 "$BT/zipalign" -f 4 "$OUT/app-unsigned.apk" "$OUT/app-aligned.apk"
-"$BT/apksigner" sign --ks "${KS:?defina KS com o caminho do keystore}" --ks-pass "pass:${KS_PASS:?defina KS_PASS}" --key-pass "pass:${KS_PASS}" --out "$HOME/workspace/your_files/NV-CAT v0.54.apk" "$OUT/app-aligned.apk"
-"$BT/apksigner" verify "$HOME/workspace/your_files/NV-CAT v0.54.apk"
-"$BT/aapt2" dump badging "$HOME/workspace/your_files/NV-CAT v0.54.apk" | head -8
-ls -lh "$HOME/workspace/your_files/NV-CAT v0.54.apk"
+"$BT/apksigner" sign \
+  --ks "${KS:?defina KS com o caminho do keystore}" \
+  --ks-pass "pass:${KS_PASS:?defina KS_PASS}" --key-pass "pass:${KS_PASS}" \
+  --out "$APK" "$OUT/app-aligned.apk"
+"$BT/apksigner" verify --print-certs "$APK"
+"$BT/aapt2" dump badging "$APK" | head -8
+ls -lh "$APK"

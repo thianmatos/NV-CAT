@@ -1,0 +1,1385 @@
+package com.christian.nvcat;
+
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.Uri;
+import android.os.Build;
+import android.util.Base64;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.io.RandomAccessFile;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URLEncoder;
+import java.nio.charset.Charset;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Locale;
+import java.util.TimeZone;
+
+// v1.04-teste (14/12/2026): armazenamento Google Drive (nuvem),
+// aprovado pelo Christian: login Google, segmentos MP4 fragmentados
+// de 1 minuto sobem por fila persistente (internet caiu = fila
+// espera e retoma quando voltar), seletor de teto em GB com
+// exclusao dos mais antigos na nuvem. Modulo isolado/removivel:
+// apagar este arquivo + radio/painel nos Ajustes + gancho no
+// CamRecorder.closeSegment remove o recurso sem tocar no resto.
+//
+// Login: OAuth 2.0 Authorization Code + PKCE no navegador do
+// sistema (sem dependencia Play Services), escopo drive.file
+// (o app so enxerga arquivos que ele mesmo criou).
+//
+// v1.07-teste (14/12/2026): correcao do login -- cliente tipo
+// ANDROID nao faz fluxo PKCE no navegador (campo v1.06: Erro 400
+// invalid_request). Troca p/ clientes tipo iOS do mesmo projeto
+// (bundle = pacote de cada variante), que aceitam redirect no
+// esquema reverso do client ID sem client_secret. Resto igual.
+// v1.06-teste (14/12/2026): login LIGADO. Projeto Google Cloud
+// "NV-CAT" (nv-cat, n. 355967520448), Drive API ativa, tela de
+// consentimento External/Testing, escopo drive.file, usuario de
+// teste matoschristian682@gmail.com. Escolha de fluxo: cliente
+// OAuth tipo ANDROID (pacote + SHA-1 do certificado) + PKCE,
+// SEM client_secret -- cliente Web exigiria o segredo na troca
+// do codigo (e segredo nao vai embutido em APK), e o cliente
+// Android e cliente publico: a troca/refresh so com client_id
+// + code_verifier. Redirect no esquema reverso do client ID
+// (com.googleusercontent.apps.<id>:/oauth2redirect), forma
+// documentada pelo Google p/ apps instalados; o esquema antigo
+// nvcatdrive://oauth nao tinha ponto e seria recusado
+// (redirect_uri_mismatch). Client ID Web existe no projeto mas
+// NAO e usado (exigiria segredo). Tokens em prefs privadas,
+// NUNCA logados; erro do Google loga so o codigo do erro.
+public final class DriveStorage {
+    private DriveStorage() {}
+
+    // Clientes OAuth tipo iOS (publicos, sem segredo), um por
+    // pacote/bundle (v1.07; tipo Android recusou o navegador). Client IDs nao sao
+    // segredo. O Web (355967520448-e5dertemftrcofobdmlfa7bm9iolit8k)
+    // fica de fora de proposito: exigiria client_secret.
+    private static final String CLIENT_ID_OFICIAL =
+            "355967520448-sfevb6vnnlch4rscgpanobfdnunt0g98"
+                    + ".apps.googleusercontent.com";
+    private static final String CLIENT_ID_TESTE =
+            "355967520448-vva632jitrurefvbv3rfm8cs02utfqd5"
+                    + ".apps.googleusercontent.com";
+
+    private static String clientId(Context ctx) {
+        return ctx.getPackageName().endsWith(".teste")
+                ? CLIENT_ID_TESTE : CLIENT_ID_OFICIAL;
+    }
+    // Esquema reverso do client ID, ex.:
+    // com.googleusercontent.apps.355967520448-vva6...:/oauth2redirect
+    private static String redirectUri(Context ctx) {
+        String id = clientId(ctx);
+        String core = id.substring(0, id.indexOf('.'));
+        return "com.googleusercontent.apps." + core + ":/oauth2redirect";
+    }
+    private static final String SCOPE =
+            "openid email https://www.googleapis.com/auth/drive.file";
+    private static final String PREFS = "nvcat_drive";
+    private static final Charset UTF8 = Charset.forName("UTF-8");
+    private static final long GB = 1024L * 1024L * 1024L;
+    public static final int[] CAP_CHOICES_GB = {1, 2, 5, 10, 15};
+
+    private static SharedPreferences prefs(Context ctx) {
+        return ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    }
+    private static SharedPreferences appPrefs(Context ctx) {
+        return ctx.getSharedPreferences("nvcat", Context.MODE_PRIVATE);
+    }
+
+    public static boolean configured() {
+        return true; // client IDs iOS embutidos (v1.07)
+    }
+    public static boolean loggedIn(Context ctx) {
+        return !prefs(ctx).getString("refresh_token", "").isEmpty()
+                || !prefs(ctx).getString("access_token", "").isEmpty();
+    }
+    public static String accountEmail(Context ctx) {
+        return prefs(ctx).getString("email", "");
+    }
+    public static int capGb(Context ctx) {
+        int v = appPrefs(ctx).getInt("drive_cap_gb", 5);
+        for (int c : CAP_CHOICES_GB) if (c == v) return v;
+        return 5;
+    }
+    public static void setCapGb(Context ctx, int gb) {
+        appPrefs(ctx).edit().putInt("drive_cap_gb", gb).apply();
+        DiagLog.log("Drive: teto de nuvem definido para " + gb + " GB.");
+        kick(ctx);
+    }
+    public static boolean wifiOnly(Context ctx) {
+        return appPrefs(ctx).getBoolean("drive_wifi_only", true);
+    }
+    public static void setWifiOnly(Context ctx, boolean v) {
+        appPrefs(ctx).edit().putBoolean("drive_wifi_only", v).apply();
+        kick(ctx);
+    }
+    public static boolean backupEnabled(Context ctx) {
+        return appPrefs(ctx).getBoolean("drive_backup", false);
+    }
+    public static void setBackupEnabled(Context ctx, boolean v) {
+        appPrefs(ctx).edit().putBoolean("drive_backup", v).apply();
+        kick(ctx);
+    }
+    // Enfileira quando o Drive e o armazenamento escolhido ou
+    // quando o backup pra nuvem esta ligado.
+    public static boolean active(Context ctx) {
+        return NvrService.MODE_DRIVE.equals(NvrService.storageMode(ctx))
+                || backupEnabled(ctx);
+    }
+    public static long uploadedCount(Context ctx) {
+        return prefs(ctx).getLong("uploaded_count", 0);
+    }
+    public static long uploadedBytes(Context ctx) {
+        return prefs(ctx).getLong("uploaded_bytes", 0);
+    }
+    public static String lastError(Context ctx) {
+        return prefs(ctx).getString("last_error", "");
+    }
+    public static void logout(Context ctx) {
+        prefs(ctx).edit().clear().apply();
+        DiagLog.log("Drive: sessao encerrada pelo usuario (tokens apagados).");
+    }
+
+    // ---------- Login OAuth PKCE ----------
+    public static Intent loginIntent(Context ctx) {
+        if (!configured()) return null;
+        byte[] raw = new byte[48];
+        new SecureRandom().nextBytes(raw);
+        String verifier = Base64.encodeToString(raw,
+                Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
+        byte[] rawState = new byte[24];
+        new SecureRandom().nextBytes(rawState);
+        String state = Base64.encodeToString(rawState,
+                Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
+        prefs(ctx).edit().putString("pkce_verifier", verifier)
+                .putString("oauth_state", state).apply();
+        String challenge;
+        try {
+            MessageDigest sha = MessageDigest.getInstance("SHA-256");
+            challenge = Base64.encodeToString(
+                    sha.digest(verifier.getBytes(UTF8)),
+                    Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
+        } catch (Exception e) {
+            DiagLog.log("Drive: PKCE falhou: " + e);
+            return null;
+        }
+        String url = "https://accounts.google.com/o/oauth2/v2/auth"
+                + "?client_id=" + enc(clientId(ctx))
+                + "&redirect_uri=" + enc(redirectUri(ctx))
+                + "&state=" + enc(state)
+                + "&response_type=code"
+                + "&scope=" + enc(SCOPE)
+                + "&code_challenge=" + enc(challenge)
+                + "&code_challenge_method=S256"
+                + "&access_type=offline&prompt=consent";
+        return new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+    }
+
+    public static boolean isRedirect(Uri uri) {
+        if (uri == null || uri.getScheme() == null) return false;
+        return uri.getScheme().startsWith(
+                        "com.googleusercontent.apps.355967520448-")
+                && "/oauth2redirect".equals(uri.getPath());
+    }
+
+    // Troca o codigo por tokens (thread de fundo). Callback na
+    // thread chamadora do exchange; quem chama posta na UI.
+    public static String handleRedirect(Context ctx, Uri uri) {
+        String code = uri == null ? null : uri.getQueryParameter("code");
+        String error = uri == null ? null : uri.getQueryParameter("error");
+        if (error != null) return "Login cancelado/recusado: " + error;
+        String expectedState = prefs(ctx).getString("oauth_state", "");
+        String gotState = uri == null ? null
+                : uri.getQueryParameter("state");
+        if (expectedState.isEmpty() || !expectedState.equals(gotState)) {
+            DiagLog.log("Drive: retorno de login com state invalido; "
+                    + "ignorado por seguranca.");
+            return "Retorno do login nao confere (state). Tente de novo.";
+        }
+        if (code == null || code.isEmpty()) return "Retorno do login sem codigo.";
+        try {
+            String verifier = prefs(ctx).getString("pkce_verifier", "");
+            String body = "code=" + enc(code)
+                    + "&client_id=" + enc(clientId(ctx))
+                    + "&redirect_uri=" + enc(redirectUri(ctx))
+                    + "&grant_type=authorization_code"
+                    + "&code_verifier=" + enc(verifier);
+            JSONObject tok = postForm("https://oauth2.googleapis.com/token", body);
+            saveTokens(ctx, tok);
+            fetchEmail(ctx);
+            DiagLog.log("Drive: login concluido"
+                    + (accountEmail(ctx).isEmpty() ? "."
+                            : " (" + accountEmail(ctx) + ")."));
+            // v1.12-teste: publica presenca + manifesto rastreado.
+            indexDirty = true;
+            schedulePresence(ctx, true);
+            kick(ctx);
+            return null;
+        } catch (Exception e) {
+            DiagLog.log("Drive: troca de codigo falhou: " + safe(e));
+            return "Nao consegui concluir o login Google. Veja o Diagnostico.";
+        }
+    }
+
+    private static void saveTokens(Context ctx, JSONObject tok) {
+        SharedPreferences.Editor e = prefs(ctx).edit();
+        String access = tok.optString("access_token", "");
+        if (!access.isEmpty()) e.putString("access_token", access);
+        String refresh = tok.optString("refresh_token", "");
+        if (!refresh.isEmpty()) e.putString("refresh_token", refresh);
+        long exp = System.currentTimeMillis()
+                + Math.max(60, tok.optLong("expires_in", 3600) - 120) * 1000L;
+        e.putLong("access_expires", exp);
+        e.remove("pkce_verifier");
+        e.remove("oauth_state");
+        e.apply();
+    }
+
+    private static void fetchEmail(Context ctx) {
+        try {
+            String token = accessToken(ctx);
+            if (token == null) return;
+            JSONObject me = getJson(
+                    "https://openidconnect.googleapis.com/v1/userinfo", token);
+            String email = me.optString("email", "");
+            if (!email.isEmpty())
+                prefs(ctx).edit().putString("email", email).apply();
+        } catch (Exception e) {
+            DiagLog.log("Drive: nao li o e-mail da conta: " + safe(e));
+        }
+    }
+
+    private static String accessToken(Context ctx) throws Exception {
+        SharedPreferences p = prefs(ctx);
+        String access = p.getString("access_token", "");
+        if (!access.isEmpty()
+                && System.currentTimeMillis() < p.getLong("access_expires", 0))
+            return access;
+        String refresh = p.getString("refresh_token", "");
+        if (refresh.isEmpty() || !configured()) return null;
+        String body = "client_id=" + enc(clientId(ctx))
+                + "&grant_type=refresh_token"
+                + "&refresh_token=" + enc(refresh);
+        JSONObject tok = postForm("https://oauth2.googleapis.com/token", body);
+        saveTokens(ctx, tok);
+        return prefs(ctx).getString("access_token", "");
+    }
+
+    // ---------- Fila persistente ----------
+    // Arquivo texto no diretorio privado: caminho \t tamanho \t
+    // canal \t nomeCamera \t tentativas \t proximaTentativaMs
+    private static File queueFile(Context ctx) {
+        return new File(ctx.getFilesDir(), "drive-queue.tsv");
+    }
+    private static final Object QUEUE_LOCK = new Object();
+
+    static class Item {
+        String path; long size; int channel; String camName;
+        int attempts; long nextTry;
+    }
+
+    private static List<Item> readQueue(Context ctx) {
+        List<Item> out = new ArrayList<Item>();
+        File f = queueFile(ctx);
+        if (!f.exists()) return out;
+        try {
+            BufferedReader r = new BufferedReader(new InputStreamReader(
+                    new FileInputStream(f), UTF8));
+            String line;
+            while ((line = r.readLine()) != null) {
+                String[] p = line.split("\t", -1);
+                if (p.length < 6) continue;
+                Item it = new Item();
+                it.path = p[0];
+                it.size = parseLong(p[1]);
+                it.channel = (int) parseLong(p[2]);
+                it.camName = p[3];
+                it.attempts = (int) parseLong(p[4]);
+                it.nextTry = parseLong(p[5]);
+                out.add(it);
+            }
+            r.close();
+        } catch (Exception e) {
+            DiagLog.log("Drive: leitura da fila falhou: " + safe(e));
+        }
+        return out;
+    }
+
+    private static void writeQueue(Context ctx, List<Item> items) {
+        File f = queueFile(ctx);
+        File tmp = new File(f.getParentFile(), f.getName() + ".tmp");
+        try {
+            FileOutputStream out = new FileOutputStream(tmp);
+            for (Item it : items) {
+                String line = it.path + "\t" + it.size + "\t" + it.channel
+                        + "\t" + it.camName.replace("\t", " ").replace("\n", " ")
+                        + "\t" + it.attempts + "\t" + it.nextTry + "\n";
+                out.write(line.getBytes(UTF8));
+            }
+            out.close();
+            if (!tmp.renameTo(f)) {
+                // Ultimo recurso: escreve direto.
+                FileOutputStream direct = new FileOutputStream(f);
+                FileInputStream in = new FileInputStream(tmp);
+                byte[] buf = new byte[8192]; int n;
+                while ((n = in.read(buf)) > 0) direct.write(buf, 0, n);
+                in.close(); direct.close(); tmp.delete();
+            }
+        } catch (Exception e) {
+            DiagLog.log("Drive: escrita da fila falhou: " + safe(e));
+        }
+    }
+
+    public static int pendingCount(Context ctx) {
+        synchronized (QUEUE_LOCK) { return readQueue(ctx).size(); }
+    }
+    public static long pendingBytes(Context ctx) {
+        long total = 0;
+        synchronized (QUEUE_LOCK) {
+            for (Item it : readQueue(ctx)) total += it.size;
+        }
+        return total;
+    }
+
+    // Chamado ao fechar cada segmento (thread de gravacao):
+    // so enfileira e acorda o trabalhador, nunca bloqueia.
+    public static void enqueue(Context ctx, File segment, int channel,
+                               String camName) {
+        if (ctx == null || segment == null || !segment.exists()) return;
+        synchronized (QUEUE_LOCK) {
+            List<Item> items = readQueue(ctx);
+            for (Item it : items)
+                if (it.path.equals(segment.getAbsolutePath())) return;
+            Item it = new Item();
+            it.path = segment.getAbsolutePath();
+            it.size = segment.length();
+            it.channel = channel;
+            it.camName = camName == null ? "" : camName;
+            it.attempts = 0;
+            it.nextTry = 0;
+            items.add(it);
+            writeQueue(ctx, items);
+            DiagLog.log("Drive: segmento enfileirado " + segment.getName()
+                    + " (" + it.size + " bytes); pendentes=" + items.size()
+                    + (configured() ? "" : "; aguardando projeto Google")
+                    + (loggedIn(ctx) ? "" : "; aguardando login") + ".");
+        }
+        kick(ctx);
+    }
+
+    // ---------- Trabalhador de upload ----------
+    private static volatile boolean workerRunning = false;
+
+    public static void kick(final Context ctx) {
+        if (ctx == null) return;
+        startPresenceHeartbeat(ctx);
+        final Context app = ctx.getApplicationContext();
+        synchronized (DriveStorage.class) {
+            if (workerRunning) return;
+            workerRunning = true;
+        }
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try { workerLoop(app); }
+                catch (Exception e) {
+                    DiagLog.log("Drive: trabalhador parou: " + safe(e));
+                } finally {
+                    synchronized (DriveStorage.class) { workerRunning = false; }
+                }
+            }
+        }, "nvcat-drive").start();
+    }
+
+    private static void workerLoop(Context ctx) throws Exception {
+        while (true) {
+            Item head;
+            synchronized (QUEUE_LOCK) {
+                List<Item> items = readQueue(ctx);
+                if (items.isEmpty()) return;
+                head = items.get(0);
+            }
+            if (!configured() || !loggedIn(ctx)) {
+                DiagLog.log("Drive: fila aguardando "
+                        + (!configured() ? "projeto Google (client ID)"
+                                          : "login Google")
+                        + "; pendentes=" + pendingCount(ctx) + ".");
+                return;
+            }
+            long wait = head.nextTry - System.currentTimeMillis();
+            if (wait > 0) { Thread.sleep(Math.min(wait, 60000)); continue; }
+            if (!networkAllowed(ctx)) {
+                // Internet caiu ou so-Wi-Fi ligado em rede movel:
+                // espera e tenta de novo (a fila e persistente).
+                Thread.sleep(30000);
+                continue;
+            }
+            File file = new File(head.path);
+            if (!file.exists() || file.length() < 1024) {
+                DiagLog.log("Drive: segmento sumiu do disco, saindo da fila: "
+                        + head.path);
+                removeFromQueue(ctx, head.path);
+                continue;
+            }
+            try {
+                String fileId = uploadOne(ctx, head, file);
+                removeFromQueue(ctx, head.path);
+                // v1.12-teste: guarda o fileId p/ o index.json
+                // (manifesto da nuvem que o site le). Falha aqui
+                // nunca desfaz o upload nem trava a fila.
+                recordUploaded(ctx, head, file, fileId);
+                SharedPreferences p = prefs(ctx);
+                p.edit().putLong("uploaded_count", uploadedCount(ctx) + 1)
+                        .putLong("uploaded_bytes",
+                                uploadedBytes(ctx) + file.length())
+                        .putString("last_error", "").apply();
+                DiagLog.log("Drive: enviado " + file.getName()
+                        + " (" + file.length() + " bytes); pendentes="
+                        + pendingCount(ctx) + ". Copia local mantida "
+                        + "(teste nao apaga gravacao local).");
+                enforceCap(ctx);
+            } catch (Exception e) {
+                String msg = safe(e);
+                prefs(ctx).edit().putString("last_error", msg).apply();
+                long backoff = Math.min(15L * 60L * 1000L,
+                        30000L << Math.min(head.attempts, 5));
+                synchronized (QUEUE_LOCK) {
+                    List<Item> items = readQueue(ctx);
+                    for (Item it : items) {
+                        if (it.path.equals(head.path)) {
+                            it.attempts++;
+                            it.nextTry = System.currentTimeMillis() + backoff;
+                        }
+                    }
+                    writeQueue(ctx, items);
+                }
+                DiagLog.log("Drive: upload falhou (" + file.getName()
+                        + "): " + msg + "; nova tentativa em "
+                        + (backoff / 1000) + "s.");
+                Thread.sleep(Math.min(backoff, 60000));
+            }
+        }
+    }
+
+    private static void removeFromQueue(Context ctx, String path) {
+        synchronized (QUEUE_LOCK) {
+            List<Item> items = readQueue(ctx);
+            List<Item> keep = new ArrayList<Item>();
+            for (Item it : items) if (!it.path.equals(path)) keep.add(it);
+            writeQueue(ctx, keep);
+        }
+    }
+
+    private static boolean networkAllowed(Context ctx) {
+        try {
+            ConnectivityManager cm = (ConnectivityManager)
+                    ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return false;
+            if (Build.VERSION.SDK_INT >= 23) {
+                Network net = cm.getActiveNetwork();
+                if (net == null) return false;
+                NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+                if (caps == null
+                        || !caps.hasCapability(
+                                NetworkCapabilities.NET_CAPABILITY_INTERNET))
+                    return false;
+                if (wifiOnly(ctx)
+                        && !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                        && !caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
+                    return false;
+                return true;
+            }
+            android.net.NetworkInfo info = cm.getActiveNetworkInfo();
+            if (info == null || !info.isConnected()) return false;
+            if (wifiOnly(ctx)
+                    && info.getType() != ConnectivityManager.TYPE_WIFI
+                    && info.getType() != ConnectivityManager.TYPE_ETHERNET)
+                return false;
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    // ---------- Drive API v3 ----------
+    // Retorna o fileId criado no Drive (v1.12-teste, p/ o
+    // index.json); "" se a resposta final nao trouxer o id.
+    private static String uploadOne(Context ctx, Item item, File file)
+            throws Exception {
+        String token = accessToken(ctx);
+        if (token == null || token.isEmpty())
+            throw new Exception("sem token (login necessario)");
+        // Estrutura: NV-CAT/canalNN_nome/AAAA-MM-DD/segmento.mp4
+        String rel = PublicStorage.relativeDirFor(file);
+        String[] parts = rel.split("/");
+        String folderId = ensureFolder(ctx, token, "NV-CAT", null);
+        // rel = Download/Gravacoes NV-CAT/canalNN_nome/AAAA-MM-DD/segmentos
+        for (int i = 0; i < parts.length; i++) {
+            if (parts[i].startsWith("canal")) {
+                folderId = ensureFolder(ctx, token, parts[i], folderId);
+                if (i + 1 < parts.length)
+                    folderId = ensureFolder(ctx, token, parts[i + 1], folderId);
+                break;
+            }
+        }
+
+        JSONObject meta = new JSONObject();
+        meta.put("name", file.getName());
+        meta.put("mimeType", "video/mp4");
+        JSONArray parents = new JSONArray();
+        parents.put(folderId);
+        meta.put("parents", parents);
+
+        HttpURLConnection init = open(
+                "https://www.googleapis.com/upload/drive/v3/files"
+                        + "?uploadType=resumable");
+        init.setRequestMethod("POST");
+        init.setRequestProperty("Authorization", "Bearer " + token);
+        init.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+        init.setRequestProperty("X-Upload-Content-Type", "video/mp4");
+        init.setRequestProperty("X-Upload-Content-Length",
+                String.valueOf(file.length()));
+        init.setDoOutput(true);
+        OutputStream os = init.getOutputStream();
+        os.write(meta.toString().getBytes(UTF8));
+        os.close();
+        int code = init.getResponseCode();
+        String session = init.getHeaderField("Location");
+        drain(init);
+        if ((code != 200 && code != 201) || session == null)
+            throw new Exception("inicio do upload HTTP " + code);
+
+        // Envio em blocos de 8 MB (multiplo de 256 KB, como a
+        // API exige), retomavel pelo cabecalho Range do 308.
+        long offset = 0;
+        long total = file.length();
+        String fileId = "";
+        RandomAccessFile raf = new RandomAccessFile(file, "r");
+        try {
+            while (offset < total) {
+                int chunk = (int) Math.min(8L * 1024L * 1024L, total - offset);
+                byte[] buf = new byte[chunk];
+                raf.seek(offset);
+                raf.readFully(buf);
+                HttpURLConnection put = open(session);
+                put.setRequestMethod("PUT");
+                put.setRequestProperty("Content-Length", String.valueOf(chunk));
+                put.setRequestProperty("Content-Range",
+                        "bytes " + offset + "-" + (offset + chunk - 1)
+                                + "/" + total);
+                put.setDoOutput(true);
+                OutputStream po = put.getOutputStream();
+                po.write(buf);
+                po.close();
+                int pc = put.getResponseCode();
+                String range = put.getHeaderField("Range");
+                // Resposta final (200/201) traz o recurso criado
+                // com o fileId; 308/erro nao tem corpo util.
+                String respBody = "";
+                try {
+                    respBody = readAll(pc >= 400
+                            ? put.getErrorStream()
+                            : put.getInputStream());
+                } catch (Exception ignored) {}
+                if (pc == 200 || pc == 201) {
+                    try {
+                        fileId = new JSONObject(respBody)
+                                .optString("id", "");
+                    } catch (Exception ignored) {}
+                    offset = total;
+                    break;
+                }
+                if (pc == 308) {
+                    long next = offset + chunk;
+                    if (range != null && range.startsWith("bytes=0-")) {
+                        try {
+                            next = Long.parseLong(
+                                    range.substring(8).trim()) + 1;
+                        } catch (Exception ignored) {}
+                    }
+                    offset = next;
+                    continue;
+                }
+                throw new Exception("bloco do upload HTTP " + pc);
+            }
+        } finally {
+            raf.close();
+        }
+        if (fileId.isEmpty()) {
+            // Reserva: procura o arquivo recem-criado na pasta.
+            try {
+                fileId = findFileId(ctx, token, folderId, file.getName());
+            } catch (Exception ignored) {}
+        }
+        return fileId;
+    }
+
+    private static String findFileId(Context ctx, String token,
+                                     String parentId, String name)
+            throws Exception {
+        String q = "name='" + name.replace("'", "\\'")
+                + "' and trashed=false"
+                + (parentId == null ? ""
+                        : " and '" + parentId + "' in parents");
+        JSONObject list = getJson("https://www.googleapis.com/drive/v3/files"
+                + "?q=" + enc(q)
+                + "&fields=files(id,name,createdTime)"
+                + "&orderBy=createdTime desc&pageSize=5", token);
+        JSONArray files = list.optJSONArray("files");
+        if (files != null && files.length() > 0)
+            return files.getJSONObject(0).optString("id", "");
+        return "";
+    }
+
+    private static String ensureFolder(Context ctx, String token,
+                                       String name, String parentId)
+            throws Exception {
+        String cacheKey = "folder_" + (parentId == null ? "root" : parentId)
+                + "_" + name;
+        String cached = prefs(ctx).getString(cacheKey, "");
+        if (!cached.isEmpty()) return cached;
+        String q = "name='" + name.replace("'", "\\'")
+                + "' and mimeType='application/vnd.google-apps.folder'"
+                + " and trashed=false"
+                + (parentId == null ? "" : " and '" + parentId + "' in parents");
+        JSONObject list = getJson("https://www.googleapis.com/drive/v3/files"
+                + "?q=" + enc(q) + "&fields=files(id,name)&pageSize=5", token);
+        JSONArray files = list.optJSONArray("files");
+        if (files != null && files.length() > 0) {
+            String id = files.getJSONObject(0).optString("id", "");
+            if (!id.isEmpty()) {
+                prefs(ctx).edit().putString(cacheKey, id).apply();
+                return id;
+            }
+        }
+        JSONObject meta = new JSONObject();
+        meta.put("name", name);
+        meta.put("mimeType", "application/vnd.google-apps.folder");
+        if (parentId != null) {
+            JSONArray parents = new JSONArray();
+            parents.put(parentId);
+            meta.put("parents", parents);
+        }
+        JSONObject created = postJson(
+                "https://www.googleapis.com/drive/v3/files?fields=id",
+                meta.toString(), token);
+        String id = created.optString("id", "");
+        if (id.isEmpty()) throw new Exception("nao criei a pasta " + name);
+        prefs(ctx).edit().putString(cacheKey, id).apply();
+        return id;
+    }
+
+    // Teto de GB: soma o que o app ja subiu (escopo drive.file so
+    // ve os proprios arquivos) e apaga os mais antigos alem do teto.
+    private static void enforceCap(Context ctx) {
+        try {
+            String token = accessToken(ctx);
+            if (token == null || token.isEmpty()) return;
+            long cap = (long) capGb(ctx) * GB;
+            List<JSONObject> all = new ArrayList<JSONObject>();
+            String pageToken = null;
+            do {
+                String url = "https://www.googleapis.com/drive/v3/files"
+                        + "?q=" + enc("mimeType='video/mp4' and trashed=false")
+                        + "&fields=nextPageToken,files(id,name,size,createdTime)"
+                        + "&orderBy=createdTime&pageSize=1000"
+                        + (pageToken == null ? ""
+                                : "&pageToken=" + enc(pageToken));
+                JSONObject page = getJson(url, token);
+                JSONArray files = page.optJSONArray("files");
+                if (files != null)
+                    for (int i = 0; i < files.length(); i++)
+                        all.add(files.getJSONObject(i));
+                pageToken = page.optString("nextPageToken", null);
+            } while (pageToken != null && !pageToken.isEmpty());
+            Collections.sort(all, new Comparator<JSONObject>() {
+                @Override public int compare(JSONObject a, JSONObject b) {
+                    return a.optString("createdTime", "")
+                            .compareTo(b.optString("createdTime", ""));
+                }
+            });
+            long total = 0;
+            for (JSONObject f : all) total += parseLong(f.optString("size", "0"));
+            int deleted = 0;
+            List<String> deletedIds = new ArrayList<String>();
+            for (JSONObject f : all) {
+                if (total <= cap) break;
+                String id = f.optString("id", "");
+                long size = parseLong(f.optString("size", "0"));
+                if (id.isEmpty()) continue;
+                HttpURLConnection del = open(
+                        "https://www.googleapis.com/drive/v3/files/" + enc(id));
+                del.setRequestMethod("DELETE");
+                del.setRequestProperty("Authorization", "Bearer " + token);
+                int code = del.getResponseCode();
+                drain(del);
+                if (code == 200 || code == 204) {
+                    total -= size;
+                    deleted++;
+                    deletedIds.add(id);
+                }
+            }
+            // v1.12-teste: sai do index.json na mesma operacao.
+            if (!deletedIds.isEmpty()) removeFromTracking(ctx, deletedIds);
+            if (deleted > 0)
+                DiagLog.log("Drive: teto de " + capGb(ctx) + " GB: apaguei "
+                        + deleted + " segmento(s) antigo(s) da nuvem; "
+                        + "uso atual ~" + NvrService.formatBytes(total) + ".");
+        } catch (Exception e) {
+            DiagLog.log("Drive: conferir teto falhou: " + safe(e));
+        }
+    }
+
+    // ---------- HTTP/JSON minimos ----------
+    private static HttpURLConnection open(String url) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setConnectTimeout(20000);
+        c.setReadTimeout(120000);
+        return c;
+    }
+    private static String readAll(InputStream in) throws Exception {
+        if (in == null) return "";
+        ByteArrayOutputStreamHolder h = new ByteArrayOutputStreamHolder();
+        byte[] buf = new byte[8192];
+        int n;
+        while ((n = in.read(buf)) > 0) h.out.write(buf, 0, n);
+        in.close();
+        return new String(h.out.toByteArray(), UTF8);
+    }
+    private static class ByteArrayOutputStreamHolder {
+        final java.io.ByteArrayOutputStream out =
+                new java.io.ByteArrayOutputStream();
+    }
+    private static void drain(HttpURLConnection c) {
+        try { readAll(c.getInputStream()); }
+        catch (Exception e) {
+            try { readAll(c.getErrorStream()); } catch (Exception ignored) {}
+        }
+    }
+    private static JSONObject postForm(String url, String body)
+            throws Exception {
+        HttpURLConnection c = open(url);
+        c.setRequestMethod("POST");
+        c.setRequestProperty("Content-Type",
+                "application/x-www-form-urlencoded");
+        c.setDoOutput(true);
+        OutputStream os = c.getOutputStream();
+        os.write(body.getBytes(UTF8));
+        os.close();
+        int code = c.getResponseCode();
+        String resp = readAll(code >= 400 ? c.getErrorStream()
+                                          : c.getInputStream());
+        if (code >= 400) {
+            // So o codigo do erro do Google (ex.: invalid_client,
+            // redirect_uri_mismatch), nunca token/codigo de login.
+            String gerr = "";
+            try {
+                gerr = new JSONObject(resp).optString("error", "");
+            } catch (Exception ignored) {}
+            if (!gerr.matches("[a-z0-9_]{1,64}")) gerr = "";
+            throw new Exception("HTTP " + code + " no servico Google"
+                    + (gerr.isEmpty() ? "" : " (" + gerr + ")"));
+        }
+        return new JSONObject(resp);
+    }
+    private static JSONObject postJson(String url, String json, String token)
+            throws Exception {
+        HttpURLConnection c = open(url);
+        c.setRequestMethod("POST");
+        c.setRequestProperty("Authorization", "Bearer " + token);
+        c.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+        c.setDoOutput(true);
+        OutputStream os = c.getOutputStream();
+        os.write(json.getBytes(UTF8));
+        os.close();
+        int code = c.getResponseCode();
+        String resp = readAll(code >= 400 ? c.getErrorStream()
+                                          : c.getInputStream());
+        if (code >= 400) throw new Exception("Drive HTTP " + code);
+        return new JSONObject(resp);
+    }
+    private static JSONObject getJson(String url, String token)
+            throws Exception {
+        HttpURLConnection c = open(url);
+        c.setRequestProperty("Authorization", "Bearer " + token);
+        int code = c.getResponseCode();
+        String resp = readAll(code >= 400 ? c.getErrorStream()
+                                          : c.getInputStream());
+        if (code >= 400) throw new Exception("Drive HTTP " + code);
+        return new JSONObject(resp);
+    }
+    private static String enc(String s) {
+        try { return URLEncoder.encode(s, "UTF-8"); }
+        catch (Exception e) { return s; }
+    }
+    private static long parseLong(String s) {
+        try { return Long.parseLong(s.trim()); }
+        catch (Exception e) { return 0; }
+    }
+    // Erro sem vazar token/codigo: so tipo + mensagem curta.
+    private static String safe(Exception e) {
+        String m = e.getMessage();
+        if (m == null) m = "";
+        if (m.length() > 160) m = m.substring(0, 160);
+        return e.getClass().getSimpleName() + (m.isEmpty() ? "" : ": " + m);
+    }
+
+    // ---------- v1.12-teste: presenca + manifesto da nuvem ----------
+    // SOB DEMANDA (ajuste do Christian): o site principal (login
+    // Google) grava request-local.json {requestedAtEpochMs, nonce}
+    // na pasta NV-CAT do Drive quando a pessoa pede o site local.
+    // Este ciclo confere o pedido a cada ~60 s (so com Drive
+    // conectado + ativacao permitida nos Ajustes; falha = backoff
+    // ate 15 min, sem martelar bateria/rede nem tocar na fila).
+    // Pedido fresco (< 5 min) e nonce novo: liga o servidor
+    // local e publica presence.json {online, localUrl,
+    // expiresAtEpochMs, nonce ecoado}. Sem senha definida: nao
+    // liga e a presenca avisa needsPassword. O servidor desliga
+    // sozinho (30 min sem uso / teto 2 h) e ai sai um ultimo
+    // presence offline. Servidor desligado = sem heartbeat de
+    // presenca (cartao velho/offline e o estado normal).
+    // Quem le deve considerar online so com updatedAtEpochMs
+    // recente e expiresAtEpochMs no futuro.
+    //
+    // Manifesto da nuvem (index.json, mesma pasta): segmentos ja
+    // enviados com fileId/canal/inicio/fim/bytes/codec, p/ o site
+    // desenhar a timeline sem adivinhar nome nem data. A fila
+    // antiga nao guardava fileId: o rastreio vale da v1.12 em
+    // diante (segmento antigo na nuvem nao entra no manifesto).
+    private static final Object INDEX_LOCK = new Object();
+    private static final Object TICK_LOCK = new Object();
+    private static volatile boolean heartbeatRunning = false;
+    private static volatile boolean presenceForce = false;
+    private static volatile boolean lastPresenceOnline = false;
+    private static volatile String lastPresenceUrl = "";
+    private static volatile long lastPresenceAt = 0;
+    private static volatile long nextPresenceRetry = 0;
+    private static volatile String lastPresenceSignature = "";
+    private static volatile boolean presenceNeedsPassword = false;
+    private static volatile String presenceNonce = "";
+    private static volatile long nextRequestPollAt = 0;
+    private static volatile int requestPollFailures = 0;
+    private static volatile boolean indexDirty = false;
+    private static volatile long lastIndexAt = 0;
+    private static volatile long nextIndexRetry = 0;
+
+    public static void startPresenceHeartbeat(final Context ctx) {
+        if (ctx == null) return;
+        final Context app = ctx.getApplicationContext();
+        synchronized (DriveStorage.class) {
+            if (heartbeatRunning) return;
+            heartbeatRunning = true;
+        }
+        // Republicar o manifesto rastreado uma vez por abertura
+        // (cobre falha de upload do index numa sessao anterior).
+        try {
+            File tracked = trackingFile(app);
+            if (tracked.exists() && tracked.length() > 0)
+                indexDirty = true;
+        } catch (Exception ignored) {}
+        Thread t = new Thread(new Runnable() {
+            @Override public void run() {
+                while (true) {
+                    try { presenceTick(app); }
+                    catch (Exception e) {
+                        DiagLog.log("Presenca: ciclo falhou: " + safe(e));
+                    }
+                    try { Thread.sleep(30000); }
+                    catch (InterruptedException e) { return; }
+                }
+            }
+        }, "nvcat-presenca");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    // Pede um ciclo agora (ligar/desligar o site local, login,
+    // segmento enviado). O ciclo respeita os intervalos minimos.
+    public static void schedulePresence(final Context ctx, boolean force) {
+        if (ctx == null) return;
+        if (force) presenceForce = true;
+        startPresenceHeartbeat(ctx);
+        final Context app = ctx.getApplicationContext();
+        Thread t = new Thread(new Runnable() {
+            @Override public void run() {
+                try { presenceTick(app); }
+                catch (Exception e) {
+                    DiagLog.log("Presenca: ciclo falhou: " + safe(e));
+                }
+            }
+        }, "nvcat-presenca-agora");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private static void presenceTick(Context ctx) {
+        synchronized (TICK_LOCK) {
+            if (!loggedIn(ctx)) {
+                presenceForce = false;
+                return;
+            }
+            long now = System.currentTimeMillis();
+            // 1) Pedido do site (pode ligar o servidor) e
+            //    expiracao da janela (pode desligar).
+            pollLocalRequest(ctx, now);
+            LocalSiteServer.checkExpiry(ctx);
+            if (LocalSiteServer.hasPassword(ctx))
+                presenceNeedsPassword = false;
+            // 2) Presenca: heartbeat so com servidor ligado; ao
+            //    desligar, um ultimo offline; needsPassword sai
+            //    uma vez por mudanca de estado.
+            String url = LocalSiteServer.localUrl(ctx);
+            boolean serverOn = LocalSiteServer.running()
+                    && !url.isEmpty();
+            if (!serverOn) url = "";
+            String nonce = serverOn
+                    ? LocalSiteServer.activatedNonce() : presenceNonce;
+            String signature = serverOn + "|" + url + "|" + nonce
+                    + "|" + presenceNeedsPassword + "|"
+                    + LocalSiteServer.mode() + "|"
+                    + LocalSiteServer.expiresAtMs();
+            boolean wantPresence =
+                    (serverOn && (!signature.equals(
+                                    lastPresenceSignature)
+                            || now - lastPresenceAt
+                                    >= 5L * 60L * 1000L))
+                    || (!serverOn && lastPresenceOnline)
+                    || (presenceNeedsPassword
+                            && !signature.equals(lastPresenceSignature))
+                    || (presenceForce && (serverOn
+                            || lastPresenceOnline
+                            || presenceNeedsPassword
+                            || !signature.equals(
+                                    lastPresenceSignature)));
+            if (wantPresence && now >= nextPresenceRetry) {
+                try {
+                    upsertJson(ctx, "presence.json",
+                            presenceJson(ctx, serverOn, url, nonce)
+                                    .toString());
+                    lastPresenceOnline = serverOn;
+                    lastPresenceUrl = url;
+                    lastPresenceAt = now;
+                    lastPresenceSignature = signature;
+                    presenceForce = false;
+                    DiagLog.log("Presenca: presence.json atualizado ("
+                            + (serverOn ? "online " + url
+                                    : presenceNeedsPassword
+                                            ? "offline, falta senha"
+                                            : "offline")
+                            + ").");
+                } catch (Exception e) {
+                    presenceForce = false;
+                    nextPresenceRetry = now + 5L * 60L * 1000L;
+                    DiagLog.log("Presenca: nao atualizei presence.json: "
+                            + safe(e) + "; tento de novo em ~5 min.");
+                }
+            } else if (presenceForce && !wantPresence) {
+                // Desligado e nada mudou: nao republica presenca.
+                presenceForce = false;
+            }
+            // 3) Manifesto da nuvem (independente do site local).
+            if (indexDirty && now >= nextIndexRetry
+                    && now - lastIndexAt >= 60000) {
+                try {
+                    upsertJson(ctx, "index.json",
+                            indexJson(ctx).toString());
+                    indexDirty = false;
+                    lastIndexAt = now;
+                    DiagLog.log("Presenca: index.json atualizado ("
+                            + readTracking(ctx).size()
+                            + " segmento(s) na nuvem).");
+                } catch (Exception e) {
+                    nextIndexRetry = now + 5L * 60L * 1000L;
+                    DiagLog.log("Presenca: nao atualizei index.json: "
+                            + safe(e) + "; tento de novo em ~5 min.");
+                }
+            }
+        }
+    }
+
+    // Confere request-local.json no Drive (no maximo 1x/min;
+    // falha empurra com backoff 2/4/8... ate 15 min). So com
+    // ativacao permitida nos Ajustes. Sem segredo no log.
+    private static void pollLocalRequest(Context ctx, long now) {
+        if (!LocalSiteServer.remoteEnabled(ctx)) return;
+        if (now < nextRequestPollAt) return;
+        nextRequestPollAt = now + 60000L;
+        try {
+            String token = accessToken(ctx);
+            if (token == null || token.isEmpty())
+                throw new Exception("sem token (login necessario)");
+            String folderId = ensureFolder(ctx, token, "NV-CAT", null);
+            String id = prefs(ctx).getString("request_file_id", "");
+            String body = null;
+            if (!id.isEmpty()) {
+                body = downloadText(token, id);
+                if (body == null) {
+                    prefs(ctx).edit().remove("request_file_id").apply();
+                    id = "";
+                }
+            }
+            if (id.isEmpty()) {
+                id = findFileId(ctx, token, folderId,
+                        "request-local.json");
+                if (id.isEmpty()) {
+                    requestPollFailures = 0;
+                    return; // site nunca pediu: estado normal
+                }
+                prefs(ctx).edit().putString("request_file_id", id)
+                        .apply();
+                body = downloadText(token, id);
+                if (body == null) {
+                    requestPollFailures = 0;
+                    return;
+                }
+            }
+            requestPollFailures = 0;
+            JSONObject req = new JSONObject(body);
+            long requestedAt = req.optLong("requestedAtEpochMs",
+                    req.optLong("requestedAt", 0));
+            String nonce = req.optString("nonce", "");
+            if (nonce.isEmpty() || requestedAt <= 0) return;
+            String seen = prefs(ctx).getString(
+                    "local_site_seen_nonce", "");
+            if (nonce.equals(seen)) return;
+            // Marca como visto ja: pedido velho ou sem senha nao
+            // fica re-disparando a cada minuto.
+            prefs(ctx).edit()
+                    .putString("local_site_seen_nonce", nonce).apply();
+            boolean fresh = requestedAt > now - 5L * 60L * 1000L
+                    && requestedAt < now + 2L * 60L * 1000L;
+            if (!fresh) {
+                DiagLog.log("Site local: pedido do site ignorado "
+                        + "(velho demais).");
+                return;
+            }
+            presenceNonce = nonce;
+            if (!LocalSiteServer.hasPassword(ctx)) {
+                presenceNeedsPassword = true;
+                // Guarda o pendente p/ ativar ao criar a senha.
+                LocalSiteServer.activateRemote(ctx, nonce);
+                DiagLog.log("Site local: pedido do site recebido, "
+                        + "mas falta definir a senha nos Ajustes.");
+                return;
+            }
+            presenceNeedsPassword = false;
+            if (LocalSiteServer.activateRemote(ctx, nonce))
+                presenceForce = true;
+        } catch (Exception e) {
+            requestPollFailures++;
+            long delay = Math.min(15L * 60L * 1000L,
+                    60000L << Math.min(requestPollFailures, 4));
+            nextRequestPollAt = now + delay;
+            DiagLog.log("Site local: conferir pedido no Drive "
+                    + "falhou: " + safe(e) + "; proxima em ~"
+                    + (delay / 1000) + "s.");
+        }
+    }
+
+    // Baixa um arquivo pequeno do Drive; null em 404 (sumiu).
+    private static String downloadText(String token, String id)
+            throws Exception {
+        HttpURLConnection c = open(
+                "https://www.googleapis.com/drive/v3/files/"
+                        + enc(id) + "?alt=media");
+        c.setConnectTimeout(10000);
+        c.setReadTimeout(15000);
+        c.setRequestProperty("Authorization", "Bearer " + token);
+        int code = c.getResponseCode();
+        if (code == 404) {
+            drain(c);
+            return null;
+        }
+        String resp = readAll(code >= 400 ? c.getErrorStream()
+                                          : c.getInputStream());
+        if (code >= 400) throw new Exception("Drive HTTP " + code);
+        return resp;
+    }
+
+    private static JSONArray channelsJson(Context ctx) throws Exception {
+        JSONArray arr = new JSONArray();
+        SharedPreferences p = appPrefs(ctx);
+        for (int ch = 0; ch < 10; ch++) {
+            if (!p.getBoolean("ch" + ch + "_configured", false)) continue;
+            JSONObject c = new JSONObject();
+            c.put("canal", ch + 1);
+            c.put("nome", p.getString("cam_ch" + ch + "_nome",
+                    "Câmera " + (ch + 1)));
+            arr.put(c);
+        }
+        return arr;
+    }
+
+    private static JSONObject presenceJson(Context ctx, boolean online,
+                                           String url, String nonce)
+            throws Exception {
+        JSONObject o = new JSONObject();
+        o.put("versao", 1);
+        o.put("aparelho", Build.MODEL);
+        o.put("appVersion", LocalSiteServer.appVersion(ctx));
+        o.put("localUrl", url);
+        o.put("ip", online ? LocalSiteServer.ip(ctx) : "");
+        o.put("port", LocalSiteServer.PORT);
+        o.put("online", online);
+        o.put("mode", online ? LocalSiteServer.mode() : "off");
+        o.put("expiresAtEpochMs",
+                online ? LocalSiteServer.expiresAtMs() : 0);
+        o.put("nonce", nonce == null ? "" : nonce);
+        o.put("needsPassword", !online && presenceNeedsPassword);
+        o.put("remoteActivationEnabled",
+                LocalSiteServer.remoteEnabled(ctx));
+        o.put("updatedAtEpochMs", System.currentTimeMillis());
+        o.put("timezone", TimeZone.getDefault().getID());
+        o.put("channels", channelsJson(ctx));
+        return o;
+    }
+
+    // Cria ou atualiza um JSON pequeno na pasta NV-CAT do Drive
+    // (escopo drive.file: so enxerga o que o app criou).
+    private static void upsertJson(Context ctx, String name, String json)
+            throws Exception {
+        String token = accessToken(ctx);
+        if (token == null || token.isEmpty())
+            throw new Exception("sem token (login necessario)");
+        String folderId = ensureFolder(ctx, token, "NV-CAT", null);
+        String cacheKey = "jsonfile_" + name;
+        String id = prefs(ctx).getString(cacheKey, "");
+        if (!id.isEmpty()) {
+            int code = patchJsonFile(token, id, json);
+            if (code == 200) return;
+            if (code == 404) {
+                prefs(ctx).edit().remove(cacheKey).apply();
+                id = "";
+            } else {
+                throw new Exception("atualizar " + name + " HTTP " + code);
+            }
+        }
+        id = findFileId(ctx, token, folderId, name);
+        if (id.isEmpty()) {
+            JSONObject meta = new JSONObject();
+            meta.put("name", name);
+            meta.put("mimeType", "application/json");
+            JSONArray parents = new JSONArray();
+            parents.put(folderId);
+            meta.put("parents", parents);
+            JSONObject created = postJson(
+                    "https://www.googleapis.com/drive/v3/files?fields=id",
+                    meta.toString(), token);
+            id = created.optString("id", "");
+            if (id.isEmpty())
+                throw new Exception("nao criei " + name + " no Drive");
+        }
+        prefs(ctx).edit().putString(cacheKey, id).apply();
+        int code = patchJsonFile(token, id, json);
+        if (code != 200)
+            throw new Exception("gravar " + name + " HTTP " + code);
+    }
+
+    private static int patchJsonFile(String token, String id, String json)
+            throws Exception {
+        String url = "https://www.googleapis.com/upload/drive/v3/files/"
+                + enc(id) + "?uploadType=media";
+        try {
+            return patchJsonFileMethod(token, url, json, "PATCH", false);
+        } catch (java.net.ProtocolException e) {
+            // Reserva p/ pilha HTTP que recusa PATCH direto.
+            return patchJsonFileMethod(token, url, json, "POST", true);
+        }
+    }
+
+    private static int patchJsonFileMethod(String token, String url,
+                                           String json, String method,
+                                           boolean override)
+            throws Exception {
+        HttpURLConnection c = open(url);
+        c.setRequestMethod(method);
+        if (override)
+            c.setRequestProperty("X-HTTP-Method-Override", "PATCH");
+        c.setRequestProperty("Authorization", "Bearer " + token);
+        c.setRequestProperty("Content-Type",
+                "application/json; charset=UTF-8");
+        c.setDoOutput(true);
+        OutputStream os = c.getOutputStream();
+        os.write(json.getBytes(UTF8));
+        os.close();
+        int code = c.getResponseCode();
+        drain(c);
+        return code;
+    }
+
+    // ---------- rastreio p/ index.json ----------
+    static class Tracked {
+        String fileId; int channel; String camName;
+        long startMs; long endMs; long bytes; String codec; String name;
+    }
+
+    private static File trackingFile(Context ctx) {
+        return new File(ctx.getFilesDir(), "drive-index.tsv");
+    }
+
+    private static List<Tracked> readTracking(Context ctx) {
+        List<Tracked> out = new ArrayList<Tracked>();
+        File f = trackingFile(ctx);
+        if (!f.exists()) return out;
+        try {
+            BufferedReader r = new BufferedReader(new InputStreamReader(
+                    new FileInputStream(f), UTF8));
+            String line;
+            while ((line = r.readLine()) != null) {
+                String[] p = line.split("\t", -1);
+                if (p.length < 8) continue;
+                Tracked t = new Tracked();
+                t.fileId = p[0];
+                t.channel = (int) parseLong(p[1]);
+                t.camName = p[2];
+                t.startMs = parseLong(p[3]);
+                t.endMs = parseLong(p[4]);
+                t.bytes = parseLong(p[5]);
+                t.codec = p[6];
+                t.name = p[7];
+                if (!t.fileId.isEmpty()) out.add(t);
+            }
+            r.close();
+        } catch (Exception e) {
+            DiagLog.log("Drive: leitura do rastreio falhou: " + safe(e));
+        }
+        return out;
+    }
+
+    private static void writeTracking(Context ctx, List<Tracked> items) {
+        Collections.sort(items, new Comparator<Tracked>() {
+            @Override public int compare(Tracked a, Tracked b) {
+                return Long.compare(a.startMs, b.startMs);
+            }
+        });
+        // Teto do manifesto: ficam os 5000 mais recentes.
+        while (items.size() > 5000) items.remove(0);
+        File f = trackingFile(ctx);
+        File tmp = new File(f.getParentFile(), f.getName() + ".tmp");
+        try {
+            FileOutputStream out = new FileOutputStream(tmp);
+            for (Tracked t : items) {
+                String line = t.fileId + "\t" + t.channel + "\t"
+                        + clean(t.camName) + "\t" + t.startMs + "\t"
+                        + t.endMs + "\t" + t.bytes + "\t" + clean(t.codec)
+                        + "\t" + clean(t.name) + "\n";
+                out.write(line.getBytes(UTF8));
+            }
+            out.close();
+            if (!tmp.renameTo(f)) {
+                FileOutputStream direct = new FileOutputStream(f);
+                FileInputStream in = new FileInputStream(tmp);
+                byte[] buf = new byte[8192]; int n;
+                while ((n = in.read(buf)) > 0) direct.write(buf, 0, n);
+                in.close(); direct.close(); tmp.delete();
+            }
+        } catch (Exception e) {
+            DiagLog.log("Drive: escrita do rastreio falhou: " + safe(e));
+        }
+    }
+
+    private static String clean(String s) {
+        return s == null ? "" : s.replace("\t", " ").replace("\n", " ");
+    }
+
+    private static void recordUploaded(Context ctx, Item item, File file,
+                                       String fileId) {
+        try {
+            if (fileId == null || fileId.isEmpty()) {
+                DiagLog.log("Drive: upload sem fileId na resposta; "
+                        + "segmento fora do index.json (upload ok).");
+                return;
+            }
+            Tracked t = new Tracked();
+            t.fileId = fileId;
+            t.channel = item.channel;
+            t.camName = item.camName;
+            long modified = file.lastModified();
+            t.startMs = StorageProtocol.segmentStartMs(file, modified);
+            t.endMs = StorageProtocol.segmentEndMs(t.startMs, modified, 0);
+            t.bytes = file.length();
+            t.codec = StorageProtocol.sniffCodec(file);
+            t.name = file.getName();
+            synchronized (INDEX_LOCK) {
+                List<Tracked> items = readTracking(ctx);
+                List<Tracked> keep = new ArrayList<Tracked>();
+                for (Tracked old : items)
+                    if (!old.fileId.equals(t.fileId)) keep.add(old);
+                keep.add(t);
+                writeTracking(ctx, keep);
+            }
+            indexDirty = true;
+            schedulePresence(ctx, false);
+        } catch (Exception e) {
+            DiagLog.log("Drive: rastrear segmento falhou: " + safe(e));
+        }
+    }
+
+    private static void removeFromTracking(Context ctx,
+                                           List<String> fileIds) {
+        try {
+            synchronized (INDEX_LOCK) {
+                List<Tracked> items = readTracking(ctx);
+                List<Tracked> keep = new ArrayList<Tracked>();
+                for (Tracked t : items)
+                    if (!fileIds.contains(t.fileId)) keep.add(t);
+                if (keep.size() != items.size())
+                    writeTracking(ctx, keep);
+            }
+            indexDirty = true;
+            schedulePresence(ctx, false);
+        } catch (Exception e) {
+            DiagLog.log("Drive: limpar rastreio falhou: " + safe(e));
+        }
+    }
+
+    private static JSONObject indexJson(Context ctx) throws Exception {
+        List<Tracked> items;
+        synchronized (INDEX_LOCK) { items = readTracking(ctx); }
+        JSONObject o = new JSONObject();
+        o.put("versao", 1);
+        o.put("aparelho", Build.MODEL);
+        o.put("appVersion", LocalSiteServer.appVersion(ctx));
+        o.put("fuso", TimeZone.getDefault().getID());
+        o.put("timezone", TimeZone.getDefault().getID());
+        o.put("atualizadoEmEpochMs", System.currentTimeMillis());
+        o.put("updatedAtEpochMs", System.currentTimeMillis());
+        o.put("canais", channelsJson(ctx));
+        JSONArray segs = new JSONArray();
+        for (Tracked t : items) {
+            JSONObject s = new JSONObject();
+            s.put("canal", t.channel + 1);
+            s.put("channel", t.channel + 1);
+            s.put("nome", t.camName);
+            s.put("inicioEpochMs", t.startMs);
+            s.put("startEpochMs", t.startMs);
+            s.put("fimEpochMs", t.endMs);
+            s.put("endEpochMs", t.endMs);
+            s.put("duracaoMs", t.endMs - t.startMs);
+            s.put("fileId", t.fileId);
+            s.put("bytes", t.bytes);
+            s.put("codec", t.codec);
+            segs.put(s);
+        }
+        o.put("segmentos", segs);
+        return o;
+    }
+}

@@ -1,5 +1,9 @@
 package com.christian.nvcat;
 
+import android.media.AudioAttributes;
+import android.media.AudioFormat;
+import android.media.AudioManager;
+import android.media.AudioTrack;
 import android.media.MediaCodec;
 import android.media.MediaExtractor;
 import android.content.Context;
@@ -106,6 +110,185 @@ public class SegmentPlayer {
         });
     }
 
+    // v0.85: reproducao da trilha de audio AAC sincronizada com a
+    // posicao do video (positionUs). Pausa/velocidade != 1 silenciam;
+    // busca reposiciona. Falha de audio nunca derruba o video.
+    private Thread audioThread;
+    private void startAudio(final java.util.List<Fmp4.Sample> samples,
+                            final byte[] data, final int rate,
+                            final int channels, final byte[] asc) {
+        if (samples == null || samples.isEmpty() || rate <= 0) return;
+        if (audioThread != null) return;
+        audioThread = new Thread(new Runnable() {
+            @Override public void run() {
+                MediaCodec dec = null;
+                AudioTrack track = null;
+                try {
+                    DiagLog.log("Playback audio: AAC " + rate + "Hz x"
+                            + channels + " amostras=" + samples.size());
+                    MediaFormat fmt = MediaFormat.createAudioFormat(
+                            MediaFormat.MIMETYPE_AUDIO_AAC, rate, channels);
+                    if (asc != null)
+                        fmt.setByteBuffer("csd-0", ByteBuffer.wrap(asc));
+                    dec = MediaCodec.createDecoderByType(
+                            MediaFormat.MIMETYPE_AUDIO_AAC);
+                    dec.configure(fmt, null, null, 0);
+                    dec.start();
+                    int chMask = channels > 1
+                            ? AudioFormat.CHANNEL_OUT_STEREO
+                            : AudioFormat.CHANNEL_OUT_MONO;
+                    int minBuf = AudioTrack.getMinBufferSize(rate, chMask,
+                            AudioFormat.ENCODING_PCM_16BIT);
+                    track = new AudioTrack(
+                            new AudioAttributes.Builder()
+                                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                    .build(),
+                            new AudioFormat.Builder()
+                                    .setSampleRate(rate)
+                                    .setChannelMask(chMask)
+                                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                    .build(),
+                            Math.max(minBuf, rate),
+                            AudioTrack.MODE_STREAM,
+                            AudioManager.AUDIO_SESSION_ID_GENERATE);
+                    track.play();
+                    MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+                    int idx = 0;
+                    long lastPos = -1;
+                    while (!stopFlag) {
+                        long pos = positionUs;
+                        // Busca detectada: posicao saltou para tras ou
+                        // muito alem da amostra atual.
+                        if (lastPos >= 0 && (pos < lastPos - 500000
+                                || (idx < samples.size()
+                                        && samples.get(idx).ptsUs > pos + 3000000))) {
+                            idx = 0;
+                            while (idx < samples.size()
+                                    && samples.get(idx).ptsUs < pos) idx++;
+                            try { dec.flush(); } catch (Exception ignored) {}
+                            try { track.pause(); track.flush(); track.play(); }
+                            catch (Exception ignored) {}
+                        }
+                        lastPos = pos;
+                        if (paused || speed != 1f || seekToUs >= 0) {
+                            sleepQuiet(40);
+                            continue;
+                        }
+                        boolean fed = false;
+                        if (idx < samples.size()
+                                && samples.get(idx).ptsUs <= pos + 300000) {
+                            Fmp4.Sample sm = samples.get(idx);
+                            int inIdx = dec.dequeueInputBuffer(5000);
+                            if (inIdx >= 0) {
+                                ByteBuffer buf = dec.getInputBuffer(inIdx);
+                                buf.clear();
+                                buf.put(data, sm.offset,
+                                        Math.min(sm.size, buf.remaining()));
+                                dec.queueInputBuffer(inIdx, 0,
+                                        Math.min(sm.size, buf.capacity()),
+                                        sm.ptsUs, 0);
+                                idx++;
+                                fed = true;
+                            }
+                        }
+                        boolean drained = false;
+                        while (true) {
+                            int oidx = dec.dequeueOutputBuffer(info, 0);
+                            if (oidx < 0) break;
+                            drained = true;
+                            if (info.size > 0 && !paused && speed == 1f) {
+                                ByteBuffer buf = dec.getOutputBuffer(oidx);
+                                byte[] pcm = new byte[info.size];
+                                buf.position(info.offset);
+                                buf.get(pcm);
+                                track.write(pcm, 0, pcm.length,
+                                        AudioTrack.WRITE_NON_BLOCKING);
+                            }
+                            dec.releaseOutputBuffer(oidx, false);
+                        }
+                        if (!fed && !drained) sleepQuiet(15);
+                        if (idx >= samples.size() && !playing
+                                && pos > samples.get(samples.size() - 1).ptsUs)
+                            break;
+                    }
+                } catch (Exception e) {
+                    DiagLog.log("Playback audio falhou (video continua): " + e);
+                } finally {
+                    try { if (track != null) { track.stop(); track.release(); } }
+                    catch (Exception ignored) {}
+                    try { if (dec != null) { dec.stop(); dec.release(); } }
+                    catch (Exception ignored) {}
+                }
+            }
+        }, "nvcat-audio-player");
+        audioThread.start();
+    }
+
+    // Extrai as amostras de audio de um MP4 comum (trecho marcado)
+    // para a mesma reproducao sincronizada.
+    private void startAudioFromExtractor() {
+        new Thread(new Runnable() {
+            @Override public void run() {
+                MediaExtractor ex = null;
+                try {
+                    ex = new MediaExtractor();
+                    if (uri != null && ctx != null && !file.canRead())
+                        ex.setDataSource(ctx, uri, null);
+                    else ex.setDataSource(file.getAbsolutePath());
+                    int track = -1;
+                    MediaFormat fmt = null;
+                    for (int i = 0; i < ex.getTrackCount(); i++) {
+                        MediaFormat f = ex.getTrackFormat(i);
+                        String mime = f.getString(MediaFormat.KEY_MIME);
+                        if (mime != null && mime.startsWith("audio/")) {
+                            track = i; fmt = f; break;
+                        }
+                    }
+                    if (track < 0 || fmt == null) return;
+                    ex.selectTrack(track);
+                    int rate = fmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)
+                            ? fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE) : 0;
+                    int channels = fmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)
+                            ? fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT) : 1;
+                    byte[] asc = null;
+                    if (fmt.containsKey("csd-0")) {
+                        ByteBuffer bb = fmt.getByteBuffer("csd-0");
+                        if (bb != null) {
+                            asc = new byte[bb.remaining()];
+                            bb.get(asc);
+                        }
+                    }
+                    java.util.List<Fmp4.Sample> samples =
+                            new java.util.ArrayList<Fmp4.Sample>();
+                    ByteArrayOutputStream all = new ByteArrayOutputStream();
+                    ByteBuffer buf = ByteBuffer.allocate(65536);
+                    while (true) {
+                        buf.clear();
+                        int n = ex.readSampleData(buf, 0);
+                        if (n < 0) break;
+                        Fmp4.Sample sm = new Fmp4.Sample();
+                        sm.offset = all.size();
+                        sm.size = n;
+                        sm.ptsUs = ex.getSampleTime();
+                        sm.key = true;
+                        byte[] raw = new byte[n];
+                        buf.get(raw);
+                        all.write(raw);
+                        samples.add(sm);
+                        ex.advance();
+                    }
+                    startAudio(samples, all.toByteArray(), rate, channels, asc);
+                } catch (Exception e) {
+                    DiagLog.log("Playback audio (extractor) falhou: " + e);
+                } finally {
+                    try { if (ex != null) ex.release(); }
+                    catch (Exception ignored) {}
+                }
+            }
+        }, "nvcat-audio-extract").start();
+    }
+
     private void runLoop() {
         // v0.26: fragmentado toca pelo leitor proprio (amostras dos
         // moof/mdat inteiros; cauda interrompida ignorada). Nao
@@ -174,6 +357,7 @@ public class SegmentPlayer {
             codec.configure(fmt, surface, null, 0);
             codec.start();
             playing = true;
+            startAudioFromExtractor();
             // v0.43: overlay ate o primeiro quadro decodificado.
             postPreparing(true);
             final long[] prepSince = {System.currentTimeMillis()};
@@ -505,6 +689,8 @@ public class SegmentPlayer {
             codec.configure(fmt, surface, null, 0);
             codec.start();
             playing = true;
+            startAudio(info.audioSamples, data, info.audioRate,
+                    info.audioChannels, info.audioAsc);
             ui.post(new Runnable() {
                 @Override public void run() {
                     listener.onPrepared(durationUs / 1000, w, h);

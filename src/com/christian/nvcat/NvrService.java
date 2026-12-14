@@ -41,6 +41,10 @@ public class NvrService extends Service {
     public static final String MODE_INTERNAL = "internal";
     public static final String MODE_VOLUME = "volume";
     public static final String MODE_ALL = "all";
+    // v1.04-teste: Google Drive (nuvem). Grava temporario no
+    // interno e cada segmento fechado entra na fila de upload
+    // (DriveStorage); copia local mantida nesta versao de teste.
+    public static final String MODE_DRIVE = "drive";
 
     public static class Volume {
         public String label;
@@ -154,6 +158,10 @@ public class NvrService extends Service {
         return mode;
     }
 
+    public static boolean driveMode(Context ctx) {
+        return MODE_DRIVE.equals(storageMode(ctx));
+    }
+
     public static boolean publicMode(Context ctx) {
         return MODE_PUBLIC.equals(storageMode(ctx)) && PublicStorage.supported();
     }
@@ -164,7 +172,7 @@ public class NvrService extends Service {
         Volume internal = volumes.isEmpty() ? null : volumes.get(0);
         // Publico: area temporaria de gravacao e o interno; o
         // segmento fechado e publicado em Download/Gravações NV-CAT.
-        if (MODE_PUBLIC.equals(mode)) return internal;
+        if (MODE_PUBLIC.equals(mode) || MODE_DRIVE.equals(mode)) return internal;
         if (MODE_ALL.equals(mode)) {
             Volume best = internal;
             for (Volume v : volumes) {
@@ -194,6 +202,8 @@ public class NvrService extends Service {
         String mode = storageMode(ctx);
         if (MODE_PUBLIC.equals(mode))
             return "Pasta pública Download/Gravações NV-CAT (fácil de achar)";
+        if (MODE_DRIVE.equals(mode))
+            return "Google Drive (nuvem)";
         if (MODE_ALL.equals(mode)) {
             Volume v = selectedVolume(ctx);
             return "Todos os armazenamentos"
@@ -224,12 +234,17 @@ public class NvrService extends Service {
         try {
             File dir = v.recordingsDir();
             if (!dir.exists() && !dir.mkdirs()) return false;
-            File probe = new File(dir, ".nvcat-write-test");
+            File probe = new File(dir, ".nvcat-write-test-" + System.currentTimeMillis());
             FileOutputStream out = new FileOutputStream(probe);
             out.write(1);
             out.close();
-            return probe.delete() || !probe.exists();
+            boolean ok = probe.delete() || !probe.exists();
+            DiagLog.log("Armazenamento: teste de escrita em " + dir
+                    + (ok ? " OK." : " escreveu mas nao apagou o temporario."));
+            return ok;
         } catch (Exception e) {
+            DiagLog.log("Armazenamento: teste de escrita falhou em "
+                    + v.recordingsDir() + ": " + e);
             return false;
         }
     }
@@ -269,7 +284,19 @@ public class NvrService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         MemProfile.init(this);
-        startForeground(1, buildNotification());
+        // Target 34+ obriga declarar o tipo do servico em primeiro
+        // plano. O tipo honesto pra um NVR local e specialUse
+        // (ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE =
+        // 1073741824; literal porque a plataforma de compilacao
+        // antiga nao conhece a constante). Builds com target < 34
+        // (oficial atual) nao declaram o tipo no manifesto, entao
+        // so passamos o tipo quando o proprio target e 34+.
+        if (Build.VERSION.SDK_INT >= 34
+                && getApplicationInfo().targetSdkVersion >= 34) {
+            startForeground(1, buildNotification(), 1073741824);
+        } else {
+            startForeground(1, buildNotification());
+        }
         try {
             PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "nvcat:nvr");
@@ -288,6 +315,10 @@ public class NvrService extends Service {
             CamRecorder.start(this, ch, name, ip, user, pass, path, base.getAbsolutePath());
             started++;
         }
+        // v1.12-teste: com o servico vivo, o site local e a
+        // presenca continuam mesmo com a tela do app fechada.
+        LocalSiteServer.sync(this);
+        DriveStorage.startPresenceHeartbeat(this);
         DiagLog.log("NvrService onStartCommand: " + started
                 + " canal(is) com gravacao ligada.");
         if (started == 0) {

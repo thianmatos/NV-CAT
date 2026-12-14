@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.christian.nvcat"
-    android:versionCode="54"
-    android:versionName="0.54">
-    <uses-sdk android:minSdkVersion="23" android:targetSdkVersion="28" />
+    android:versionCode="112"
+    android:versionName="1.12">
+    <uses-sdk android:minSdkVersion="23" android:targetSdkVersion="34" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.VIBRATE" />
@@ -12,6 +12,7 @@
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
@@ -34,8 +35,23 @@
                 <category android:name="android.intent.category.LAUNCHER" />
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
             </intent-filter>
+            <!-- v1.07+: retorno do login Google (OAuth PKCE),
+                 esquema reverso do client ID iOS OFICIAL
+                 (bundle com.christian.nvcat), caminho
+                 /oauth2redirect. A variante teste troca pelo
+                 esquema dela no build-teste.sh; o codigo
+                 (DriveStorage.clientId) escolhe o client pelo
+                 pacote (.teste = teste, senao oficial). -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="com.googleusercontent.apps.355967520448-sfevb6vnnlch4rscgpanobfdnunt0g98" android:path="/oauth2redirect" />
+            </intent-filter>
         </activity>
-        <service android:name=".NvrService" android:exported="false" />
+        <service android:name=".NvrService" android:exported="false" android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Continuous recording of local IP cameras (local NVR) started by the user" />
+        </service>
         <provider android:name=".UpdateFileProvider"
             android:authorities="com.christian.nvcat.updatefiles"
             android:exported="true" android:grantUriPermissions="true" />
