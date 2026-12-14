@@ -207,9 +207,6 @@ public class MainActivity extends Activity {
     private TextView tvLiveHint;
     private boolean fullscreenLandscape = true;
     private boolean controlPanelVisible = true;
-    // v0.85: estado assumido da luz LED por canal (ONVIF nao
-    // garante leitura; o botao reflete o ultimo comando aceito).
-    private final boolean[] ledOn = new boolean[10];
     private Runnable ptzRenew;
     private Runnable autoHidePanel;
     private Runnable scheduleAutoHidePanel;
@@ -2804,9 +2801,10 @@ public class MainActivity extends Activity {
     }
 
     // v0.85: a linha do Zoom (que nao funcionava nas cameras)
-    // vira dois botoes REDONDOS: audio (mudo) de um lado, luz LED
-    // da camera do outro. Cinza = desligado (cor do Girar), azul
-    // = ligado (cor do Foto). Foto/Girar intocados.
+    // virou botoes REDONDOS. v1.15: o botao de Luz foi removido
+    // (nenhum comando local acende o LED dessas cameras; ordem
+    // do Christian 14/12/2026) e o Audio fica sozinho no centro
+    // da linha. Cinza = mutado, azul = ligado.
     private LinearLayout zoomRowFs(final int ch, int textColor, int btnColor) {
         final boolean land = fsLandscape() && !isTv();
         LinearLayout row = new LinearLayout(this);
@@ -2868,74 +2866,6 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         audioCol.setLayoutParams(acp);
 
-        // --- Luz LED ---
-        LinearLayout ledCol = new LinearLayout(this);
-        ledCol.setOrientation(LinearLayout.VERTICAL);
-        ledCol.setGravity(Gravity.CENTER_HORIZONTAL);
-        final Button ledBtn = circleButton("", offColor, offText, size);
-        ledBtn.setPadding(0, 0, 0, 0);
-        ledBtn.setMinWidth(0); ledBtn.setMinimumWidth(0);
-        ledBtn.setMinHeight(0); ledBtn.setMinimumHeight(0);
-        final Runnable paintLed = new Runnable() {
-            @Override public void run() {
-                boolean on = ledOn[ch];
-                ledBtn.setBackground(pillBg(on ? onColor : offColor));
-                setBtnIconCenter(ledBtn, on ? R.drawable.ic_bulb
-                        : R.drawable.ic_bulb_off,
-                        on ? Color.WHITE : offText);
-                ((IconButton) ledBtn).iconSizeDp = 24;
-                ledBtn.setContentDescription(on
-                        ? "Luz LED ligada. Toque para desligar"
-                        : "Luz LED desligada. Toque para ligar");
-            }
-        };
-        paintLed.run();
-        actionButton(ledBtn, offColor, offText, new Runnable() {
-            @Override public void run() {
-                final boolean target = !ledOn[ch];
-                ledBtn.setEnabled(false);
-                toast(target ? "Procurando o comando de luz..."
-                        : "Desligando a luz LED...");
-                Onvif.setLight(chIp(ch), chOnvifPort(ch), chUser(ch),
-                        chPass(ch), target, new Onvif.LightCallback() {
-                            @Override public void onResult(
-                                    final boolean ok, final String detail) {
-                                handler.post(new Runnable() {
-                                    @Override public void run() {
-                                        ledBtn.setEnabled(true);
-                                        if (ok) {
-                                            ledOn[ch] = target;
-                                            paintLed.run();
-                                            toast(target
-                                                    ? "Luz LED ligada"
-                                                    : "Luz LED desligada");
-                                        } else {
-                                            // v0.86: sem confirmacao o
-                                            // estado nao muda (honesto).
-                                            paintLed.run();
-                                            toast("A camera nao confirmou "
-                                                    + "o comando de luz. "
-                                                    + "Veja o Diagnostico.");
-                                        }
-                                    }
-                                });
-                            }
-                        });
-            }
-        });
-        ledCol.addView(ledBtn);
-        TextView ledLabel = text("Luz", 12, land
-                ? Color.rgb(23, 32, 48) : fg(), false);
-        ledLabel.setGravity(Gravity.CENTER);
-        ledCol.addView(ledLabel);
-        LinearLayout.LayoutParams lcp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        lcp.rightMargin = dp(28);
-        ledCol.setLayoutParams(lcp);
-        // Ordem confirmada pelo Christian: Luz a esquerda,
-        // Audio a direita.
-        row.addView(ledCol);
         row.addView(audioCol);
         return row;
     }

@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 # Build OFICIAL: pacote com.christian.nvcat, nome NV-CAT.
+# v1.15 oficial (14/12/2026): remove o botao de Luz (nenhum
+# comando local acende o LED dessas cameras) e centraliza o
+# botao de Audio na linha. Codigo da sonda de luz removido.
 # v1.14 oficial (14/12/2026): corrige EADDRINUSE ao sortear a
 # porta UDP (nunca bind em porta especifica; sorteia outra
 # efemera ate cair uma par). Sem mudar identidade/autenticacao.
@@ -27,10 +30,10 @@ BT="$HOME/workspace/android-build/sdk-manual/build-tools/android-14"
 AJAR="$HOME/workspace/android-build/sdk-manual/platforms/android-34/android.jar"
 APP="$HOME/workspace/android-build/nv-cat"
 OUT="$APP/build"
-APK="$HOME/workspace/your_files/NV-CAT v1.14.apk"
-# Falha alto se o manifesto oficial nao for o da v1.14.
-for esperado in 'package="com.christian.nvcat"' 'android:versionCode="114"' \
-    'android:versionName="1.14"' 'android:label="NV-CAT"' \
+APK="$HOME/workspace/your_files/NV-CAT v1.15.apk"
+# Falha alto se o manifesto oficial nao for o da v1.15.
+for esperado in 'package="com.christian.nvcat"' 'android:versionCode="115"' \
+    'android:versionName="1.15"' 'android:label="NV-CAT"' \
     'android:minSdkVersion="23"' 'android:targetSdkVersion="34"' \
     'android.permission.FOREGROUND_SERVICE_SPECIAL_USE' \
     'android:foregroundServiceType="specialUse"' \
