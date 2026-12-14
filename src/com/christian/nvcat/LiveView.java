@@ -39,6 +39,8 @@ public class LiveView extends TextureView implements CamRecorder.FrameListener {
         if (lastDecodedAt > 0
                 && System.currentTimeMillis() - lastDecodedAt < 3000)
             return "ao vivo";
+        if (legacyCamera && framesOut == 0 && framesIn > 0)
+            return "aquecendo c\u00e2mera antiga\u2026";
         return state;
     }
     private int width = 1280, height = 720;
@@ -72,6 +74,28 @@ public class LiveView extends TextureView implements CamRecorder.FrameListener {
     // camera 4 principal H.264 1280x720): alimenta do quadro 0,
     // sem descartar ~38 quadros esperando um IDR que nao vem.
     private volatile boolean intraRefreshKnown = false;
+    // v0.54 LEGADO ao vivo isolado: canal marcado "camera antiga"
+    // no Editar (ou perfil aprendido sem IDR). So este canal muda:
+    // alimenta desde o quadro 0, injeta SPS/PPS no primeiro quadro,
+    // aquecimento longo sem resetar o decoder a cada 5s (reset
+    // zerava o intra-refresh e a imagem nunca nascia) e status
+    // honesto de aquecimento. Cameras 1-3 intocadas.
+    private volatile boolean legacyCamera = false;
+    private volatile boolean legacyNeedConfig = true;
+    private volatile long legacyFeedStartAt = 0;
+    public void setLegacyCamera(boolean legacy) {
+        legacyCamera = legacy;
+        if (legacy) {
+            intraRefreshKnown = true;
+            recoveryFeed = true;
+            sawKeyFrame = true;
+            legacyNeedConfig = true;
+            if (framesOut == 0) state = "aquecendo c\u00e2mera antiga\u2026";
+            DiagLog.log("Player LEGADO: canal antigo sem quadro-chave; "
+                    + "alimentando o decoder desde o primeiro quadro.");
+        }
+    }
+    public boolean isLegacyCamera() { return legacyCamera; }
     private volatile long codecFeedStartAt = 0;
     private volatile int codecGeneration = 0;
 
@@ -176,6 +200,7 @@ public class LiveView extends TextureView implements CamRecorder.FrameListener {
         boolean wasComplete = configured && cfg.complete(hevc);
         hevc = hevcIn;
         if (noIdrKnown && !hevcIn && !intraRefreshKnown) {
+            legacyCamera = true;
             intraRefreshKnown = true;
             recoveryFeed = true;
             sawKeyFrame = true;
@@ -215,7 +240,9 @@ public class LiveView extends TextureView implements CamRecorder.FrameListener {
         // recria. Recriar zerava o progresso do intra-refresh da
         // camera 4 (imagem so apos 8s no log 13/12 12:20).
         configured = true;
-        state = framesOut > 0 ? "ao vivo" : "decodificando\u2026";
+        state = framesOut > 0 ? "ao vivo"
+                : legacyCamera ? "aquecendo c\u00e2mera antiga\u2026"
+                : "decodificando\u2026";
         applyTransform();
         maybeStartCodec();
         flushPendingKey();
@@ -245,11 +272,17 @@ public class LiveView extends TextureView implements CamRecorder.FrameListener {
         if (!cfg.complete(hevc)) {
             if (keyFrame) pendingKey = new Queued(frame, true, ptsUs);
             else framesDroppedPreKey++;
-            state = "decodificando\u2026";
+            state = legacyCamera
+                    ? "aguardando configura\u00e7\u00e3o da c\u00e2mera antiga\u2026"
+                    : "decodificando\u2026";
+            if (legacyCamera && framesDroppedPreKey % 150 == 1)
+                DiagLog.log("Player LEGADO aguardando SPS/PPS completos ("
+                        + cfg.describe() + ", descartados="
+                        + framesDroppedPreKey + ").");
             return;
         }
         if (!sawKeyFrame && !keyFrame) {
-            if (intraRefreshKnown && !hevc && cfg.complete(false)) {
+            if ((legacyCamera || intraRefreshKnown) && !hevc && cfg.complete(false)) {
                 recoveryFeed = true;
                 sawKeyFrame = true;
                 keyFrame = true;
@@ -273,6 +306,16 @@ public class LiveView extends TextureView implements CamRecorder.FrameListener {
             }
         }
         if (keyFrame) sawKeyFrame = true;
+        if (legacyCamera && !hevc && legacyNeedConfig) {
+            // Primeiro quadro legado entra como chave: withConfig
+            // injeta SPS/PPS (SDP) na frente dele.
+            keyFrame = true;
+            legacyNeedConfig = false;
+            if (legacyFeedStartAt == 0)
+                legacyFeedStartAt = System.currentTimeMillis();
+            DiagLog.log("Player LEGADO primeiro quadro alimentado com "
+                    + "SPS/PPS injetados; aquecendo intra-refresh.");
+        }
         maybeStartCodec();
         flushPendingKey();
         Queued q = new Queued(frame, keyFrame, ptsUs);
@@ -340,11 +383,13 @@ public class LiveView extends TextureView implements CamRecorder.FrameListener {
                 // imagem. v0.28: repete a cada ~4s (antes tentava
                 // uma vez so e desistia, grade preta para sempre
                 // ao voltar para a aba). So com superficie viva.
+                long warmupMs = legacyCamera ? 20000 : 5000;
+                long resetGapMs = legacyCamera ? 15000 : 5000;
                 if (surface != null && framesOut == 0 && framesIn > 30
                         && (sawKeyFrame || recoveryFeed)
                         && codecFeedStartAt > 0
-                        && System.currentTimeMillis() - codecFeedStartAt > 5000
-                        && System.currentTimeMillis() - lastResetAt > 5000) {
+                        && System.currentTimeMillis() - codecFeedStartAt > warmupMs
+                        && System.currentTimeMillis() - lastResetAt > resetGapMs) {
                     codecResetTried = true;
                     lastResetAt = System.currentTimeMillis();
                     resetCount++;
@@ -357,6 +402,7 @@ public class LiveView extends TextureView implements CamRecorder.FrameListener {
                         // Intra-refresh: continua alimentando sem
                         // IDR apos o reset, nao volta a descartar.
                         sawKeyFrame = intraRefreshKnown || recoveryFeed;
+                        if (legacyCamera) legacyNeedConfig = true;
                         queue.clear();
                         pendingKey = null;
                         maybeStartCodec();
@@ -437,12 +483,14 @@ public class LiveView extends TextureView implements CamRecorder.FrameListener {
     // saiu da grade antes do fallback disparar).
     public boolean stuckWithoutImage() {
         return cfg.complete(hevc) && framesIn > 30 && framesOut == 0 && firstFrameAt > 0
-                && System.currentTimeMillis() - firstFrameAt > 4000;
+                && System.currentTimeMillis() - firstFrameAt
+                        > (legacyCamera ? 20000 : 4000);
     }
 
     // Quadros chegando mas nenhum quadro-chave ainda: hora de pedir
     // sincronizacao ONVIF a camera.
     public boolean noKeyStuck(long ms) {
+        if (legacyCamera) return false;
         return framesIn > 20 && !sawKeyFrame && framesOut == 0
                 && firstFrameAt > 0
                 && System.currentTimeMillis() - firstFrameAt > ms;

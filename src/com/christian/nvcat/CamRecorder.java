@@ -343,6 +343,17 @@ public class CamRecorder {
         }).start();
     }
 
+    // v0.54: interruptor manual legado do canal (Editar).
+    static boolean manualLegacy(Session session) {
+        try {
+            return session.appContext != null
+                    && session.appContext.getSharedPreferences(
+                            "nvcat", Context.MODE_PRIVATE)
+                            .getBoolean("ch" + session.channel
+                                    + "_legacy", false);
+        } catch (Exception e) { return false; }
+    }
+
     public interface FrameListener {
         void onConfig(boolean hevc, byte[] vps, byte[] sps, byte[] pps,
                       int width, int height, boolean noIdrKnown);
@@ -466,7 +477,8 @@ public class CamRecorder {
         if (liveSession) {
             listener.onConfig(session.cfgHevc, session.cfgVps,
                     session.cfgSps, session.cfgPps, session.cfgW,
-                    session.cfgH, session.cfgNoIdr);
+                    session.cfgH, session.cfgNoIdr
+                            || (!session.cfgHevc && manualLegacy(session)));
             return;
         }
         CachedConfig c = cachedConfig(session, ip, stream);
@@ -476,7 +488,7 @@ public class CamRecorder {
                     + (c.noIdr ? " sem IDR conhecido (intra-refresh)" : "")
                     + " -- decoder nasce certo, sem esperar o SDP.");
             listener.onConfig(c.hevc, c.vps, c.sps, c.pps, c.w, c.h,
-                    c.noIdr);
+                    c.noIdr || (!c.hevc && manualLegacy(session)));
         }
     }
 
@@ -2477,11 +2489,19 @@ public class CamRecorder {
         session.cfgStreamPath = path;
         CachedConfig known = cachedConfig(session, ip, path);
         session.cfgNoIdr = known != null && known.noIdr && !hevc;
+        // v0.54 LEGADO ao vivo: manual (Editar) OU aprendido sem
+        // IDR. So este canal; cameras 1-3 nao mudam.
+        boolean legacyLive = !hevc
+                && (session.cfgNoIdr || manualLegacy(session));
+        if (legacyLive) log(session, "LEGADO ao vivo: camera antiga "
+                + "sem quadro-chave (manual=" + manualLegacy(session)
+                + ", aprendido=" + session.cfgNoIdr + "); quadros "
+                + "alimentam o decoder desde o primeiro, sem esperar IDR.");
         cacheConfig(session, ip, path, hevc, vps, sps, pps,
                 wh[0], wh[1], session.cfgNoIdr ? Boolean.TRUE : null);
         FrameListener listener0 = LISTENERS[session.channel];
         if (listener0 != null) listener0.onConfig(hevc, vps, sps, pps,
-                wh[0], wh[1], session.cfgNoIdr);
+                wh[0], wh[1], legacyLive);
 
         Fmp4.Writer muxer = null;
         long segmentStart = 0;
@@ -2519,7 +2539,7 @@ public class CamRecorder {
         // UDP na TV passa por jitter/reorder buffer.
         int expectedSeq = -1;
         long lostPackets = 0, droppedFrames = 0;
-        boolean waitKeyTv = tvBox && hevc;
+        boolean waitKeyTv = tvBox && hevc && !legacyLive;
         boolean frameCorrupt = false;
         long lastSyncTv = 0;
         java.util.TreeMap<Long, byte[]> jitter = new java.util.TreeMap<>();
@@ -2667,6 +2687,7 @@ public class CamRecorder {
                         + (tvBox ? "  transporte=" + (useTcp ? "TCP" : "UDP")
                                 + " perdidos=" + lostPackets
                                 + " quadrosDescartados=" + droppedFrames : "")
+                        + (legacyLive ? "  LEGADO" : "")
                         + "  tipos: " + nalTypes
                         + "  vps/sps/pps: " + (vps != null) + "/" + (sps != null) + "/" + (pps != null));
             }
@@ -2709,7 +2730,7 @@ public class CamRecorder {
                         wh[0], wh[1], null);
                 FrameListener l0 = LISTENERS[session.channel];
                 if (l0 != null) l0.onConfig(hevc, vps, sps, pps,
-                        wh[0], wh[1], session.cfgNoIdr);
+                        wh[0], wh[1], legacyLive);
             }
 
             if (hevc && nalType == 48) { // AP (aggregation)
@@ -2790,6 +2811,25 @@ public class CamRecorder {
             if (tvBox && frameCorrupt) {
                 frameCorrupt = false;
                 droppedFrames++;
+                if (legacyLive || (!hevc && keyCount == 0)) {
+                    if (!legacyLive) {
+                        legacyLive = true;
+                        session.cfgNoIdr = true;
+                        log(session, "LEGADO auto-detectado no quadro "
+                                + "incompleto (H.264, chave=0); sem "
+                                + "esperar IDR daqui em diante.");
+                    }
+                    // v0.54: legado descarta SO este quadro e segue
+                    // alimentando (intra-refresh recupera). Antes,
+                    // waitKeyTv ligava esperando um IDR que nunca
+                    // vem e descartava TODOS os quadros seguintes,
+                    // inclusive antes de aprender o perfil sem IDR.
+                    if (droppedFrames % 30 == 1)
+                        log(session, "LEGADO quadro incompleto "
+                                + "descartado (" + droppedFrames
+                                + "); seguindo sem esperar IDR.");
+                    continue;
+                }
                 if (hevc || !session.cfgNoIdr) waitKeyTv = true;
                 long nowSync = System.currentTimeMillis();
                 if (nowSync - lastSyncTv > 3000) {
@@ -2801,7 +2841,7 @@ public class CamRecorder {
                 }
                 continue;
             }
-            if (tvBox && waitKeyTv && !keyFrame) {
+            if (tvBox && waitKeyTv && !keyFrame && !legacyLive) {
                 droppedFrames++;
                 continue;
             }
@@ -2826,6 +2866,7 @@ public class CamRecorder {
                     && keyCount == 0 && frameCount >= 30
                     && System.currentTimeMillis() - streamStart > 2000) {
                 session.cfgNoIdr = true;
+                legacyLive = true;
                 log(session, "Perfil " + path + " sem IDR ha 2s ("
                         + frameCount + " quadros, chave=0): marcado "
                         + "intra-refresh conhecido no cache.");

@@ -2337,7 +2337,8 @@ public class MainActivity extends Activity {
             final boolean overCap = isTv()
                     && gridIndex > MemProfile.gridDecoders();
             final LiveView player = overCap ? null
-                    : startPlayer(ch, gridMain && !MemProfile.low());
+                    : startPlayer(ch, (gridMain || chLegacy(ch))
+                            && !MemProfile.low());
             // v0.35: vigia da grade a cada 500ms (antes: checagem
             // unica aos 9s; o Christian saia antes e nunca caia).
             // ~1,5s sem quadro-chave: pede sincronizacao ONVIF.
@@ -2452,6 +2453,9 @@ public class MainActivity extends Activity {
 
     private LiveView startPlayer(int ch, boolean mainStream) {
         LiveView player = new LiveView(this);
+        // v0.54: legado manual vale tambem no ao vivo (grade e
+        // tela cheia), nao so na reproducao/gravacao.
+        if (chLegacy(ch)) player.setLegacyCamera(true);
         activePlayers.add(player);
         // v0.41: listener amarrado ao perfil pedido -- recebe a
         // config em cache DESSE perfil (ex. principal 1280x720
