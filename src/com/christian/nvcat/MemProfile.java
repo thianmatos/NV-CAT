@@ -3,7 +3,7 @@ package com.christian.nvcat;
 import android.app.ActivityManager;
 import android.content.Context;
 
-// TV v0.8: perfil de memoria para TV boxes com pouca RAM.
+// Perfil de memoria p/ TV boxes e celulares com pouca RAM.
 // Faixas concretas (tetos aplicados em grade/filas/jitter):
 //  BAIXA  (isLowRamDevice, RAM total <=1,5 GB ou memoryClass
 //          <=96 MB): grade max 4 decoders substream, fila de
@@ -32,10 +32,10 @@ public final class MemProfile {
             long totalMb = mi.totalMem / (1024 * 1024);
             int memClass = am.getMemoryClass();
             boolean lowRam = am.isLowRamDevice();
-            // Celular mantem comportamento atual; tetos valem TV.
-            boolean tv = ctx.getPackageName().endsWith(".tv");
-            if (!tv) tier = HIGH;
-            else if (lowRam || totalMb <= 1536 || memClass <= 96) tier = LOW;
+            // v1.16: celular fraco tambem entra nas faixas (antes
+            // so TV; um A01 de 1,8GB caia em ALTA). Aparelho forte
+            // continua ALTA, sem mudanca.
+            if (lowRam || totalMb <= 1536 || memClass <= 96) tier = LOW;
             else if (totalMb <= 2560 || memClass <= 160) tier = MID;
             else tier = HIGH;
             describe = "faixa=" + tierName() + " ramTotal=" + totalMb

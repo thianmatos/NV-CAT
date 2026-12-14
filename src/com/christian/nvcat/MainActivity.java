@@ -9505,13 +9505,36 @@ public class MainActivity extends Activity {
             }
         });
         logBox.addView(copy, matchWrap(10));
-        Button share = oneLine(pillButton("Compartilhar registro", softBlue(), fg()), 14);
+        Button share = oneLine(pillButton("Compartilhar registro (.txt)", softBlue(), fg()), 14);
         share.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                Intent i = new Intent(Intent.ACTION_SEND);
-                i.setType("text/plain");
-                i.putExtra(Intent.EXTRA_TEXT, DiagLog.all());
-                startActivity(Intent.createChooser(i, "Compartilhar registro NV-CAT"));
+                // Arquivo .txt: o registro inteiro como texto no
+                // EXTRA_TEXT estoura o limite do Android e nada abre.
+                try {
+                    String all = DiagLog.all();
+                    for (int ch : configuredChannels())
+                        all += "\n--- canal " + (ch + 1) + " ---\n" + CamRecorder.log(ch);
+                    java.io.File dir = new java.io.File(getCacheDir(), "logs");
+                    if (!dir.exists()) dir.mkdirs();
+                    String nome = "NV-CAT-registro-"
+                            + new java.text.SimpleDateFormat("yyyyMMdd-HHmmss",
+                                    java.util.Locale.US).format(new java.util.Date())
+                            + ".txt";
+                    java.io.File f = new java.io.File(dir, nome);
+                    java.io.FileOutputStream fos = new java.io.FileOutputStream(f);
+                    fos.write(all.getBytes("UTF-8"));
+                    fos.close();
+                    Uri uri = Uri.parse("content://com.christian.nvcat.updatefiles/" + nome);
+                    Intent i = new Intent(Intent.ACTION_SEND);
+                    i.setType("text/plain");
+                    i.putExtra(Intent.EXTRA_STREAM, uri);
+                    i.putExtra(Intent.EXTRA_SUBJECT, "Registro NV-CAT");
+                    i.putExtra(Intent.EXTRA_TEXT, "Registro do NV-CAT em anexo (" + nome + ").");
+                    i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    startActivity(Intent.createChooser(i, "Compartilhar registro NV-CAT"));
+                } catch (Exception e) {
+                    toast("Nao foi possivel compartilhar o registro: " + e.getMessage());
+                }
             }
         });
         logBox.addView(share, matchWrap(10));

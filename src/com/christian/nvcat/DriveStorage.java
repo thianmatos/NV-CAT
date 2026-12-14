@@ -567,27 +567,37 @@ public final class DriveStorage {
         if ((code != 200 && code != 201) || session == null)
             throw new Exception("inicio do upload HTTP " + code);
 
-        // Envio em blocos de 8 MB (multiplo de 256 KB, como a
-        // API exige), retomavel pelo cabecalho Range do 308.
+        // Envio em blocos retomaveis (multiplo de 256 KB, como a
+        // API exige), em streaming: nunca carrega o bloco inteiro
+        // na memoria (v1.16, celular fraco). Bloco de 1 MB em
+        // aparelho fraco, 4 MB nos demais.
+        MemProfile.init(ctx);
+        long blocoMax = MemProfile.tier() == MemProfile.HIGH
+                ? 4L * 1024L * 1024L : 1L * 1024L * 1024L;
         long offset = 0;
         long total = file.length();
         String fileId = "";
         RandomAccessFile raf = new RandomAccessFile(file, "r");
+        byte[] buf = new byte[64 * 1024];
         try {
             while (offset < total) {
-                int chunk = (int) Math.min(8L * 1024L * 1024L, total - offset);
-                byte[] buf = new byte[chunk];
+                int chunk = (int) Math.min(blocoMax, total - offset);
                 raf.seek(offset);
-                raf.readFully(buf);
                 HttpURLConnection put = open(session);
                 put.setRequestMethod("PUT");
-                put.setRequestProperty("Content-Length", String.valueOf(chunk));
                 put.setRequestProperty("Content-Range",
                         "bytes " + offset + "-" + (offset + chunk - 1)
                                 + "/" + total);
                 put.setDoOutput(true);
+                put.setFixedLengthStreamingMode(chunk);
                 OutputStream po = put.getOutputStream();
-                po.write(buf);
+                int restante = chunk;
+                while (restante > 0) {
+                    int n = raf.read(buf, 0, Math.min(buf.length, restante));
+                    if (n < 0) break;
+                    po.write(buf, 0, n);
+                    restante -= n;
+                }
                 po.close();
                 int pc = put.getResponseCode();
                 String range = put.getHeaderField("Range");
@@ -689,7 +699,14 @@ public final class DriveStorage {
 
     // Teto de GB: soma o que o app ja subiu (escopo drive.file so
     // ve os proprios arquivos) e apaga os mais antigos alem do teto.
+    private static volatile long lastCapCheckMs = 0;
     private static void enforceCap(Context ctx) {
+        // v1.16: no maximo 1x a cada 30 min. Antes listava todos
+        // os mp4 do Drive depois de cada segmento (crescia sem
+        // parar e pesava justamente no celular fraco).
+        long agora = System.currentTimeMillis();
+        if (agora - lastCapCheckMs < 30L * 60L * 1000L) return;
+        lastCapCheckMs = agora;
         try {
             String token = accessToken(ctx);
             if (token == null || token.isEmpty()) return;
