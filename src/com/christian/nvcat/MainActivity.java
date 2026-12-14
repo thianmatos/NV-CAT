@@ -9531,6 +9531,10 @@ public class MainActivity extends Activity {
                     i.putExtra(Intent.EXTRA_SUBJECT, "Registro NV-CAT");
                     i.putExtra(Intent.EXTRA_TEXT, "Registro do NV-CAT em anexo (" + nome + ").");
                     i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    // v1.17: sem ClipData a permissao de leitura nao
+                    // propaga p/ o app destino em varios Androids e
+                    // o anexo chega inacessivel.
+                    i.setClipData(ClipData.newRawUri("Registro NV-CAT", uri));
                     startActivity(Intent.createChooser(i, "Compartilhar registro NV-CAT"));
                 } catch (Exception e) {
                     toast("Nao foi possivel compartilhar o registro: " + e.getMessage());
