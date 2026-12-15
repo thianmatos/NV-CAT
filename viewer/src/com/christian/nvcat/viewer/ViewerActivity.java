@@ -180,7 +180,7 @@ public class ViewerActivity extends Activity {
     private View homeStatusDot;
     private TextView homeStatusText, homeStatusSub;
     private TextView homeUltimasSub, homeArmazenamentoLabel;
-    private Button homeVerBtn, homeVerUltBtn;
+    private Button homeVerUltBtn;
     // Estado da sincronizacao p/ o botao "Ver gravacoes"
     // da Home (pedido do Christian, 15/12): 0 sincronizando
     // (vermelho, travado), 1 sincronizado (verde, transitorio),
@@ -1088,25 +1088,6 @@ public class ViewerActivity extends Activity {
         login.setMinHeight(dp(56));
         main.addView(login, matchWrap(0));
 
-        // Botao grande ver gravacoes
-        Button ver = pill("Ver gravações", STEEL_BLUE, Color.WHITE);
-        homeVerBtn = ver;
-        ver.setTextSize(18);
-        ver.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
-        ver.setMinHeight(dp(64));
-        ver.setBackground(round(STEEL_BLUE, 28));
-        Drawable vid = getResources().getDrawable(
-                R.drawable.ic_video).mutate();
-        vid.setBounds(0, 0, dp(26), dp(26));
-        ver.setCompoundDrawables(vid, null, null, null);
-        ver.setCompoundDrawablePadding(dp(10));
-        ver.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                if (estadoSyncHome == 2) mostrarAba(1);
-            }
-        });
-        page.addView(ver, matchWrap(14));
-
         // Ultimas gravacoes
         LinearLayout ult = homeCard(page);
         LinearLayout ultRow = new LinearLayout(this);
@@ -1133,8 +1114,8 @@ public class ViewerActivity extends Activity {
         homeUltimasSub = text("Carregando...", 14, MUTED, false);
         homeUltimasSub.setPadding(0, dp(4), 0, dp(12));
         ultCol.addView(homeUltimasSub);
-        Button verUlt = pill("\u25b6  Ver gravações",
-                SOFT_BLUE, INK);
+        Button verUlt = pill("\u25b6  Últimas Gravações",
+                STEEL_BLUE, Color.WHITE);
         homeVerUltBtn = verUlt;
         verUlt.setMinHeight(dp(52));
         verUlt.setOnClickListener(new View.OnClickListener() {
@@ -1429,7 +1410,7 @@ public class ViewerActivity extends Activity {
         pintarBotoesVerGravacoes();
         atualizarHome();
         // Verde "Sincronizado" por um instante, depois o
-        // azul clicavel "Ver gravações" de sempre.
+        // azul clicavel "Últimas Gravações".
         ui.postDelayed(new Runnable() {
             @Override public void run() {
                 if (gen == syncGeracao && estadoSyncHome == 1) {
@@ -1442,14 +1423,12 @@ public class ViewerActivity extends Activity {
     }
 
     private void pintarBotoesVerGravacoes() {
-        pintarBotaoVerGravacoes(homeVerBtn, true);
-        pintarBotaoVerGravacoes(homeVerUltBtn, false);
+        pintarBotaoVerGravacoes(homeVerUltBtn);
     }
 
-    private void pintarBotaoVerGravacoes(Button b,
-                                         boolean principal) {
+    private void pintarBotaoVerGravacoes(Button b) {
         if (b == null) return;
-        int raio = principal ? 28 : 24;
+        int raio = 24;
         if (estadoSyncHome == 0) {
             b.setText("Sincronizando");
             b.setTextColor(Color.WHITE);
@@ -1469,18 +1448,12 @@ public class ViewerActivity extends Activity {
             b.setBackground(round(Color.rgb(198, 40, 40), raio));
             b.setEnabled(false);
             b.setContentDescription("Não sincronizado");
-        } else if (principal) {
-            b.setText("Ver gravações");
+        } else {
+            b.setText("\u25b6  Últimas Gravações");
             b.setTextColor(Color.WHITE);
             b.setBackground(round(STEEL_BLUE, raio));
             b.setEnabled(true);
-            b.setContentDescription("Ver gravações");
-        } else {
-            b.setText("\u25b6  Ver gravações");
-            b.setTextColor(INK);
-            b.setBackground(round(SOFT_BLUE, raio));
-            b.setEnabled(true);
-            b.setContentDescription("Ver gravações");
+            b.setContentDescription("Últimas Gravações");
         }
         b.setAlpha(1f);
     }
