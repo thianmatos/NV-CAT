@@ -38,12 +38,12 @@ Um aparelho grava, todos os outros assistem. Tutorial completo e sem jargão, pa
 
 1. No aparelho servidor, ligue o armazenamento em nuvem (**Google Drive**) em **Ajustes**, entrando com a sua conta Google, e ligue a gravação. As gravações sobem para a pasta **NV-CAT** do seu Drive.
 2. Para convidar: **Ajustes → Convidar família**, digite o **e-mail Google** da pessoa e toque em **Convidar**.
-3. Toque em **Compartilhar código de convite** e envie o texto (começa com `NVCAT1.`) para a pessoa pelo WhatsApp.
+3. Toque em **Compartilhar código de convite**: o Android abre a janela de compartilhar com o texto pronto (explicação + código `NVCAT1....`). Escolha o WhatsApp e a conversa da pessoa e envie — não precisa digitar nada.
 
 **Convidado (só uma vez):**
 
 1. Instale o **NV-CAT Viewer** desta página e confira que o app **Google Drive** está instalado e logado com a **conta convidada**.
-2. Abra o Viewer, toque em **Entrar com Google** com a conta convidada e em **Aceitar convite**, colando o código recebido.
+2. Abra o Viewer, toque em **Entrar com Google** com a conta convidada. Na conversa do WhatsApp, copie o código da mensagem (segurar o dedo → **Copiar**; copiar a mensagem inteira também funciona), volte ao Viewer, toque em **Aceitar convite**, cole no campo (segurar o dedo → **Colar**) e confirme. Ninguém digita o código na mão: quem grava compartilha o texto pronto, quem assiste copia e cola.
 3. Toque em **Escolher pasta da família** → **Google Drive** → **Compartilhados comigo** → pasta **NV-CAT** → **Usar esta pasta**. A pasta só é escolhida uma vez; gravações novas entram em **Atualizar gravações**.
 4. Abra a aba **Gravações**: escolha canal e dia, toque na linha do tempo (faixas azuis), use zoom 24h/6h/1h/10min, tela cheia, **Foto** e **Gravar trecho**/**Salvar trecho** (ficam na **Galeria**).
 
