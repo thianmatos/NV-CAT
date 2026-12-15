@@ -9481,6 +9481,11 @@ public class MainActivity extends Activity {
                 + "\nEnviados: " + DriveStorage.uploadedCount(this)
                 + " (" + NvrService.formatBytes(
                         DriveStorage.uploadedBytes(this)) + ")";
+        int sharePend = DriveStorage.sharePendingCount(this);
+        status += "\nCompartilhamento família: "
+                + (sharePend == 0 ? "em dia"
+                        : sharePend + " permissão(ões) pendente(s) "
+                                + "(segmentos novos têm prioridade)");
         String err = DriveStorage.lastError(this);
         if (!err.isEmpty()) status += "\nÚltimo erro: " + err;
         if (!DriveStorage.configured())

@@ -909,26 +909,54 @@ public final class DriveStorage {
         return false;
     }
     // Enfileira reader p/ todos os convidados ativos (nao bloqueia).
+    // PRIORIDADE (campo 15/12/2026): segmento novo fura a fila.
+    // Antes ele entrava no FIM, atras de backlog de milhares de
+    // permissoes antigas (reconstrucao do index), e o convidado
+    // tomava 404 justamente nos segmentos recentes. Se ja estiver
+    // na fila fundo, promove pra frente.
     static void enfileirarCompartilhar(Context ctx, String fileId) {
         if (ctx == null || fileId == null || fileId.isEmpty()) return;
         java.util.List<String> guests = convidadosLocais(ctx);
         if (guests.isEmpty()) return;
         synchronized (SHARE_LOCK) {
             java.util.List<String[]> q = lerTsv(shareQueueFile(ctx));
-            boolean mudou = false;
+            java.util.List<String[]> frente =
+                    new ArrayList<String[]>();
             for (String email : guests) {
                 if (jaCompartilhado(ctx, fileId, email)) continue;
-                boolean naFila = false;
+                String[] existente = null;
                 for (String[] p : q)
                     if ("S".equals(p[0]) && p[1].equals(fileId)
-                            && p[2].equalsIgnoreCase(email)) naFila = true;
-                if (naFila) continue;
-                q.add(new String[]{"S", fileId, email, "", "0", "0"});
-                mudou = true;
+                            && p[2].equalsIgnoreCase(email))
+                        existente = p;
+                if (existente != null) q.remove(existente);
+                frente.add(existente != null ? existente
+                        : new String[]{"S", fileId, email, "", "0", "0"});
             }
-            if (mudou) escreverTsv(shareQueueFile(ctx), q);
+            if (!frente.isEmpty()) {
+                q.addAll(0, frente);
+                escreverTsv(shareQueueFile(ctx), q);
+            }
         }
         kickShareWorker(ctx);
+    }
+    // Pendentes de compartilhamento familia (status Ajustes).
+    public static int sharePendingCount(Context ctx) {
+        synchronized (SHARE_LOCK) {
+            return lerTsv(shareQueueFile(ctx)).size();
+        }
+    }
+    // Remove/atualiza a linha exata (acao+fileId+email): com a
+    // prioridade, a cabeca pode mudar enquanto o trabalhador
+    // processa -- remover q.get(0) apagaria a linha errada.
+    private static int indiceNaFila(java.util.List<String[]> q,
+            String acao, String fileId, String email) {
+        for (int i = 0; i < q.size(); i++) {
+            String[] p = q.get(i);
+            if (p[0].equals(acao) && p[1].equals(fileId)
+                    && p[2].equalsIgnoreCase(email)) return i;
+        }
+        return -1;
     }
     private static void kickShareWorker(final Context ctx) {
         if (ctx == null) return;
@@ -1045,12 +1073,20 @@ public final class DriveStorage {
                         }
                     }
                 }
+                int restantes;
                 synchronized (SHARE_LOCK) {
                     java.util.List<String[]> q = lerTsv(shareQueueFile(ctx));
-                    if (!q.isEmpty()) q.remove(0);
+                    int idx = indiceNaFila(q, acao, fileId, email);
+                    if (idx >= 0) q.remove(idx);
                     escreverTsv(shareQueueFile(ctx), q);
+                    restantes = q.size();
                 }
                 feitos++;
+                if (feitos % 100 == 0)
+                    DiagLog.log("Familia: compartilhamento progresso: "
+                            + feitos + " permissao(oes) aplicada(s) "
+                            + "nesta rodada, " + restantes
+                            + " pendente(s) na fila.");
                 Thread.sleep(250); // ritmo anti rate-limit
             } catch (Exception e) {
                 String msg = safe(e);
@@ -1058,15 +1094,16 @@ public final class DriveStorage {
                 boolean descartar = msg.contains("404");
                 synchronized (SHARE_LOCK) {
                     java.util.List<String[]> q = lerTsv(shareQueueFile(ctx));
-                    if (!q.isEmpty()) {
-                        if (descartar) q.remove(0);
+                    int idx = indiceNaFila(q, acao, fileId, email);
+                    if (idx >= 0) {
+                        if (descartar) q.remove(idx);
                         else {
-                            String[] h = q.get(0);
+                            String[] h = q.get(idx);
                             int tent = (h.length > 4
                                     ? (int) parseLong(h[4]) : 0) + 1;
                             long backoff = Math.min(15L * 60L * 1000L,
                                     30000L << Math.min(tent, 5));
-                            q.set(0, new String[]{h[0], h[1], h[2],
+                            q.set(idx, new String[]{h[0], h[1], h[2],
                                     h.length > 3 ? h[3] : "",
                                     String.valueOf(tent),
                                     String.valueOf(
