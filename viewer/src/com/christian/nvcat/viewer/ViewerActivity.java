@@ -875,8 +875,10 @@ public class ViewerActivity extends Activity {
             @Override public void onClick(View v) { mostrarAba(1); }
         });
         ultCol.addView(verUlt, matchWrap(0));
-        ultRow.addView(ultCol, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        ultRow.addView(ultCol, w >= 340
+                ? new LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                : matchWrap(0));
         ult.addView(ultRow);
 
         // Conexoes e familia
@@ -958,8 +960,13 @@ public class ViewerActivity extends Activity {
         siteTxt.addView(homeSiteLocalText,
                 new LinearLayout.LayoutParams(0,
                         ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        siteRow.addView(siteTxt, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        // Vertical (celular): largura total sem peso; peso
+        // em coluna estica a altura e empurra o Resumo
+        // do Sistema para fora do alcance da rolagem.
+        siteRow.addView(siteTxt, w >= 420
+                ? new LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                : matchWrap(0));
         homeSiteLocalBtn = pill("Ativar site local",
                 Color.TRANSPARENT, INK);
         GradientDrawable outline = round(Color.TRANSPARENT, 999);
