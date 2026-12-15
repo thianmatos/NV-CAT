@@ -484,6 +484,11 @@ public class ViewerActivity extends Activity {
                     @Override public void run() {
                         toast(ok ? "Login Google feito."
                                 : "Login nao concluido.");
+                        // O login termina depois do onResume
+                        // (thread): repinta Home/Ajustes agora,
+                        // senao fica "Entrar com Google" mesmo
+                        // conectado (v0.25, 15/12).
+                        refreshLoginButtons();
                         refreshStatus();
                         if (ok) carregarNuvem();
                     }

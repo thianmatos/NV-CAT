@@ -41,7 +41,7 @@ public class ViewerDrive {
             "355967520448-qke1rp4kug2mv904f08464nitpb858eb.apps.googleusercontent.com";
 
     private static final String SCOPE =
-            "openid email https://www.googleapis.com/auth/drive.file";
+            "openid email https://www.googleapis.com/auth/drive.readonly";
     private static final String API = "https://www.googleapis.com/drive/v3";
     private static final String UPLOAD =
             "https://www.googleapis.com/upload/drive/v3";
@@ -81,8 +81,9 @@ public class ViewerDrive {
     }
 
     public static boolean loggedIn(Context ctx) {
-        return !prefs(ctx).getString("refresh_token", "").isEmpty()
-                || !prefs(ctx).getString("access_token", "").isEmpty();
+        return prefs(ctx).getBoolean("escopo_readonly", false)
+                && (!prefs(ctx).getString("refresh_token", "").isEmpty()
+                || !prefs(ctx).getString("access_token", "").isEmpty());
     }
 
     public static String accountEmail(Context ctx) {
@@ -96,7 +97,8 @@ public class ViewerDrive {
                 .remove("access_token").remove("refresh_token")
                 .remove("access_expires_at").remove("email")
                 .remove("pkce_verifier").remove("oauth_state")
-                .remove("email_sem_escopo").apply();
+                .remove("email_sem_escopo")
+                .remove("escopo_readonly").apply();
     }
 
     // Le o e-mail da conta (userinfo). Bloqueante: fora da UI.
@@ -212,7 +214,8 @@ public class ViewerDrive {
             String refresh = tok.optString("refresh_token", "");
             if (!refresh.isEmpty()) e.putString("refresh_token", refresh);
             e.remove("pkce_verifier").remove("oauth_state")
-                    .remove("email_sem_escopo").apply();
+                    .remove("email_sem_escopo")
+                    .putBoolean("escopo_readonly", true).apply();
             if (loggedIn(ctx)) buscarEmail(ctx);
             return loggedIn(ctx);
         } catch (Exception e) {
