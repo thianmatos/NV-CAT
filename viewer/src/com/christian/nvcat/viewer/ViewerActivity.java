@@ -1,14 +1,18 @@
 package com.christian.nvcat.viewer;
 
 import android.app.Activity;
+import android.app.Dialog;
 import android.app.AlertDialog;
 import android.app.DatePickerDialog;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
 import android.graphics.Bitmap;
+import android.graphics.Typeface;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.SurfaceTexture;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.media.ThumbnailUtils;
@@ -17,9 +21,11 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.MediaStore;
+import android.provider.Settings;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.Surface;
+import android.view.Window;
 import android.view.TextureView;
 import android.view.View;
 import android.view.ViewGroup;
@@ -34,10 +40,14 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Calendar;
@@ -76,6 +86,40 @@ public class ViewerActivity extends Activity {
     private static final int PTZ_LIGHT = Color.rgb(232, 236, 242);
 
     private final Handler ui = new Handler(Looper.getMainLooper());
+
+    // Atualizacao via GitHub Releases (logo clicavel + 1x/dia),
+    // igual ao NV-CAT original. O Viewer procura na release
+    // mais recente do repo thianmatos/NV-CAT o asset
+    // NV-CAT.Viewer.vX.Y.apk e compara com a propria versao
+    // (a versao do Viewer e independente da tag da release).
+    private boolean updateChecking = false;
+    private String pendingUpdateName = "";
+    private java.io.File pendingUpdateFile;
+    private String pendingUpdateUrl = "";
+    private boolean aguardandoPermissaoInstalar = false;
+    // Aviso de atualizacao dentro do app (pedido do Christian,
+    // 15/12): faixa visivel abaixo do cabecalho ao abrir, sem
+    // precisar tocar no logo. A verificacao de rede continua
+    // no maximo 1x/dia; o aviso usa o resultado guardado.
+    private LinearLayout updateBanner;
+    private TextView updateBannerText;
+    private boolean updateBannerDismissed = false;
+
+    private SharedPreferences prefs() {
+        return getSharedPreferences("nvcat_viewer", MODE_PRIVATE);
+    }
+    private String appVersion() {
+        try { return getPackageManager()
+                .getPackageInfo(getPackageName(), 0).versionName; }
+        catch (Exception e) { return "0.9"; }
+    }
+    private LinearLayout.LayoutParams matchWrap(int topMarginDp) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(topMarginDp);
+        return lp;
+    }
     private TextView status, clockLabel, presenceLabel;
     private LinearLayout channelRow, root;
     private TimelineView timeline;
@@ -208,6 +252,22 @@ public class ViewerActivity extends Activity {
         refreshStatus();
         if (ViewerDrive.loggedIn(this)) carregarNuvem();
         else carregarLocal();
+        // Verificacao silenciosa no maximo 1x/dia (aviso
+        // automatico de versao nova, como no original).
+        ui.postDelayed(new Runnable() {
+            @Override public void run() { maybeSilentUpdateCheck(); }
+        }, 4500);
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        // Voltou da tela de permissao de instalacao com download
+        // pronto: abre o instalador.
+        if (aguardandoPermissaoInstalar
+                && pendingUpdateFile != null && canInstallPackages()) {
+            aguardandoPermissaoInstalar = false;
+            launchUpdateInstaller();
+        }
     }
 
     @Override public void onConfigurationChanged(
@@ -465,6 +525,8 @@ public class ViewerActivity extends Activity {
             return;
         }
         aplicarImersivo(false);
+        updateBanner = null;
+        updateBannerText = null;
         fsPanel = null;
         fsStatusBox = null;
         fsClockBox = null;
@@ -484,6 +546,16 @@ public class ViewerActivity extends Activity {
         LinearLayout head = row();
         ImageView logo = new ImageView(this);
         logo.setImageResource(R.mipmap.ic_launcher);
+        // Logo clicavel: verifica atualizacao no GitHub
+        // (igual ao NV-CAT original).
+        logo.setClickable(true);
+        logo.setFocusable(true);
+        logo.setFocusableInTouchMode(false);
+        logo.setContentDescription("Verificar atualizações");
+        logo.setTag("logo_update");
+        logo.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { onLogoUpdateTap(); }
+        });
         head.addView(logo, new LinearLayout.LayoutParams(dp(56), dp(56)));
         LinearLayout titles = new LinearLayout(this);
         titles.setOrientation(LinearLayout.VERTICAL);
@@ -498,6 +570,33 @@ public class ViewerActivity extends Activity {
         root.addView(status);
         presenceLabel = text("", 13, MUTED, false);
         root.addView(presenceLabel);
+        updateBanner = new LinearLayout(this);
+        updateBanner.setOrientation(LinearLayout.HORIZONTAL);
+        updateBanner.setGravity(Gravity.CENTER_VERTICAL);
+        updateBanner.setBackground(round(Color.rgb(250, 238, 222), 18));
+        updateBanner.setPadding(dp(16), dp(10), dp(8), dp(10));
+        updateBannerText = text("", 15, Color.rgb(55, 48, 38), true);
+        updateBanner.addView(updateBannerText,
+                new LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView fecharAviso = text("✕", 16, Color.rgb(55, 48, 38), true);
+        fecharAviso.setPadding(dp(10), dp(4), dp(10), dp(4));
+        fecharAviso.setContentDescription("Esconder aviso de atualização");
+        fecharAviso.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                updateBannerDismissed = true;
+                refreshUpdateBanner();
+            }
+        });
+        updateBanner.addView(fecharAviso);
+        updateBanner.setClickable(true);
+        updateBanner.setFocusable(true);
+        updateBanner.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { onUpdateBannerTap(); }
+        });
+        LinearLayout.LayoutParams ubLp = matchWrap(10);
+        root.addView(updateBanner, ubLp);
+        refreshUpdateBanner();
 
         for (int i = 0; i < paginas.length; i++) {
             paginas[i] = pagina();
@@ -2119,5 +2218,648 @@ public class ViewerActivity extends Activity {
                 }
             }
         }, "viewer-site-local").start();
+    }
+
+    // ---------- atualizacao (GitHub Releases) ----------
+    // Logo do cabecalho clicavel + verificacao silenciosa 1x/dia
+    // (replicado do NV-CAT original; asset do Viewer).
+    // Janela no estilo aprovado: card branco arredondado, logo,
+    // pilula versao/tamanho, caixa "O que ha de novo", botoes
+    // Atualizar depois (cinza) / Atualizar agora (preto).
+    private static final String UPDATE_API =
+            "https://api.github.com/repos/thianmatos/NV-CAT/releases/latest";
+
+    // Guarda a atualizacao conhecida para o aviso aparecer
+    // ja ao abrir, sem rede (rede so 1x/dia).
+    private void cacheUpdateAvailable(String version, long size,
+                                      String body, String url,
+                                      String name) {
+        prefs().edit()
+                .putString("update_avail_version", version)
+                .putLong("update_avail_size", size)
+                .putString("update_avail_body", body == null ? "" : body)
+                .putString("update_avail_url", url)
+                .putString("update_avail_name", name)
+                .apply();
+        refreshUpdateBanner();
+    }
+    private void clearCachedUpdate() {
+        prefs().edit().remove("update_avail_version")
+                .remove("update_avail_size")
+                .remove("update_avail_body")
+                .remove("update_avail_url")
+                .remove("update_avail_name").apply();
+        refreshUpdateBanner();
+    }
+    private void refreshUpdateBanner() {
+        if (updateBanner == null || updateBannerText == null) return;
+        String pendVer = prefs().getString("update_pending_version", "");
+        boolean baixada = !pendVer.isEmpty()
+                && compareVersions(pendVer, appVersion()) > 0
+                && pendingDownloadedApk() != null;
+        String ver = baixada ? pendVer
+                : prefs().getString("update_avail_version", "");
+        boolean mostrar = !updateBannerDismissed && !ver.isEmpty()
+                && compareVersions(ver, appVersion()) > 0;
+        updateBanner.setVisibility(mostrar ? View.VISIBLE : View.GONE);
+        if (mostrar) updateBannerText.setText(baixada
+                ? "Atualização baixada (v" + ver
+                        + ") — toque para instalar"
+                : "Atualização disponível: v" + ver
+                        + " — toque para atualizar");
+    }
+    private void onUpdateBannerTap() {
+        if (pendingDownloadedApk() != null) { onLogoUpdateTap(); return; }
+        String ver = prefs().getString("update_avail_version", "");
+        String url = prefs().getString("update_avail_url", "");
+        if (ver.isEmpty() || url.isEmpty()) { checkForUpdate(true); return; }
+        showUpdateDialog(ver, prefs().getLong("update_avail_size", 0),
+                prefs().getString("update_avail_body", ""), url,
+                prefs().getString("update_avail_name", ""));
+    }
+
+    private void maybeSilentUpdateCheck() {
+        if (isFinishing()) return;
+        long last = prefs().getLong("update_last_check", 0);
+        pendingDownloadedApk(); // limpa pendente ja instalado
+        if (System.currentTimeMillis() - last < 24L * 3600 * 1000) return;
+        checkForUpdate(false);
+    }
+
+    private int[] parseVersion(String v) {
+        if (v == null) return new int[]{0};
+        String t = v.trim();
+        if (t.startsWith("v") || t.startsWith("V")) t = t.substring(1);
+        int dash = t.indexOf('-');
+        if (dash >= 0) t = t.substring(0, dash);
+        String[] parts = t.split("\\.");
+        int[] out = new int[Math.max(1, parts.length)];
+        for (int i = 0; i < parts.length; i++) {
+            try { out[i] = Integer.parseInt(parts[i].replaceAll("[^0-9]", "")); }
+            catch (Exception e) { out[i] = 0; }
+        }
+        return out;
+    }
+    private int compareVersions(String a, String b) {
+        int[] va = parseVersion(a), vb = parseVersion(b);
+        int n = Math.max(va.length, vb.length);
+        for (int i = 0; i < n; i++) {
+            int x = i < va.length ? va[i] : 0;
+            int y = i < vb.length ? vb[i] : 0;
+            if (x != y) return x < y ? -1 : 1;
+        }
+        return 0;
+    }
+    private String formatSize(long bytes) {
+        if (bytes <= 0) return "";
+        if (bytes < 1024 * 1024)
+            return Math.max(1, Math.round(bytes / 1024f)) + " KB";
+        float mb = bytes / (1024f * 1024f);
+        if (mb < 10) return String.format(Locale.US, "%.1f MB", mb);
+        return Math.round(mb) + " MB";
+    }
+
+
+    // Toque no logo: se ja existe atualizacao baixada e nao
+    // instalada, oferece instalar; senao verifica no GitHub.
+    private java.io.File pendingDownloadedApk() {
+        String ver = prefs().getString("update_pending_version", "");
+        String name = prefs().getString("update_pending_name", "");
+        java.io.File dir = new java.io.File(getCacheDir(), "updates");
+        java.io.File f = name.isEmpty() ? null : new java.io.File(dir, name);
+        if (f == null || !f.exists() || f.length() == 0) {
+            // Sem registro: procura APK no cache e le a versao do nome.
+            java.io.File[] files = dir.listFiles();
+            if (files != null) for (java.io.File x : files) {
+                String ln = x.getName().toLowerCase(Locale.US);
+                if (ln.endsWith(".apk") && ln.contains("viewer")
+                        && x.length() > 0) { f = x; name = x.getName(); break; }
+            }
+            if (f == null || !f.exists()) return null;
+            java.util.regex.Matcher m = java.util.regex.Pattern
+                    .compile("v?(\\d+\\.\\d+(?:\\.\\d+)?)").matcher(name);
+            ver = m.find() ? m.group(1) : "";
+        }
+        if (ver.isEmpty() || compareVersions(ver, appVersion()) <= 0) {
+            // Ja instalada (ou desconhecida): limpa o pendente.
+            try { f.delete(); } catch (Exception ignored) {}
+            prefs().edit().remove("update_pending_version")
+                    .remove("update_pending_name")
+                    .remove("update_pending_url").apply();
+            return null;
+        }
+        pendingUpdateFile = f;
+        pendingUpdateName = name;
+        pendingUpdateUrl = prefs().getString("update_pending_url", "");
+        return f;
+    }
+
+    private void onLogoUpdateTap() {
+        java.io.File f = pendingDownloadedApk();
+        if (f == null) { checkForUpdate(true); return; }
+        final String ver = prefs().getString("update_pending_version", "");
+        final String url = pendingUpdateUrl;
+        final String name = pendingUpdateName;
+        final Dialog dialog = new Dialog(this);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(round(Color.WHITE, 28));
+        card.setPadding(dp(28), dp(24), dp(28), dp(24));
+        ImageView logo = new ImageView(this);
+        logo.setImageResource(R.drawable.splash_black);
+        logo.setAdjustViewBounds(true);
+        logo.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        int lw = dp(isTv() ? 56 : 64);
+        LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(
+                lw, Math.round(lw * 833f / 547f));
+        llp.gravity = Gravity.CENTER_HORIZONTAL;
+        card.addView(logo, llp);
+        TextView title = new TextView(this);
+        title.setText("Atualização baixada");
+        title.setTextSize(isTv() ? 26 : 23);
+        title.setTextColor(Color.rgb(17, 24, 39));
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setGravity(Gravity.CENTER);
+        card.addView(title, matchWrap(14));
+        TextView sub = new TextView(this);
+        sub.setText("A v" + ver + " já foi baixada e ainda não foi instalada.");
+        sub.setTextSize(isTv() ? 17 : 15);
+        sub.setTextColor(Color.rgb(55, 65, 81));
+        sub.setGravity(Gravity.CENTER);
+        card.addView(sub, matchWrap(10));
+        final Button install = pill("Instalar agora",
+                Color.rgb(17, 17, 17), Color.WHITE);
+        install.setTextSize(isTv() ? 17 : 15);
+        card.addView(install, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(isTv() ? 56 : 52)));
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        final Button again = pill("Baixar novamente",
+                Color.rgb(237, 242, 247), Color.rgb(17, 24, 39));
+        again.setTextSize(isTv() ? 16 : 14);
+        final Button later = pill("Depois",
+                Color.rgb(237, 242, 247), Color.rgb(17, 24, 39));
+        later.setTextSize(isTv() ? 16 : 14);
+        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(
+                0, dp(isTv() ? 52 : 48), 1f);
+        alp.rightMargin = dp(10);
+        row.addView(again, alp);
+        row.addView(later, new LinearLayout.LayoutParams(
+                0, dp(isTv() ? 52 : 48), 1f));
+        card.addView(row, matchWrap(12));
+        install.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                dialog.dismiss();
+                if (canInstallPackages()) launchUpdateInstaller();
+                else requestInstallPermission();
+            }
+        });
+        again.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                dialog.dismiss();
+                if (url != null && !url.isEmpty())
+                    startUpdateDownload(url, name, ver);
+                else checkForUpdate(true);
+            }
+        });
+        later.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { dialog.dismiss(); }
+        });
+        int cardW = isTv()
+                ? Math.min(dp(640), dp(larguraDp() * 82 / 100))
+                : Math.min(dp(460), dp(larguraDp() - 36));
+        FrameLayout outer = new FrameLayout(this);
+        outer.setPadding(dp(18), dp(18), dp(18), dp(18));
+        FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(
+                cardW, ViewGroup.LayoutParams.WRAP_CONTENT);
+        clp.gravity = Gravity.CENTER;
+        outer.addView(card, clp);
+        dialog.setContentView(outer);
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setBackgroundDrawable(
+                    new ColorDrawable(Color.TRANSPARENT));
+            dialog.getWindow().setLayout(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT);
+        }
+        dialog.show();
+        if (isTv()) install.requestFocus();
+    }
+
+    private void checkForUpdate(final boolean manual) {
+        if (updateChecking) {
+            if (manual) toast("Verificando atualização…");
+            return;
+        }
+        updateChecking = true;
+        if (manual) toast("Verificando atualização…");
+        new Thread(new Runnable() {
+            @Override public void run() {
+                String tag = null, body = "", assetUrl = null, assetName = "", assetVersion = "";
+                long assetSize = 0;
+                String error = null;
+                try {
+                    HttpURLConnection c = (HttpURLConnection)
+                            new URL(UPDATE_API).openConnection();
+                    c.setConnectTimeout(8000);
+                    c.setReadTimeout(8000);
+                    c.setRequestProperty("Accept", "application/vnd.github+json");
+                    c.setRequestProperty("User-Agent", "NV-CAT-Viewer/" + appVersion());
+                    int codeHttp = c.getResponseCode();
+                    if (codeHttp != 200) throw new Exception("HTTP " + codeHttp);
+                    BufferedReader r = new BufferedReader(new InputStreamReader(
+                            c.getInputStream(), "UTF-8"));
+                    StringBuilder sb = new StringBuilder();
+                    String line;
+                    while ((line = r.readLine()) != null) sb.append(line);
+                    r.close();
+                    org.json.JSONObject j = new org.json.JSONObject(sb.toString());
+                    tag = j.optString("tag_name", "");
+                    body = j.optString("body", "");
+                    org.json.JSONArray assets = j.optJSONArray("assets");
+                    String bestUrl = null, bestName = "", bestVer = "";
+                    long bestSize = 0;
+                    if (assets != null) {
+                        for (int i = 0; i < assets.length(); i++) {
+                            org.json.JSONObject a = assets.optJSONObject(i);
+                            if (a == null) continue;
+                            String name = a.optString("name", "");
+                            // So o asset do Viewer:
+                            // NV-CAT.Viewer.vX.Y.apk (a versao do
+                            // Viewer e independente da tag).
+                            java.util.regex.Matcher m =
+                                    java.util.regex.Pattern.compile(
+                                    "(?i)viewer\\.v(\\d+\\.\\d+(?:\\.\\d+)?)\\.apk$")
+                                    .matcher(name);
+                            if (!m.find()) continue;
+                            String ver = m.group(1);
+                            if (bestVer.isEmpty()
+                                    || compareVersions(ver, bestVer) > 0) {
+                                bestVer = ver;
+                                bestUrl = a.optString("browser_download_url", null);
+                                bestName = name;
+                                bestSize = a.optLong("size", 0);
+                            }
+                        }
+                    }
+                    assetUrl = bestUrl; assetName = bestName; assetSize = bestSize;
+                    assetVersion = bestVer;
+                } catch (Exception e) {
+                    error = String.valueOf(e.getMessage());
+                }
+                prefs().edit().putLong("update_last_check",
+                        System.currentTimeMillis()).apply();
+                final String fTag = tag, fBody = body, fUrl = assetUrl,
+                        fName = assetName, fError = error,
+                        fAssetVersion = assetVersion;
+                final long fSize = assetSize;
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        updateChecking = false;
+                        if (isFinishing()) return;
+                        if (fError != null || fTag == null || fTag.isEmpty()) {
+                            DiagLog.log("Atualizacao: falha na verificacao: " + fError);
+                            if (manual)
+                                toast("Não foi possível verificar a atualização agora.");
+                            return;
+                        }
+                        String latest = fAssetVersion;
+                        DiagLog.log("Atualizacao: instalada=" + appVersion()
+                                + " ultima=" + latest);
+                        if (compareVersions(latest, appVersion()) > 0
+                                && fUrl != null && !fUrl.isEmpty()) {
+                            cacheUpdateAvailable(latest, fSize, fBody,
+                                    fUrl, fName);
+                            // Automatico: so a faixa dentro do app.
+                            // Manual (logo): janela completa.
+                            if (manual) showUpdateDialog(latest, fSize,
+                                    fBody, fUrl, fName);
+                        } else if (!latest.isEmpty()
+                                && compareVersions(latest, appVersion()) <= 0) {
+                            clearCachedUpdate();
+                            if (manual)
+                                toast("Você já está na versão mais recente");
+                        } else if (manual && (latest.isEmpty()
+                                || compareVersions(latest, appVersion()) > 0)) {
+                            DiagLog.log("Atualizacao: sem asset do Viewer "
+                                    + "na release " + fTag);
+                            toast("Ainda não há atualização publicada para esta versão.");
+                        }
+                    }
+                });
+            }
+        }, "nvcat-update").start();
+    }
+
+    private List<String> releaseBullets(String body) {
+        List<String> out = new ArrayList<String>();
+        if (body != null) {
+            for (String raw : body.split("\n")) {
+                String t = raw.trim();
+                if (t.isEmpty() || t.startsWith("#") || t.startsWith("```")
+                        || t.startsWith("![")) continue;
+                t = t.replaceAll("^[-*•]\\s+", "");
+                t = t.replace("**", "").replace("`", "");
+                // Links markdown viram so o texto.
+                t = t.replaceAll("\\[([^\\]]+)\\]\\([^)]+\\)", "$1");
+                if (t.length() > 110) t = t.substring(0, 107) + "…";
+                if (!t.isEmpty()) out.add(t);
+                if (out.size() >= 6) break;
+            }
+        }
+        if (out.isEmpty()) out.add("Correções e melhorias gerais");
+        return out;
+    }
+
+    private void showUpdateDialog(final String version, long size,
+                                  String body, final String url,
+                                  final String assetName) {
+        final Dialog dialog = new Dialog(this);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        FrameLayout outer = new FrameLayout(this);
+        outer.setPadding(dp(18), dp(18), dp(18), dp(18));
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable cardBg = round(Color.WHITE, 28);
+        cardBg.setStroke(dp(1), Color.rgb(226, 232, 240));
+        card.setBackground(cardBg);
+        card.setPadding(dp(isTv() ? 40 : 26), dp(isTv() ? 22 : 28),
+                dp(isTv() ? 40 : 26), dp(isTv() ? 20 : 24));
+        if (isTv()) card.setElevation(dp(12));
+
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout inner = new LinearLayout(this);
+        inner.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(inner);
+
+        ImageView logo = new ImageView(this);
+        logo.setImageResource(R.drawable.splash_black);
+        logo.setAdjustViewBounds(true);
+        logo.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        int logoW = dp(isTv() ? 56 : 64);
+        int logoH = Math.round(logoW * 833f / 547f);
+        LinearLayout.LayoutParams logoLp =
+                new LinearLayout.LayoutParams(logoW, logoH);
+        logoLp.gravity = Gravity.CENTER_HORIZONTAL;
+        inner.addView(logo, logoLp);
+
+        TextView title = new TextView(this);
+        title.setText("Nova atualização disponível");
+        title.setTextSize(isTv() ? 26 : 23);
+        title.setTextColor(Color.rgb(17, 24, 39));
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams titleLp = matchWrap(isTv() ? 10 : 16);
+        inner.addView(title, titleLp);
+
+        TextView pill = new TextView(this);
+        String sizeText = formatSize(size);
+        pill.setText("v" + version + (sizeText.isEmpty() ? "" : " • " + sizeText));
+        pill.setTextSize(isTv() ? 15 : 14);
+        pill.setTextColor(Color.rgb(55, 48, 38));
+        pill.setBackground(round(Color.rgb(250, 238, 222), 999));
+        pill.setPadding(dp(16), dp(6), dp(16), dp(6));
+        LinearLayout.LayoutParams pillLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        pillLp.gravity = Gravity.CENTER_HORIZONTAL;
+        pillLp.topMargin = dp(isTv() ? 8 : 12);
+        inner.addView(pill, pillLp);
+
+        LinearLayout notes = new LinearLayout(this);
+        notes.setOrientation(LinearLayout.VERTICAL);
+        notes.setBackground(round(Color.rgb(241, 245, 249), 18));
+        notes.setPadding(dp(18), dp(14), dp(18), dp(14));
+        TextView notesTitle = new TextView(this);
+        notesTitle.setText("O que há de novo:");
+        notesTitle.setTextSize(isTv() ? 17 : 16);
+        notesTitle.setTextColor(Color.rgb(17, 24, 39));
+        notesTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        notes.addView(notesTitle);
+        for (String bullet : releaseBullets(body)) {
+            TextView b = new TextView(this);
+            b.setText("•  " + bullet);
+            b.setTextSize(isTv() ? 16 : 15);
+            b.setTextColor(Color.rgb(31, 41, 55));
+            LinearLayout.LayoutParams blp = matchWrap(6);
+            notes.addView(b, blp);
+        }
+        inner.addView(notes, matchWrap(isTv() ? 14 : 20));
+        card.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout buttons = new LinearLayout(this);
+        buttons.setOrientation(LinearLayout.HORIZONTAL);
+        final Button later = pill("Atualizar depois",
+                Color.rgb(237, 242, 247), Color.rgb(17, 24, 39));
+        later.setTextSize(isTv() ? 17 : 15);
+        final Button now = pill("Atualizar agora",
+                Color.rgb(17, 17, 17), Color.WHITE);
+        now.setTextSize(isTv() ? 17 : 15);
+        LinearLayout.LayoutParams laterLp = new LinearLayout.LayoutParams(
+                0, dp(isTv() ? 56 : 52), 1f);
+        laterLp.rightMargin = dp(10);
+        buttons.addView(later, laterLp);
+        buttons.addView(now, new LinearLayout.LayoutParams(
+                0, dp(isTv() ? 56 : 52), 1f));
+        card.addView(buttons, matchWrap(isTv() ? 14 : 20));
+
+        later.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { dialog.dismiss(); }
+        });
+        now.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                dialog.dismiss();
+                startUpdateDownload(url, assetName, version);
+            }
+        });
+
+        int cardW = isTv()
+                ? Math.min(dp(680), dp(larguraDp() * 82 / 100))
+                : Math.min(dp(460), dp(larguraDp() - 36));
+        FrameLayout.LayoutParams cardLp =
+                new FrameLayout.LayoutParams(cardW,
+                        ViewGroup.LayoutParams.WRAP_CONTENT);
+        cardLp.gravity = Gravity.CENTER;
+        outer.addView(card, cardLp);
+        dialog.setContentView(outer);
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setBackgroundDrawable(
+                    new ColorDrawable(Color.TRANSPARENT));
+            dialog.getWindow().setLayout(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT);
+        }
+        dialog.show();
+        if (isTv()) later.requestFocus();
+    }
+
+    private boolean canInstallPackages() {
+        if (android.os.Build.VERSION.SDK_INT < 26) return true;
+        try { return getPackageManager().canRequestPackageInstalls(); }
+        catch (Exception e) { return false; }
+    }
+
+    // Download dentro do app (sem DownloadManager/pasta publica,
+    // que travava silencioso no Android novo): progresso em %,
+    // arquivo no cache e instalador via provedor proprio.
+
+    private void startUpdateDownload(final String url, String assetName,
+                                     final String version) {
+        final String name = (assetName == null || assetName.isEmpty())
+                ? "NV-CAT.Viewer-atualizacao.apk" : assetName;
+        pendingUpdateName = name;
+        pendingUpdateUrl = url;
+        DiagLog.log("Atualizacao: download no app iniciado arquivo=" + name);
+        final Dialog dialog = new Dialog(this);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        dialog.setCancelable(false);
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(round(Color.WHITE, 28));
+        card.setPadding(dp(28), dp(24), dp(28), dp(24));
+        TextView title = new TextView(this);
+        title.setText("Baixando atualização…");
+        title.setTextSize(20);
+        title.setTextColor(Color.rgb(17, 24, 39));
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        card.addView(title);
+        final TextView pct = new TextView(this);
+        pct.setText("0%");
+        pct.setTextSize(28);
+        pct.setTextColor(Color.rgb(17, 24, 39));
+        pct.setTypeface(Typeface.DEFAULT_BOLD);
+        pct.setGravity(Gravity.CENTER);
+        card.addView(pct, matchWrap(14));
+        final android.widget.ProgressBar bar =
+                new android.widget.ProgressBar(this, null,
+                        android.R.attr.progressBarStyleHorizontal);
+        bar.setMax(100);
+        card.addView(bar, matchWrap(10));
+        dialog.setContentView(card);
+        if (dialog.getWindow() != null)
+            dialog.getWindow().setBackgroundDrawable(
+                    new ColorDrawable(Color.TRANSPARENT));
+        dialog.show();
+        new Thread(new Runnable() {
+            @Override public void run() {
+                java.io.File out = null;
+                try {
+                    java.io.File dir = new java.io.File(getCacheDir(), "updates");
+                    if (!dir.exists()) dir.mkdirs();
+                    out = new java.io.File(dir, name);
+                    HttpURLConnection c = (HttpURLConnection)
+                            new URL(url).openConnection();
+                    c.setConnectTimeout(15000);
+                    c.setReadTimeout(30000);
+                    c.setInstanceFollowRedirects(true);
+                    c.setRequestProperty("User-Agent", "NV-CAT-Viewer/" + appVersion());
+                    int codeHttp = c.getResponseCode();
+                    DiagLog.log("Atualizacao: HTTP " + codeHttp);
+                    if (codeHttp != 200) throw new Exception("HTTP " + codeHttp);
+                    long total = c.getContentLength();
+                    java.io.InputStream in = c.getInputStream();
+                    java.io.FileOutputStream fos =
+                            new java.io.FileOutputStream(out);
+                    byte[] buf = new byte[65536];
+                    long done = 0;
+                    int n, lastPct = -1;
+                    while ((n = in.read(buf)) > 0) {
+                        fos.write(buf, 0, n);
+                        done += n;
+                        final int p = total > 0
+                                ? (int) (done * 100 / total) : -1;
+                        final long doneNow = done;
+                        if (p != lastPct) {
+                            lastPct = p;
+                            ui.post(new Runnable() {
+                                @Override public void run() {
+                                    if (p >= 0) {
+                                        pct.setText(p + "%");
+                                        bar.setProgress(p);
+                                    } else {
+                                        pct.setText(formatSize(doneNow));
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    fos.close(); in.close();
+                    if (total > 0 && done != total)
+                        throw new Exception("tamanho " + done + "/" + total);
+                    DiagLog.log("Atualizacao: download concluido bytes=" + done);
+                    pendingUpdateFile = out;
+                    // Persiste o pendente: se nao instalar agora, o
+                    // toque no logo oferece instalar o ja baixado.
+                    prefs().edit()
+                            .putString("update_pending_version", version)
+                            .putString("update_pending_name", name)
+                            .putString("update_pending_url", url)
+                            .apply();
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            dialog.dismiss();
+                            refreshUpdateBanner();
+                            if (canInstallPackages()) launchUpdateInstaller();
+                            else requestInstallPermission();
+                        }
+                    });
+                } catch (final Exception e) {
+                    DiagLog.log("Atualizacao: download falhou: " + e);
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            dialog.dismiss();
+                            toast("Não foi possível baixar. Abrindo no navegador…");
+                            try {
+                                startActivity(new Intent(Intent.ACTION_VIEW,
+                                        Uri.parse(url)));
+                            } catch (Exception ignored) {}
+                        }
+                    });
+                }
+            }
+        }, "nvcat-update-download").start();
+    }
+
+    private void requestInstallPermission() {
+        try {
+            aguardandoPermissaoInstalar = true;
+            toast("Permita instalar apps pelo NV-CAT Viewer para concluir a atualização.");
+            Intent i = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:" + getPackageName()));
+            startActivity(i);
+        } catch (Exception e) {
+            DiagLog.log("Atualizacao: permissao instalacao: " + e);
+        }
+    }
+
+    private void launchUpdateInstaller() {
+        try {
+            if (pendingUpdateFile == null || !pendingUpdateFile.exists()) {
+                DiagLog.log("Atualizacao: instalador sem arquivo");
+                return;
+            }
+            Uri uri = new Uri.Builder().scheme("content")
+                    .authority(getPackageName() + ".updatefiles")
+                    .appendPath(pendingUpdateFile.getName()).build();
+            Intent i = new Intent(Intent.ACTION_VIEW);
+            i.setDataAndType(uri, "application/vnd.android.package-archive");
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    | Intent.FLAG_ACTIVITY_NEW_TASK);
+            DiagLog.log("Atualizacao: abrindo instalador " + uri);
+            startActivity(i);
+            // Mantem o pendente: se cancelar o instalador, o logo
+            // oferece instalar de novo sem baixar outra vez.
+        } catch (Exception e) {
+            DiagLog.log("Atualizacao: instalador falhou: " + e
+                    + "; fallback navegador");
+            toast("Não foi possível abrir o instalador. Abrindo no navegador…");
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW,
+                        Uri.parse(pendingUpdateUrl)));
+            } catch (Exception ignored) {}
+        }
     }
 }

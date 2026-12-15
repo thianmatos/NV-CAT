@@ -39,6 +39,10 @@ Um aparelho grava, todos os outros assistem:
 
 Sem querer instalar nada, a família também pode assistir pelo [site companheiro](https://thianmatos.github.io/nvcat-site/).
 
+### Atualizações (v1.25 / Viewer v0.9)
+
+Os dois apps avisam dentro do app quando há atualização: uma faixa **"Atualização disponível"** aparece abaixo do cabeçalho ao abrir (verificação no máximo 1x/dia) e tocar nela abre a janela de atualização. Também dá para tocar no **logo** a qualquer momento para verificar na hora. O download é dentro do app, com progresso, e a instalação é por cima, sem perder configurações nem gravações.
+
 ## Instalação
 
 Baixe os APKs mais recentes em [Releases](https://github.com/thianmatos/NV-CAT/releases): **NV-CAT** no aparelho que vai gravar e **NV-CAT Viewer** nos aparelhos de quem vai assistir. Instale no Android (pode ser preciso permitir instalação de fontes desconhecidas). Requer Android 6.0+ e câmeras ONVIF/RTSP na mesma rede Wi-Fi.

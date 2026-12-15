@@ -224,6 +224,14 @@ public class MainActivity extends Activity {
     private long pendingUpdateDownloadId = -1;
     private String pendingUpdateName = "";
     private BroadcastReceiver updateReceiver;
+    // Aviso de atualizacao dentro do app (pedido do Christian,
+    // 15/12): faixa discreta abaixo do cabecalho ao abrir, sem
+    // precisar tocar no logo e sem perturbar a gravacao (so
+    // interface; rede continua no maximo 1x/dia e o aviso usa
+    // o resultado guardado).
+    private LinearLayout updateBanner;
+    private TextView updateBannerText;
+    private boolean updateBannerDismissed = false;
     private long lastProbeAt = 0;
 
     // ---------- tema / paleta pastel ----------
@@ -1539,6 +1547,55 @@ public class MainActivity extends Activity {
     private static final String UPDATE_API =
             "https://api.github.com/repos/thianmatos/NV-CAT/releases/latest";
 
+    // Guarda a atualizacao conhecida para o aviso aparecer
+    // ja ao abrir, sem rede (rede so 1x/dia).
+    private void cacheUpdateAvailable(String version, long size,
+                                      String body, String url,
+                                      String name) {
+        prefs().edit()
+                .putString("update_avail_version", version)
+                .putLong("update_avail_size", size)
+                .putString("update_avail_body", body == null ? "" : body)
+                .putString("update_avail_url", url)
+                .putString("update_avail_name", name)
+                .apply();
+        refreshUpdateBanner();
+    }
+    private void clearCachedUpdate() {
+        prefs().edit().remove("update_avail_version")
+                .remove("update_avail_size")
+                .remove("update_avail_body")
+                .remove("update_avail_url")
+                .remove("update_avail_name").apply();
+        refreshUpdateBanner();
+    }
+    private void refreshUpdateBanner() {
+        if (updateBanner == null || updateBannerText == null) return;
+        String pendVer = prefs().getString("update_pending_version", "");
+        boolean baixada = !pendVer.isEmpty()
+                && compareVersions(pendVer, appVersion()) > 0
+                && pendingDownloadedApk() != null;
+        String ver = baixada ? pendVer
+                : prefs().getString("update_avail_version", "");
+        boolean mostrar = !updateBannerDismissed && !ver.isEmpty()
+                && compareVersions(ver, appVersion()) > 0;
+        updateBanner.setVisibility(mostrar ? View.VISIBLE : View.GONE);
+        if (mostrar) updateBannerText.setText(baixada
+                ? "Atualização baixada (v" + ver
+                        + ") — toque para instalar"
+                : "Atualização disponível: v" + ver
+                        + " — toque para atualizar");
+    }
+    private void onUpdateBannerTap() {
+        if (pendingDownloadedApk() != null) { onLogoUpdateTap(); return; }
+        String ver = prefs().getString("update_avail_version", "");
+        String url = prefs().getString("update_avail_url", "");
+        if (ver.isEmpty() || url.isEmpty()) { checkForUpdate(true); return; }
+        showUpdateDialog(ver, prefs().getLong("update_avail_size", 0),
+                prefs().getString("update_avail_body", ""), url,
+                prefs().getString("update_avail_name", ""));
+    }
+
     private void maybeSilentUpdateCheck() {
         if (isFinishing()) return;
         if (!prefs().getBoolean("tutorial_visto", false)) return;
@@ -1791,14 +1848,21 @@ public class MainActivity extends Activity {
                                 + " ultima=" + latest);
                         if (compareVersions(latest, appVersion()) > 0
                                 && fUrl != null && !fUrl.isEmpty()) {
-                            showUpdateDialog(latest, fSize, fBody, fUrl, fName);
-                        } else if (manual
-                                && compareVersions(latest, appVersion()) > 0) {
+                            cacheUpdateAvailable(latest, fSize, fBody,
+                                    fUrl, fName);
+                            // Automatico: so a faixa dentro do app
+                            // (discreta, nao perturba a gravacao).
+                            // Manual (logo): janela completa.
+                            if (manual) showUpdateDialog(latest, fSize,
+                                    fBody, fUrl, fName);
+                        } else if (compareVersions(latest, appVersion()) <= 0) {
+                            clearCachedUpdate();
+                            if (manual)
+                                toast("Você já está na versão mais recente");
+                        } else if (manual) {
                             DiagLog.log("Atualizacao: sem asset para o canal "
                                     + getPackageName());
                             toast("Ainda não há atualização publicada para esta versão.");
-                        } else if (manual) {
-                            toast("Você já está na versão mais recente");
                         }
                     }
                 });
@@ -2057,6 +2121,7 @@ public class MainActivity extends Activity {
                     handler.post(new Runnable() {
                         @Override public void run() {
                             dialog.dismiss();
+                            refreshUpdateBanner();
                             if (canInstallPackages()) launchUpdateInstaller();
                             else requestInstallPermission();
                         }
@@ -2161,6 +2226,34 @@ public class MainActivity extends Activity {
         row.addView(texts, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         content.addView(row, matchWrap(0));
+        updateBanner = new LinearLayout(this);
+        updateBanner.setOrientation(LinearLayout.HORIZONTAL);
+        updateBanner.setGravity(Gravity.CENTER_VERTICAL);
+        updateBanner.setBackground(rounded(Color.rgb(250, 238, 222), 18));
+        updateBanner.setPadding(dp(16), dp(10), dp(8), dp(10));
+        updateBannerText = text("", isTv() ? 17 : 15,
+                Color.rgb(55, 48, 38), true);
+        updateBanner.addView(updateBannerText,
+                new LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView fecharAviso = text("✕", 16, Color.rgb(55, 48, 38), true);
+        fecharAviso.setPadding(dp(10), dp(4), dp(10), dp(4));
+        fecharAviso.setContentDescription("Esconder aviso de atualização");
+        fecharAviso.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                updateBannerDismissed = true;
+                refreshUpdateBanner();
+            }
+        });
+        updateBanner.addView(fecharAviso);
+        updateBanner.setClickable(true);
+        updateBanner.setFocusable(true);
+        updateBanner.setFocusableInTouchMode(false);
+        updateBanner.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { onUpdateBannerTap(); }
+        });
+        content.addView(updateBanner, matchWrap(10));
+        refreshUpdateBanner();
     }
 
     // ---------- presenca na rede (online/offline) ----------

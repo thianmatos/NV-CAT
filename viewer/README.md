@@ -92,7 +92,6 @@ bash build.sh   # gera ~/workspace/your_files/NV-CAT Viewer v0.8.apk
 - Trecho cruzando vários segmentos da nuvem baixa cada segmento;
   trecho longo pode demorar. Marca d'água do trecho re-encoda
   (igual ao NV-CAT).
-- Sem atualização automática/GitHub: protótipo local, não publicado.
 
 ## Convites de família (v0.2, 15/12/2026)
 
@@ -147,3 +146,20 @@ cai na aba Galeria).
 Layout Gravações: botões de data (‹ data ›) em cima da
 timeline e zoom (24h/6h/1h/10min) embaixo dela, distribuídos
 por peso na largura da coluna — sem scroll horizontal.
+
+## Atualização (v0.9, 15/12/2026)
+
+Mesmo sistema do NV-CAT original: tocar no logo do cabeçalho
+verifica atualização e verificação silenciosa no máximo 1x/dia
+ao abrir (aviso automático de versão nova). Procura na release
+mais recente de thianmatos/NV-CAT o asset
+`NV-CAT.Viewer.vX.Y.apk` e compara com a própria versão (a
+versão do Viewer é independente da tag da release). Janela de
+atualização igual à do original: card com logo, pílula
+versão/tamanho, "O que há de novo", Atualizar depois / Atualizar
+agora; download dentro do app com progresso em %, instalador via
+UpdateFileProvider próprio (autoridade
+com.christian.nvcat.viewer.updatefiles), permissão de instalar
+apps quando falta, e toque no logo oferecendo Instalar agora /
+Baixar novamente / Depois se já houver APK baixado e não
+instalado. Falha de download/instalador cai para o navegador.
