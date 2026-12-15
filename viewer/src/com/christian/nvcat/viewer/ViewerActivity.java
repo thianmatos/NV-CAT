@@ -4833,21 +4833,56 @@ public class ViewerActivity extends Activity {
         back.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { voltarGaleria(); }
         });
-        LinearLayout.LayoutParams backLp = matchWrap(12);
-        backLp.height = dp(48);
-        box.addView(back, backLp);
+        // Tablet/tela larga (>=720dp): igual ao visualizador
+        // de gravacoes -- midia a esquerda, controles/info a
+        // direita, pra foto/trecho nao ficar enorme na tela
+        // (pedido do Christian, 15/12). Celular: empilha como
+        // estava, sem mudanca.
+        boolean lado = larguraDp() >= 720;
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setBackground(round(CARD, 20));
         card.setPadding(dp(14), dp(14), dp(14), dp(14));
+        LinearLayout split = new LinearLayout(this);
+        split.setOrientation(lado ? LinearLayout.HORIZONTAL
+                : LinearLayout.VERTICAL);
+        LinearLayout esquerda = pagina();
+        LinearLayout direita = pagina();
+        if (lado) {
+            split.addView(esquerda, new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.6f));
+            LinearLayout.LayoutParams rp =
+                    new LinearLayout.LayoutParams(0,
+                            ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            rp.leftMargin = dp(16);
+            split.addView(direita, rp);
+        } else {
+            split.addView(esquerda);
+            split.addView(direita);
+        }
+        LinearLayout.LayoutParams backLp = matchWrap(12);
+        backLp.height = dp(48);
+        if (lado) {
+            // Voltar mora na coluna de controles, nao vira
+            // pilula gigante atravessando o tablet.
+            LinearLayout.LayoutParams blp = matchWrap(0);
+            blp.height = dp(48);
+            direita.addView(back, blp);
+        } else {
+            box.addView(back, backLp);
+        }
+        card.addView(split);
         box.addView(card, matchWrap(12));
         if (item.video) {
             FrameLayout vFrame = new FrameLayout(this);
             vFrame.setBackground(round(Color.BLACK, 18));
             vFrame.setClipToOutline(true);
+            int colunaDp = lado
+                    ? (larguraDp() - 92) * 16 / 26
+                    : larguraDp() - 76;
             int videoH = Math.max(160, Math.min(520,
-                    (larguraDp() - 76) * 9 / 16));
-            card.addView(vFrame, new LinearLayout.LayoutParams(
+                    colunaDp * 9 / 16));
+            esquerda.addView(vFrame, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, dp(videoH)));
             TextureView texture = new TextureView(this);
             texture.setContentDescription("Trecho " + item.name
@@ -4874,7 +4909,7 @@ public class ViewerActivity extends Activity {
             vFrame.addView(fsBtn, fsLp);
             LinearLayout controls =
                     controlesTrechoGaleria(item, false);
-            card.addView(controls, matchWrap(12));
+            direita.addView(controls, matchWrap(12));
             final Button ppBtn =
                     (Button) ((Object[]) controls.getTag())[0];
             texture.setOnClickListener(new View.OnClickListener() {
@@ -4911,7 +4946,7 @@ public class ViewerActivity extends Activity {
             fsFotoLp.gravity = Gravity.TOP | Gravity.RIGHT;
             fsFotoLp.topMargin = dp(10); fsFotoLp.rightMargin = dp(10);
             imgFrame.addView(fsBtnFoto, fsFotoLp);
-            card.addView(imgFrame, new LinearLayout.LayoutParams(
+            esquerda.addView(imgFrame, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT));
             carregarFotoGaleria(img, item,
@@ -4920,8 +4955,8 @@ public class ViewerActivity extends Activity {
         SimpleDateFormat fmt = new SimpleDateFormat(
                 "dd/MM/yyyy HH:mm:ss", Locale.US);
         TextView nome = text(item.name, 15, INK, true);
-        card.addView(nome, matchWrap(12));
-        card.addView(text(fmt.format(new Date(item.modifiedMs))
+        direita.addView(nome, matchWrap(12));
+        direita.addView(text(fmt.format(new Date(item.modifiedMs))
                 + " · " + fmtTamanhoGaleria(item.size)
                 + (item.legacy
                         ? " · pasta antiga da câmera"
@@ -4961,7 +4996,7 @@ public class ViewerActivity extends Activity {
                 new LinearLayout.LayoutParams(0, dp(48), 1f);
         nextLp.leftMargin = dp(8);
         navRow.addView(next, nextLp);
-        card.addView(navRow, matchWrap(14));
+        direita.addView(navRow, matchWrap(14));
         LinearLayout actionRow = row();
         Button share = pill("Compartilhar", BLUE, Color.WHITE);
         pintarBotaoFerramenta(share, R.drawable.ic_share,
@@ -5036,7 +5071,7 @@ public class ViewerActivity extends Activity {
                 new LinearLayout.LayoutParams(0, dp(48), 1f);
         delLp.leftMargin = dp(8);
         actionRow.addView(delete, delLp);
-        card.addView(actionRow, matchWrap(10));
+        direita.addView(actionRow, matchWrap(10));
     }
 
     private void entrarGaleriaTelaCheia() {
