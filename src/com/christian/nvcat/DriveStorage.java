@@ -391,6 +391,7 @@ public final class DriveStorage {
 
     public static void kick(final Context ctx) {
         if (ctx == null) return;
+        kickShareWorker(ctx);
         startPresenceHeartbeat(ctx);
         final Context app = ctx.getApplicationContext();
         synchronized (DriveStorage.class) {
@@ -446,6 +447,7 @@ public final class DriveStorage {
                 // (manifesto da nuvem que o site le). Falha aqui
                 // nunca desfaz o upload nem trava a fila.
                 recordUploaded(ctx, head, file, fileId);
+                enfileirarCompartilhar(ctx, fileId);
                 SharedPreferences p = prefs(ctx);
                 p.edit().putLong("uploaded_count", uploadedCount(ctx) + 1)
                         .putLong("uploaded_bytes",
@@ -787,19 +789,325 @@ public final class DriveStorage {
         return ensureFolder(ctx, token, "NV-CAT", null);
     }
 
-    private static void compartilharReader(String token, String fileId,
-                                           String email) throws Exception {
+    private static String compartilharReader(String token, String fileId,
+                                             String email,
+                                             boolean notificar)
+            throws Exception {
         JSONObject body = new JSONObject();
         body.put("type", "user");
         body.put("role", "reader");
         body.put("emailAddress", email);
-        String msg = "Voce foi convidado para assistir as gravacoes "
-                + "das cameras da familia no NV-CAT Viewer. "
-                + "Instale o NV-CAT Viewer e entre com esta conta Google.";
-        postJson("https://www.googleapis.com/drive/v3/files/" + enc(fileId)
-                + "/permissions?sendNotificationEmail=true&emailMessage="
-                + enc(msg) + "&fields=id,emailAddress,role",
-                body.toString(), token);
+        String url = "https://www.googleapis.com/drive/v3/files/"
+                + enc(fileId) + "/permissions?fields=id,emailAddress,role"
+                + "&sendNotificationEmail=" + (notificar ? "true" : "false");
+        if (notificar) {
+            String msg = "Voce foi convidado para assistir as gravacoes "
+                    + "das cameras da familia no NV-CAT Viewer. "
+                    + "Instale o NV-CAT Viewer e entre com esta conta Google.";
+            url += "&emailMessage=" + enc(msg);
+        }
+        JSONObject r = postJson(url, body.toString(), token);
+        return r.optString("id", "");
+    }
+    private static void compartilharReader(String token, String fileId,
+                                           String email) throws Exception {
+        compartilharReader(token, fileId, email, true);
+    }
+
+    // ---------- Compartilhar segmentos com convidados ----------
+    // Causa raiz (campo 15/12/2026): pasta/index/presence eram
+    // compartilhados no convite, mas cada segmento novo subia SEM
+    // permissao individual; com drive.file o Viewer do convidado
+    // recebia HTTP 404 ao baixar pelo fileId e dependia do
+    // provedor SAF (que congela em cache). Correcao: fila
+    // persistente assincrona que aplica reader (sem e-mail) em
+    // cada segmento/index/presence para cada convidado ativo,
+    // guarda o permissionId p/ revogar depois, retry com backoff
+    // e ritmo limitado (1 a cada ~250 ms) p/ nao bater rate limit.
+    private static final Object SHARE_LOCK = new Object();
+    private static volatile boolean shareWorkerRunning = false;
+    private static final int RETROATIVO_MAX = 500;
+
+    private static java.util.List<String> convidadosLocais(Context ctx) {
+        java.util.List<String> out = new ArrayList<String>();
+        String raw = prefs(ctx).getString("familia_convidados", "");
+        for (String e : raw.split("\n")) {
+            e = e.trim().toLowerCase();
+            if (!e.isEmpty() && !out.contains(e)) out.add(e);
+        }
+        return out;
+    }
+    private static void salvarConvidadoLocal(Context ctx, String email,
+                                             boolean adicionar) {
+        java.util.List<String> lista = convidadosLocais(ctx);
+        String e = email.trim().toLowerCase();
+        if (adicionar) { if (!lista.contains(e)) lista.add(e); }
+        else lista.remove(e);
+        StringBuilder sb = new StringBuilder();
+        for (String x : lista) sb.append(x).append("\n");
+        prefs(ctx).edit().putString("familia_convidados",
+                sb.toString()).apply();
+    }
+
+    private static File shareQueueFile(Context ctx) {
+        return new File(ctx.getFilesDir(), "drive-share-queue.tsv");
+    }
+    private static File sharePermsFile(Context ctx) {
+        return new File(ctx.getFilesDir(), "drive-share-perms.tsv");
+    }
+    // linhas: acao(S/R) \t fileId \t email \t permissionId \t tentativas \t proximaMs
+    private static java.util.List<String[]> lerTsv(File f) {
+        java.util.List<String[]> out = new ArrayList<String[]>();
+        if (!f.exists()) return out;
+        try {
+            BufferedReader r = new BufferedReader(new InputStreamReader(
+                    new FileInputStream(f), UTF8));
+            String line;
+            while ((line = r.readLine()) != null) {
+                String[] p = line.split("\t", -1);
+                if (p.length >= 3) out.add(p);
+            }
+            r.close();
+        } catch (Exception e) {
+            DiagLog.log("Familia: leitura de " + f.getName()
+                    + " falhou: " + safe(e));
+        }
+        return out;
+    }
+    private static void escreverTsv(File f, java.util.List<String[]> rows) {
+        File tmp = new File(f.getParentFile(), f.getName() + ".tmp");
+        try {
+            FileOutputStream out = new FileOutputStream(tmp);
+            for (String[] p : rows) {
+                StringBuilder sb = new StringBuilder();
+                for (int i = 0; i < p.length; i++) {
+                    if (i > 0) sb.append("\t");
+                    sb.append(p[i] == null ? "" : p[i]);
+                }
+                out.write((sb.toString() + "\n").getBytes(UTF8));
+            }
+            out.close();
+            if (!tmp.renameTo(f)) {
+                FileOutputStream direct = new FileOutputStream(f);
+                FileInputStream in = new FileInputStream(tmp);
+                byte[] buf = new byte[8192]; int n;
+                while ((n = in.read(buf)) > 0) direct.write(buf, 0, n);
+                in.close(); direct.close(); tmp.delete();
+            }
+        } catch (Exception e) {
+            DiagLog.log("Familia: escrita de " + f.getName()
+                    + " falhou: " + safe(e));
+        }
+    }
+    private static boolean jaCompartilhado(Context ctx, String fileId,
+                                           String email) {
+        for (String[] p : lerTsv(sharePermsFile(ctx)))
+            if (p[0].equals(fileId) && p[1].equalsIgnoreCase(email))
+                return true;
+        return false;
+    }
+    // Enfileira reader p/ todos os convidados ativos (nao bloqueia).
+    static void enfileirarCompartilhar(Context ctx, String fileId) {
+        if (ctx == null || fileId == null || fileId.isEmpty()) return;
+        java.util.List<String> guests = convidadosLocais(ctx);
+        if (guests.isEmpty()) return;
+        synchronized (SHARE_LOCK) {
+            java.util.List<String[]> q = lerTsv(shareQueueFile(ctx));
+            boolean mudou = false;
+            for (String email : guests) {
+                if (jaCompartilhado(ctx, fileId, email)) continue;
+                boolean naFila = false;
+                for (String[] p : q)
+                    if ("S".equals(p[0]) && p[1].equals(fileId)
+                            && p[2].equalsIgnoreCase(email)) naFila = true;
+                if (naFila) continue;
+                q.add(new String[]{"S", fileId, email, "", "0", "0"});
+                mudou = true;
+            }
+            if (mudou) escreverTsv(shareQueueFile(ctx), q);
+        }
+        kickShareWorker(ctx);
+    }
+    private static void kickShareWorker(final Context ctx) {
+        if (ctx == null) return;
+        final Context app = ctx.getApplicationContext();
+        synchronized (DriveStorage.class) {
+            if (shareWorkerRunning) return;
+            shareWorkerRunning = true;
+        }
+        Thread t = new Thread(new Runnable() {
+            @Override public void run() {
+                try { shareWorkerLoop(app); }
+                catch (Exception e) {
+                    DiagLog.log("Familia: trabalhador de compartilhamento "
+                            + "parou: " + safe(e));
+                } finally {
+                    synchronized (DriveStorage.class) {
+                        shareWorkerRunning = false;
+                    }
+                }
+            }
+        }, "nvcat-familia-share");
+        t.setDaemon(true);
+        t.start();
+    }
+    private static volatile boolean convidadosSincronizados = false;
+    private static void shareWorkerLoop(Context ctx) throws Exception {
+        // Bootstrap: convite feito antes desta versao nao esta na
+        // lista local. Uma vez por processo, le quem tem acesso a
+        // pasta, salva local e enfileira o retroativo deles.
+        if (!convidadosSincronizados && loggedIn(ctx)
+                && networkAllowed(ctx)) {
+            convidadosSincronizados = true;
+            try {
+                java.util.List<Convidado> atuais = listarConvidados(ctx);
+                for (Convidado c : atuais)
+                    retroativoConvidado(ctx, c.email);
+                if (!atuais.isEmpty())
+                    DiagLog.log("Familia: " + atuais.size()
+                            + " convidado(s) sincronizado(s) da pasta; "
+                            + "segmentos novos passam a ser "
+                            + "compartilhados automaticamente.");
+            } catch (Exception e) {
+                convidadosSincronizados = false;
+                DiagLog.log("Familia: sincronizar convidados falhou: "
+                        + safe(e));
+            }
+        }
+        int feitos = 0;
+        while (true) {
+            String[] head;
+            synchronized (SHARE_LOCK) {
+                java.util.List<String[]> q = lerTsv(shareQueueFile(ctx));
+                if (q.isEmpty()) {
+                    if (feitos > 0)
+                        DiagLog.log("Familia: compartilhamento em dia ("
+                                + feitos + " permissao(oes) aplicada(s)"
+                                + " nesta rodada).");
+                    return;
+                }
+                head = q.get(0);
+            }
+            if (!loggedIn(ctx) || !networkAllowed(ctx)) {
+                Thread.sleep(30000);
+                continue;
+            }
+            long nextTry = head.length > 5 ? parseLong(head[5]) : 0;
+            long wait = nextTry - System.currentTimeMillis();
+            if (wait > 0) { Thread.sleep(Math.min(wait, 60000)); continue; }
+            String acao = head[0], fileId = head[1], email = head[2];
+            try {
+                String token = accessToken(ctx);
+                if (token == null || token.isEmpty())
+                    throw new Exception("sem token");
+                if ("R".equals(acao)) {
+                    String permId = head.length > 3 ? head[3] : "";
+                    if (!permId.isEmpty()) {
+                        HttpURLConnection c = open(
+                            "https://www.googleapis.com/drive/v3/files/"
+                            + enc(fileId) + "/permissions/" + enc(permId));
+                        c.setRequestMethod("DELETE");
+                        c.setRequestProperty("Authorization",
+                                "Bearer " + token);
+                        int code = c.getResponseCode();
+                        drain(c);
+                        if (code >= 400 && code != 404)
+                            throw new Exception("Drive HTTP " + code);
+                    }
+                    synchronized (SHARE_LOCK) {
+                        java.util.List<String[]> perms =
+                                lerTsv(sharePermsFile(ctx));
+                        java.util.List<String[]> keep =
+                                new ArrayList<String[]>();
+                        for (String[] p : perms)
+                            if (!(p[0].equals(fileId)
+                                    && p[1].equalsIgnoreCase(email)))
+                                keep.add(p);
+                        escreverTsv(sharePermsFile(ctx), keep);
+                    }
+                } else {
+                    String permId = compartilharReader(token, fileId,
+                            email, false);
+                    synchronized (SHARE_LOCK) {
+                        java.util.List<String[]> perms =
+                                lerTsv(sharePermsFile(ctx));
+                        boolean existe = false;
+                        for (String[] p : perms)
+                            if (p[0].equals(fileId)
+                                    && p[1].equalsIgnoreCase(email))
+                                existe = true;
+                        if (!existe) {
+                            perms.add(new String[]{fileId, email, permId});
+                            escreverTsv(sharePermsFile(ctx), perms);
+                        }
+                    }
+                }
+                synchronized (SHARE_LOCK) {
+                    java.util.List<String[]> q = lerTsv(shareQueueFile(ctx));
+                    if (!q.isEmpty()) q.remove(0);
+                    escreverTsv(shareQueueFile(ctx), q);
+                }
+                feitos++;
+                Thread.sleep(250); // ritmo anti rate-limit
+            } catch (Exception e) {
+                String msg = safe(e);
+                // 404: arquivo sumiu (teto apagou) -- descarta.
+                boolean descartar = msg.contains("404");
+                synchronized (SHARE_LOCK) {
+                    java.util.List<String[]> q = lerTsv(shareQueueFile(ctx));
+                    if (!q.isEmpty()) {
+                        if (descartar) q.remove(0);
+                        else {
+                            String[] h = q.get(0);
+                            int tent = (h.length > 4
+                                    ? (int) parseLong(h[4]) : 0) + 1;
+                            long backoff = Math.min(15L * 60L * 1000L,
+                                    30000L << Math.min(tent, 5));
+                            q.set(0, new String[]{h[0], h[1], h[2],
+                                    h.length > 3 ? h[3] : "",
+                                    String.valueOf(tent),
+                                    String.valueOf(
+                                        System.currentTimeMillis()
+                                        + backoff)});
+                            DiagLog.log("Familia: compartilhar " + acao
+                                    + " falhou (" + msg + "); nova "
+                                    + "tentativa em " + (backoff / 1000)
+                                    + "s.");
+                        }
+                    }
+                    escreverTsv(shareQueueFile(ctx), q);
+                }
+                Thread.sleep(descartar ? 250 : 5000);
+            }
+        }
+    }
+    // Ao convidar: compartilha retroativamente os segmentos
+    // recentes do index (limite) + index/presence.
+    private static void retroativoConvidado(Context ctx, String email) {
+        synchronized (SHARE_LOCK) {
+            java.util.List<String[]> q = lerTsv(shareQueueFile(ctx));
+            java.util.List<Tracked> tracked;
+            synchronized (INDEX_LOCK) { tracked = readTracking(ctx); }
+            int inicio = Math.max(0, tracked.size() - RETROATIVO_MAX);
+            int n = 0;
+            for (int i = inicio; i < tracked.size(); i++) {
+                String fid = tracked.get(i).fileId;
+                if (fid == null || fid.isEmpty()) continue;
+                if (jaCompartilhado(ctx, fid, email)) continue;
+                boolean naFila = false;
+                for (String[] p : q)
+                    if ("S".equals(p[0]) && p[1].equals(fid)
+                            && p[2].equalsIgnoreCase(email)) naFila = true;
+                if (naFila) continue;
+                q.add(new String[]{"S", fid, email, "", "0", "0"});
+                n++;
+            }
+            escreverTsv(shareQueueFile(ctx), q);
+            DiagLog.log("Familia: retroativo p/ " + email + ": " + n
+                    + " segmento(s) recente(s) na fila de "
+                    + "compartilhamento (limite " + RETROATIVO_MAX + ").");
+        }
+        kickShareWorker(ctx);
     }
 
     public static String convidarFamilia(Context ctx, String email)
@@ -822,8 +1130,10 @@ public final class DriveStorage {
                 }
             }
         }
+        salvarConvidadoLocal(ctx, e, true);
+        retroativoConvidado(ctx, e);
         DiagLog.log("Familia: convite enviado para " + e
-                + " (reader na pasta NV-CAT).");
+                + " (reader na pasta NV-CAT + segmentos).");
         return codigoConvite(ctx);
     }
 
@@ -849,6 +1159,10 @@ public final class DriveStorage {
             c.papel = o.optString("role", "");
             if (!c.email.isEmpty()) out.add(c);
         }
+        // Mantem a lista local (usada p/ compartilhar segmentos
+        // novos) em dia com quem realmente tem acesso a pasta --
+        // cobre convites feitos antes desta versao.
+        for (Convidado c : out) salvarConvidadoLocal(ctx, c.email, true);
         return out;
     }
 
@@ -888,6 +1202,27 @@ public final class DriveStorage {
                 if (code >= 200 && code < 300) removidas++;
             }
         }
+        salvarConvidadoLocal(ctx, email, false);
+        synchronized (SHARE_LOCK) {
+            java.util.List<String[]> q = lerTsv(shareQueueFile(ctx));
+            java.util.List<String[]> keep = new ArrayList<String[]>();
+            for (String[] p : q)
+                if (!("S".equals(p[0])
+                        && p[2].equalsIgnoreCase(email))) keep.add(p);
+            int revogacoes = 0;
+            for (String[] p : lerTsv(sharePermsFile(ctx))) {
+                if (p[1].equalsIgnoreCase(email)) {
+                    keep.add(new String[]{"R", p[0], email,
+                            p.length > 2 ? p[2] : "", "0", "0"});
+                    revogacoes++;
+                }
+            }
+            escreverTsv(shareQueueFile(ctx), keep);
+            DiagLog.log("Familia: revogacao de " + email + ": "
+                    + revogacoes + " permissao(oes) de segmento(s) "
+                    + "na fila de remocao.");
+        }
+        kickShareWorker(ctx);
         DiagLog.log("Familia: convite de " + email + " revogado ("
                 + removidas + " permissao(oes) removida(s)).");
         if (removidas == 0)
@@ -1335,7 +1670,7 @@ public final class DriveStorage {
         String id = prefs(ctx).getString(cacheKey, "");
         if (!id.isEmpty()) {
             int code = patchJsonFile(token, id, json);
-            if (code == 200) return;
+            if (code == 200) { enfileirarCompartilhar(ctx, id); return; }
             if (code == 404) {
                 prefs(ctx).edit().remove(cacheKey).apply();
                 id = "";
@@ -1362,6 +1697,7 @@ public final class DriveStorage {
         int code = patchJsonFile(token, id, json);
         if (code != 200)
             throw new Exception("gravar " + name + " HTTP " + code);
+        enfileirarCompartilhar(ctx, id);
     }
 
     private static int patchJsonFile(String token, String id, String json)
