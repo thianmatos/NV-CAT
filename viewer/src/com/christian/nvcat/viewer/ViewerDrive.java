@@ -556,16 +556,54 @@ public class ViewerDrive {
         return p;
     }
 
+    // Arquivo de cache de um segmento (mesmo nome p/ Drive e
+    // SAF: canal+inicio identifica o segmento, o conteudo e
+    // imutavel). Compartilhado p/ pre-carregamento e
+    // reproducao enxergarem o mesmo arquivo.
+    public static File arquivoCache(Context ctx, Segmento seg) {
+        return new File(new File(ctx.getCacheDir(), "segmentos"),
+                "canal" + seg.canal + "_" + seg.inicioMs + ".mp4");
+    }
+
+    // Arquivo serve p/ tocar sem baixar/copiar de novo?
+    public static boolean arquivoValido(Segmento seg, File f) {
+        return f != null && f.isFile() && f.length() > 1024
+                && (seg.bytes <= 0 || f.length() == seg.bytes);
+    }
+
+    // Poda do cache: mantem os 12 .mp4 mais recentes. Arquivos
+    // .part (download/copia em andamento, inclusive do
+    // pre-carregamento) nunca sao apagados aqui.
+    static void podarCache(File dir, File manter) {
+        File[] todos = dir.listFiles();
+        if (todos == null) return;
+        List<File> mp4 = new ArrayList<File>();
+        for (File f : todos)
+            if (f.getName().endsWith(".mp4")) mp4.add(f);
+        if (mp4.size() <= 12) return;
+        Collections.sort(mp4, new Comparator<File>() {
+            @Override public int compare(File a, File b) {
+                return Long.compare(a.lastModified(),
+                        b.lastModified());
+            }
+        });
+        for (int i = 0; i < mp4.size() - 12; i++)
+            if (!mp4.get(i).equals(manter)) mp4.get(i).delete();
+    }
+
     // Baixa um segmento para o cache (reusa se ja baixado).
     public static File baixarSegmento(Context ctx, Segmento seg)
             throws Exception {
-        File dir = new File(ctx.getCacheDir(), "segmentos");
+        File out = arquivoCache(ctx, seg);
+        File dir = out.getParentFile();
         if (!dir.exists()) dir.mkdirs();
-        String nome = "canal" + seg.canal + "_" + seg.inicioMs + ".mp4";
-        File out = new File(dir, nome);
-        if (out.isFile() && out.length() > 1024
-                && (seg.bytes <= 0 || out.length() == seg.bytes))
+        String nome = out.getName();
+        if (arquivoValido(seg, out)) {
+            // Toca o mtime: segmento em uso (atual/preload)
+            // nao pode ser podado por um download seguinte.
+            out.setLastModified(System.currentTimeMillis());
             return out;
+        }
         String token = accessToken(ctx);
         HttpURLConnection c = open(API + "/files/" + enc(seg.fileId)
                 + "?alt=media", token);
@@ -595,28 +633,33 @@ public class ViewerDrive {
                     : "Drive respondeu HTTP " + code;
             throw new Exception(dica);
         }
-        File tmp = new File(dir, nome + ".part");
-        InputStream in = c.getInputStream();
-        OutputStream os = new FileOutputStream(tmp);
-        byte[] buf = new byte[65536];
-        int n;
-        while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
-        os.close();
-        in.close();
-        if (out.exists()) out.delete();
-        tmp.renameTo(out);
-        // Cache enxuto: mantem os 12 segmentos mais recentes.
-        File[] todos = dir.listFiles();
-        if (todos != null && todos.length > 12) {
-            java.util.Arrays.sort(todos, new Comparator<File>() {
-                @Override public int compare(File a, File b) {
-                    return Long.compare(a.lastModified(),
-                            b.lastModified());
-                }
-            });
-            for (int i = 0; i < todos.length - 12; i++)
-                if (!todos[i].equals(out)) todos[i].delete();
+        // .part unico por thread: pre-carregamento, reproducao
+        // e trecho podem baixar em paralelo sem se pisarem
+        // (o dedupe na Activity evita o caso comum).
+        File tmp = new File(dir, nome + ".part."
+                + Thread.currentThread().getId() + "."
+                + System.nanoTime());
+        try {
+            InputStream in = c.getInputStream();
+            OutputStream os = new FileOutputStream(tmp);
+            try {
+                byte[] buf = new byte[65536];
+                int n;
+                while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+            } finally {
+                os.close();
+                in.close();
+            }
+            if (!tmp.renameTo(out)) {
+                if (out.exists()) out.delete();
+                if (!tmp.renameTo(out))
+                    throw new Exception("nao consegui guardar "
+                            + "o segmento no cache");
+            }
+        } finally {
+            if (tmp.exists()) tmp.delete();
         }
+        podarCache(dir, out);
         return out;
     }
 

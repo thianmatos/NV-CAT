@@ -3072,6 +3072,10 @@ public class CamRecorder {
         boolean announced = false;
         int segmentMaxFrame = 0;
         long segmentSamples = 0;
+        // Autocura teimosa: quadros-chave ESCRITOS neste segmento.
+        // Zero aqui + zero IDR verdadeiro no arquivo fechado de
+        // ~60s = confirmacao forte (ver maybeAutoHealTeimosa).
+        long segmentKeyFrames = 0;
         boolean bandVps = false, bandSps = false, bandPps = false;
         String treeDay = "";
         File segmentFile = null;
@@ -3473,7 +3477,8 @@ public class CamRecorder {
                 session.recorderActive = false;
                 if (muxer != null) {
                     closeSegment(muxer, segmentFile, session, segmentSamples,
-                        System.currentTimeMillis() - segmentStart);
+                        System.currentTimeMillis() - segmentStart, false,
+                        hevc, segmentKeyFrames);
                     muxer = null; segmentFile = null;
                     log(session, "Segmento fechado (gravacao desligada, ao vivo continua).");
                 }
@@ -3491,7 +3496,8 @@ public class CamRecorder {
                     && System.currentTimeMillis() - segmentStart > 60 * 1000) {
                 boolean discard = session.motionOnly && segmentMaxFrame < 12000;
                 closeSegment(muxer, segmentFile, session, segmentSamples,
-                        System.currentTimeMillis() - segmentStart, discard);
+                        System.currentTimeMillis() - segmentStart, discard,
+                        hevc, segmentKeyFrames);
                 muxer = null; segmentFile = null;
                 if (discard)
                     log(session, "Segmento sem movimento descartado.");
@@ -3593,6 +3599,7 @@ public class CamRecorder {
                 segmentFile = file;
                 segmentMaxFrame = 0;
                 segmentSamples = 0;
+                segmentKeyFrames = 0;
                 // v0.26: MP4 fragmentado proprio (moof/mdat a cada
                 // ~2s, sync por fragmento). Queda perde so o
                 // fragmento aberto; o resto continua tocavel.
@@ -3704,6 +3711,7 @@ public class CamRecorder {
                     pendingAac.clear();
                 }
                 segmentSamples++;
+                if (keyFrame) segmentKeyFrames++;
                 session.currentFragments = muxer.fragments;
             } catch (Exception e) {
                 log(session, "Erro ao gravar frame: " + e.getMessage());
@@ -3713,14 +3721,16 @@ public class CamRecorder {
                     && System.currentTimeMillis() - segmentStart > 60 * 1000) {
                 boolean discard = session.motionOnly && segmentMaxFrame < 12000;
                 closeSegment(muxer, segmentFile, session, segmentSamples,
-                        System.currentTimeMillis() - segmentStart, discard);
+                        System.currentTimeMillis() - segmentStart, discard,
+                        hevc, segmentKeyFrames);
                 muxer = null; segmentFile = null;
                 if (discard)
                     log(session, "Segmento sem movimento descartado.");
             }
         }
         if (muxer != null) closeSegment(muxer, segmentFile, session, segmentSamples,
-                        System.currentTimeMillis() - segmentStart);
+                        System.currentTimeMillis() - segmentStart, false,
+                        hevc, segmentKeyFrames);
         } finally {
             if (audioPipeF != null) {
                 log(session, "Audio: fim da sessao, pacotes="
@@ -3734,20 +3744,121 @@ public class CamRecorder {
         }
     }
 
+    // ---------- autocura da camera teimosa (sem IDR) ----------
+    // Confirmacao FORTE, nunca palpite de 2s: segmento H.264
+    // FECHADO e validado, ~60s de parede E de arquivo, muitas
+    // amostras, zero quadro-chave escrito ao vivo E zero IDR
+    // verdadeiro na varredura do arquivo (Fmp4.trueKeyframePts,
+    // a mesma que rejeita IDR falso de fragmento). So entao:
+    //   - sem opt-out: liga ch<N>_legacy + ch<N>_convert sozinho
+    //     e marca ch<N>_teimosa_auto (alerta na Home/Editar);
+    //   - com opt-out (usuario desligou um dos toggles na mao):
+    //     NAO religa nada; so marca detectada p/ o alerta
+    //     "detectada sem conversao" ficar visivel;
+    //   - ja ligado na mao: marca detectada, auto=false (nao
+    //     finge que foi o app).
+    // Ja detectada e resolvida (opt-out ou legado+conversao
+    // ligados) nao varre de novo: nada de reler arquivo a cada
+    // minuto no aparelho fraco. H.265 e segmento com IDR ao
+    // vivo nem chegam a varredura. Qualquer erro aqui e so log:
+    // fechar/publicar o segmento nunca depende da autocura.
+    private static void maybeAutoHealTeimosa(Session session, File done,
+                                             long wallMs, boolean hevc,
+                                             long segmentKeyFrames) {
+        try {
+            if (hevc || segmentKeyFrames > 0 || session.appContext == null)
+                return;
+            if (wallMs < 50000 || wallMs > 75000) return;
+            android.content.SharedPreferences prefs =
+                    session.appContext.getSharedPreferences(
+                            "nvcat", Context.MODE_PRIVATE);
+            String pk = "ch" + session.channel;
+            boolean detected = prefs.getBoolean(
+                    pk + "_teimosa_detected", false);
+            boolean optout = prefs.getBoolean(
+                    pk + "_teimosa_optout", false);
+            boolean legacy = prefs.getBoolean(pk + "_legacy", false);
+            boolean convert = prefs.getBoolean(pk + "_convert", false);
+            if (detected && (optout || (legacy && convert))) return;
+            byte[] data = Fmp4.readAll(done);
+            if (data == null) return;
+            Fmp4.Info info = Fmp4.parse(data);
+            // Duracao do arquivo so vale se o relogio dela nao
+            // estiver quebrado; correctedDurationUs() assume
+            // ~15fps e rejeitaria teimosa a 5 ou 30fps para
+            // sempre. Timing quebrado: parede (ja gated 50-75s)
+            // + amostras + IDR=0 carregam a confirmacao.
+            long fileMs = info.brokenTiming() ? wallMs
+                    : info.durationUs / 1000;
+            if (info.hevc || !info.playable()
+                    || fileMs < 50000 || fileMs > 75000
+                    || info.samples.size() < 120) {
+                log(session, "Autocura teimosa: candidato rejeitado "
+                        + done.getName() + " hevc=" + info.hevc
+                        + " durArquivo=" + (fileMs / 1000) + "s parede="
+                        + (wallMs / 1000) + "s amostras="
+                        + info.samples.size() + " timingQuebrado="
+                        + info.brokenTiming()
+                        + " (exige H.264 ~60s).");
+                return;
+            }
+            java.util.List<Long> idr = Fmp4.trueKeyframePts(data, info);
+            if (!idr.isEmpty()) {
+                log(session, "Autocura teimosa: candidato rejeitado "
+                        + done.getName() + ": IDR verdadeiro no arquivo="
+                        + idr.size() + " (ao vivo contou 0); nada muda.");
+                return;
+            }
+            // Confirmado: ~60s de H.264 sem nenhum IDR.
+            android.content.SharedPreferences.Editor ed = prefs.edit()
+                    .putBoolean(pk + "_teimosa_detected", true)
+                    .putLong(pk + "_teimosa_detected_at",
+                            System.currentTimeMillis());
+            String evidence = done.getName() + " durArquivo="
+                    + (fileMs / 1000) + "s parede=" + (wallMs / 1000)
+                    + "s amostras=" + info.samples.size()
+                    + " IDR=0 legado=" + legacy + " conversao=" + convert
+                    + " optout=" + optout;
+            if (optout) {
+                ed.putBoolean(pk + "_teimosa_auto", false);
+                boolean saved = ed.commit();
+                log(session, "TEIMOSA DETECTADA sem conversao (opt-out "
+                        + "manual respeitado, nada religado): " + evidence
+                        + " salvo=" + saved + ". Alerta na Home/Editar; "
+                        + "ligar um toggle na mao limpa o opt-out.");
+            } else if (legacy && convert) {
+                ed.putBoolean(pk + "_teimosa_auto", false);
+                boolean saved = ed.commit();
+                log(session, "TEIMOSA DETECTADA ja ligada manualmente "
+                        + "(legado+conversao ja estavam ligados): "
+                        + evidence + " salvo=" + saved + ".");
+            } else {
+                ed.putBoolean(pk + "_legacy", true)
+                        .putBoolean(pk + "_convert", true)
+                        .putBoolean(pk + "_teimosa_auto", true);
+                boolean saved = ed.commit();
+                log(session, "TEIMOSA DETECTADA: autocura ligou camera "
+                        + "antiga + conversao automaticamente neste "
+                        + "canal: " + evidence + " salvo=" + saved
+                        + ". Este segmento ja entra na conversao; "
+                        + "desligar na mao grava opt-out e nao religa "
+                        + "sozinho.");
+            }
+        } catch (Exception e) {
+            log(session, "Autocura teimosa falhou (segmento intacto): "
+                    + e);
+        }
+    }
+
     // Fecha o muxer, valida e so entao renomeia .part -> .mp4 e
     // publica. v0.25: segmento com amostras NUNCA e descartado --
     // se o stop() falhar ou a validacao reprovar, tenta reparo e,
     // em ultimo caso, mantem o arquivo para reparo manual, sempre
     // logando o motivo. Descarte so sem amostras/arquivo vazio.
     private static File closeSegment(Fmp4.Writer muxer, File part,
-                                     Session session, long samples,
-                                     long wallMs) {
-        return closeSegment(muxer, part, session, samples, wallMs, false);
-    }
-
-    private static File closeSegment(Fmp4.Writer muxer, File part,
                                      final Session session, long samples,
-                                     long wallMs, boolean discard) {
+                                     long wallMs, boolean discard,
+                                     boolean hevc, long segmentKeyFrames) {
         // Fechando: sai do estado "gravando agora"; o fechado entra
         // na lista pela varredura assim que renomeia/publica.
         if (part != null && part.getName().equals(session.currentFile)) {
@@ -3802,6 +3913,12 @@ public class CamRecorder {
                 return done;
             }
         }
+        // Autocura teimosa: confirmacao forte neste segmento
+        // fechado liga legado+conversao (salvo opt-out manual)
+        // ANTES da decisao de converter abaixo -- o segmento que
+        // confirma ja e convertido, nao so os seguintes.
+        maybeAutoHealTeimosa(session, done, wallMs, hevc,
+                segmentKeyFrames);
         if (discard) {
             if (!PublicStorage.deleteByPath(session.appContext,
                     done.getAbsolutePath())) done.delete();

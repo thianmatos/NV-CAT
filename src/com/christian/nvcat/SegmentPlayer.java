@@ -123,6 +123,15 @@ public class SegmentPlayer {
             @Override public void run() {
                 MediaCodec dec = null;
                 AudioTrack track = null;
+                // Agregados do audio (log unico ao fim da thread):
+                // bytes descartados em write parcial/erro e
+                // quantas vezes pausou+flushou por pausa/
+                // velocidade/busca.
+                long audioDiscardedBytes = 0;
+                int audioDiscardEvents = 0;
+                int audioWriteErrors = 0;
+                int audioMutes = 0;
+                boolean audioMuted = false;
                 try {
                     DiagLog.log("Playback audio: AAC " + rate + "Hz x"
                             + channels + " amostras=" + samples.size());
@@ -167,13 +176,44 @@ public class SegmentPlayer {
                             while (idx < samples.size()
                                     && samples.get(idx).ptsUs < pos) idx++;
                             try { dec.flush(); } catch (Exception ignored) {}
-                            try { track.pause(); track.flush(); track.play(); }
-                            catch (Exception ignored) {}
+                            try {
+                                track.pause(); track.flush();
+                                // Se esta mudo (pausa/velocidade/
+                                // busca), quem retoma e o bloco de
+                                // desmute abaixo; nao dar play aqui.
+                                if (!paused && speed == 1f && seekToUs < 0)
+                                    track.play();
+                            } catch (Exception ignored) {}
                         }
                         lastPos = pos;
                         if (paused || speed != 1f || seekToUs >= 0) {
+                            // Pause+flush de verdade: sem isso o
+                            // buffer do AudioTrack continuava
+                            // tocando apos pausar e voltava fora
+                            // de sincronia ao retomar.
+                            if (!audioMuted) {
+                                audioMuted = true;
+                                audioMutes++;
+                                try { track.pause(); track.flush(); }
+                                catch (Exception ignored) {}
+                            }
                             sleepQuiet(40);
                             continue;
+                        }
+                        if (audioMuted) {
+                            // Retomada sincronizada: descarta o
+                            // que ficou no decoder/track e
+                            // reposiciona na posicao atual do
+                            // video (nao toca audio velho em
+                            // velocidade para "alcancar").
+                            audioMuted = false;
+                            idx = 0;
+                            while (idx < samples.size()
+                                    && samples.get(idx).ptsUs < pos) idx++;
+                            try { dec.flush(); } catch (Exception ignored) {}
+                            try {
+                                track.pause(); track.flush(); track.play();
+                            } catch (Exception ignored) {}
                         }
                         boolean fed = false;
                         if (idx < samples.size()
@@ -197,13 +237,33 @@ public class SegmentPlayer {
                             int oidx = dec.dequeueOutputBuffer(info, 0);
                             if (oidx < 0) break;
                             drained = true;
-                            if (info.size > 0 && !paused && speed == 1f) {
-                                ByteBuffer buf = dec.getOutputBuffer(oidx);
-                                byte[] pcm = new byte[info.size];
-                                buf.position(info.offset);
-                                buf.get(pcm);
-                                track.write(pcm, 0, pcm.length,
-                                        AudioTrack.WRITE_NON_BLOCKING);
+                            if (info.size > 0) {
+                                if (!paused && speed == 1f) {
+                                    ByteBuffer buf =
+                                            dec.getOutputBuffer(oidx);
+                                    byte[] pcm = new byte[info.size];
+                                    buf.position(info.offset);
+                                    buf.get(pcm);
+                                    // WRITE_NON_BLOCKING pode aceitar
+                                    // so parte: o resto e descartado
+                                    // (nao bloqueia a sincronia), mas
+                                    // agora e contado e logado.
+                                    int written = track.write(pcm, 0,
+                                            pcm.length,
+                                            AudioTrack.WRITE_NON_BLOCKING);
+                                    if (written < 0) {
+                                        audioWriteErrors++;
+                                        audioDiscardEvents++;
+                                        audioDiscardedBytes += pcm.length;
+                                    } else if (written < pcm.length) {
+                                        audioDiscardEvents++;
+                                        audioDiscardedBytes +=
+                                                pcm.length - written;
+                                    }
+                                } else {
+                                    audioDiscardEvents++;
+                                    audioDiscardedBytes += info.size;
+                                }
                             }
                             dec.releaseOutputBuffer(oidx, false);
                         }
@@ -215,6 +275,13 @@ public class SegmentPlayer {
                 } catch (Exception e) {
                     DiagLog.log("Playback audio falhou (video continua): " + e);
                 } finally {
+                    if (audioDiscardedBytes > 0 || audioWriteErrors > 0
+                            || audioMutes > 0)
+                        DiagLog.log("Playback audio fim " + file.getName()
+                                + ": descartados=" + audioDiscardedBytes
+                                + "B em " + audioDiscardEvents
+                                + " writes, errosWrite=" + audioWriteErrors
+                                + ", pausas/flush=" + audioMutes);
                     try { if (track != null) { track.stop(); track.release(); } }
                     catch (Exception ignored) {}
                     try { if (dec != null) { dec.stop(); dec.release(); } }
@@ -313,6 +380,7 @@ public class SegmentPlayer {
         }
         MediaExtractor ex = null;
         MediaCodec codec = null;
+        final Pacing pacing = new Pacing();
         try {
             if (uri != null && ctx != null && !file.canRead()) {
                 DiagLog.log("Playback pasta publica via MediaStore: "
@@ -372,8 +440,6 @@ public class SegmentPlayer {
             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
             boolean inputDone = false;
             boolean outputDone = false;
-            long paceBasePts = -1;
-            long paceBaseWall = 0;
             long lastOutputMs = System.currentTimeMillis();
             while (!stopFlag && !outputDone) {
                 if (seekToUs >= 0) {
@@ -382,12 +448,12 @@ public class SegmentPlayer {
                     ex.seekTo(target, MediaExtractor.SEEK_TO_PREVIOUS_SYNC);
                     codec.flush();
                     inputDone = false;
-                    paceBasePts = -1;
+                    pacing.reset();
                     positionUs = target;
                     DiagLog.log("Playback busca -> " + (target / 1000000) + "s");
                 }
                 if (paused) {
-                    paceBasePts = -1;
+                    pacing.reset();
                     sleepQuiet(40);
                     continue;
                 }
@@ -441,22 +507,8 @@ public class SegmentPlayer {
                         outputDone = true;
                     } else {
                         positionUs = info.presentationTimeUs;
-                        // ritmo: espera o relogio alcancar o PTS/velocidade
-                        if (paceBasePts < 0) {
-                            paceBasePts = info.presentationTimeUs;
-                            paceBaseWall = System.nanoTime();
-                        } else {
-                            long shouldMs = (long) ((info.presentationTimeUs - paceBasePts)
-                                    / 1000.0 / speed);
-                            long elapsedMs = (System.nanoTime() - paceBaseWall) / 1000000;
-                            long wait = shouldMs - elapsedMs;
-                            while (wait > 2 && !stopFlag && !paused && seekToUs < 0) {
-                                sleepQuiet(Math.min(wait, 30));
-                                elapsedMs = (System.nanoTime() - paceBaseWall) / 1000000;
-                                wait = shouldMs - elapsedMs;
-                            }
-                            if (paused || seekToUs >= 0) paceBasePts = -1;
-                        }
+                        // ritmo com rebase anti-rajada (ver Pacing)
+                        pacing.onFrame(info.presentationTimeUs);
                     }
                     codec.releaseOutputBuffer(outIdx, true);
                 }
@@ -473,6 +525,7 @@ public class SegmentPlayer {
             if (!stopFlag) postError("Não consegui reproduzir este segmento. "
                     + "Ele pode estar incompleto; tente o próximo.");
         } finally {
+            pacing.logSummary("extractor");
             try { if (codec != null) { codec.stop(); codec.release(); } }
             catch (Exception ignored) {}
             try { if (ex != null) ex.release(); } catch (Exception ignored) {}
@@ -677,6 +730,7 @@ public class SegmentPlayer {
                     + (info.durationUs / 1000000) + "s amostras="
                     + info.samples.size());
         MediaCodec codec = null;
+        final Pacing pacing = new Pacing();
         try {
             durationUs = info.durationUs;
             final int w = info.width, h = info.height;
@@ -749,8 +803,6 @@ public class SegmentPlayer {
             if (!info.hevc && seekToUs < 0) seekToUs = 0;
             boolean inputDone = false;
             boolean outputDone = false;
-            long paceBasePts = -1;
-            long paceBaseWall = 0;
             long lastOutputMs = System.currentTimeMillis();
             while (!stopFlag && !outputDone) {
                 if (seekToUs >= 0) {
@@ -881,7 +933,7 @@ public class SegmentPlayer {
                     }
                     codec.flush();
                     inputDone = false;
-                    paceBasePts = -1;
+                    pacing.reset();
                     positionUs = Math.max(0, target);
                     lastOutputMs = System.currentTimeMillis();
                 }
@@ -909,7 +961,7 @@ public class SegmentPlayer {
                     }
                 }
                 if (paused) {
-                    paceBasePts = -1;
+                    pacing.reset();
                     sleepQuiet(40);
                     continue;
                 }
@@ -1047,24 +1099,10 @@ public class SegmentPlayer {
                                     + totalDecoded + " decodificados)");
                         }
                         positionUs = outInfo.presentationTimeUs;
-                        if (paceBasePts < 0) {
-                            paceBasePts = outInfo.presentationTimeUs;
-                            paceBaseWall = System.nanoTime();
-                        } else {
-                            long shouldMs = (long) ((outInfo.presentationTimeUs
-                                    - paceBasePts) / 1000.0 / speed);
-                            long elapsedMs = (System.nanoTime() - paceBaseWall)
-                                    / 1000000;
-                            long wait = shouldMs - elapsedMs;
-                            while (wait > 2 && !stopFlag && !paused
-                                    && seekToUs < 0) {
-                                sleepQuiet(Math.min(wait, 30));
-                                elapsedMs = (System.nanoTime() - paceBaseWall)
-                                        / 1000000;
-                                wait = shouldMs - elapsedMs;
-                            }
-                            if (paused || seekToUs >= 0) paceBasePts = -1;
-                        }
+                        // ritmo com rebase anti-rajada (ver Pacing);
+                        // pre-roll/legado nao passa aqui (release
+                        // sem exibir acima), so quadro exibido.
+                        pacing.onFrame(outInfo.presentationTimeUs);
                     }
                     codec.releaseOutputBuffer(outIdx, true);
                 }
@@ -1082,8 +1120,93 @@ public class SegmentPlayer {
             if (!stopFlag) postError("Não consegui reproduzir este segmento. "
                     + "Ele pode estar incompleto; tente o próximo.");
         } finally {
+            pacing.logSummary("fragmentado");
             try { if (codec != null) { codec.stop(); codec.release(); } }
             catch (Exception ignored) {}
+        }
+    }
+
+    // Anti-tranco seguro: ritmo ancorado em (PTS, relogio). Se o
+    // decoder atrasar mais de 250ms (engasgo, PTS saltando), a
+    // ancora REBASEIA no quadro atual em vez de liberar os
+    // seguintes em rajada para "recuperar" o relogio -- era a
+    // rajada que virava tranco visivel. Sem feed-ahead e sem
+    // releaseOutputBuffer com timestamp (risco no MTK): so o
+    // sleep de ritmo muda. Estatisticas agregadas (sem log por
+    // quadro) saem numa linha ao fim do segmento.
+    private class Pacing {
+        private long basePts = -1;
+        private long baseWallNs = 0;
+        int frames = 0;
+        int rebases = 0;
+        long maxLateMs = 0;
+        long maxWaitMs = 0;
+        long firstPtsUs = -1;
+        long lastPtsUs = -1;
+        private long prevPtsUs = -1;
+        int ptsBackwards = 0;
+        int ptsBigGaps = 0;
+        long maxPtsDeltaMs = 0;
+
+        // Pausa/busca: so reancora no proximo quadro; as
+        // estatisticas do segmento inteiro sao mantidas.
+        void reset() { basePts = -1; }
+
+        void onFrame(long ptsUs) {
+            frames++;
+            lastPtsUs = ptsUs;
+            if (firstPtsUs < 0) firstPtsUs = ptsUs;
+            if (prevPtsUs >= 0) {
+                long deltaMs = (ptsUs - prevPtsUs) / 1000;
+                if (deltaMs <= 0) ptsBackwards++;
+                else {
+                    if (deltaMs > maxPtsDeltaMs) maxPtsDeltaMs = deltaMs;
+                    if (deltaMs > 500) ptsBigGaps++;
+                }
+            }
+            prevPtsUs = ptsUs;
+            if (basePts < 0) {
+                basePts = ptsUs;
+                baseWallNs = System.nanoTime();
+                return;
+            }
+            long wait = waitMs(ptsUs);
+            if (wait < -250) {
+                // Atraso >250ms: rebaseia e segue daqui, sem
+                // tentar alcancar o relogio em rajada.
+                rebases++;
+                if (-wait > maxLateMs) maxLateMs = -wait;
+                basePts = ptsUs;
+                baseWallNs = System.nanoTime();
+                return;
+            }
+            if (wait < 0 && -wait > maxLateMs) maxLateMs = -wait;
+            if (wait > maxWaitMs) maxWaitMs = wait;
+            while (wait > 2 && !stopFlag && !paused && seekToUs < 0) {
+                sleepQuiet(Math.min(wait, 30));
+                wait = waitMs(ptsUs);
+            }
+            if (paused || seekToUs >= 0) basePts = -1;
+        }
+
+        private long waitMs(long ptsUs) {
+            long shouldMs = (long) ((ptsUs - basePts) / 1000.0 / speed);
+            long elapsedMs = (System.nanoTime() - baseWallNs) / 1000000;
+            return shouldMs - elapsedMs;
+        }
+
+        void logSummary(String where) {
+            if (frames == 0) return;
+            DiagLog.log("Playback pacing " + where + " "
+                    + file.getName() + ": quadros=" + frames
+                    + " rebases=" + rebases
+                    + " atrasoMax=" + maxLateMs + "ms"
+                    + " esperaMax=" + maxWaitMs + "ms"
+                    + " PTS=" + (firstPtsUs / 1000) + ".."
+                    + (lastPtsUs / 1000) + "ms"
+                    + " deltaMax=" + maxPtsDeltaMs + "ms"
+                    + " gaps>500ms=" + ptsBigGaps
+                    + " naoMonotonicos=" + ptsBackwards);
         }
     }
 

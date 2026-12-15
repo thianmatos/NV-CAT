@@ -435,43 +435,52 @@ public class ViewerSaf {
         return null;
     }
 
-    // Copia o segmento SAF para o cache (reusa se ja copiado).
+    // Copia o segmento SAF para o cache (reusa se ja copiado;
+    // mesmo arquivo/nome do download Drive, ver arquivoCache).
     public static File copiarSegmento(Context ctx,
                                       ViewerDrive.Segmento seg)
             throws Exception {
-        File dir = new File(ctx.getCacheDir(), "segmentos");
+        File out = ViewerDrive.arquivoCache(ctx, seg);
+        File dir = out.getParentFile();
         if (!dir.exists()) dir.mkdirs();
-        String nome = "canal" + seg.canal + "_" + seg.inicioMs
-                + ".mp4";
-        File out = new File(dir, nome);
-        if (out.isFile() && out.length() > 1024
-                && (seg.bytes <= 0 || out.length() == seg.bytes))
+        String nome = out.getName();
+        if (ViewerDrive.arquivoValido(seg, out)) {
+            // Toca o mtime: segmento em uso (atual/preload)
+            // nao pode ser podado por uma copia seguinte.
+            out.setLastModified(System.currentTimeMillis());
             return out;
+        }
         InputStream in = ctx.getContentResolver()
                 .openInputStream(seg.uriLocal);
         if (in == null)
             throw new Exception("nao consegui abrir o segmento "
                     + "na pasta da familia");
-        File tmp = new File(dir, nome + ".part");
-        OutputStream os = new FileOutputStream(tmp);
-        byte[] buf = new byte[65536];
-        int n;
-        while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
-        os.close();
-        in.close();
-        if (out.exists()) out.delete();
-        tmp.renameTo(out);
-        File[] todos = dir.listFiles();
-        if (todos != null && todos.length > 12) {
-            java.util.Arrays.sort(todos, new Comparator<File>() {
-                @Override public int compare(File a, File b) {
-                    return Long.compare(a.lastModified(),
-                            b.lastModified());
-                }
-            });
-            for (int i = 0; i < todos.length - 12; i++)
-                if (!todos[i].equals(out)) todos[i].delete();
+        // .part unico por thread: pre-carregamento, reproducao
+        // e trecho podem copiar em paralelo sem se pisarem
+        // (o dedupe na Activity evita o caso comum).
+        File tmp = new File(dir, nome + ".part."
+                + Thread.currentThread().getId() + "."
+                + System.nanoTime());
+        try {
+            OutputStream os = new FileOutputStream(tmp);
+            try {
+                byte[] buf = new byte[65536];
+                int n;
+                while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+            } finally {
+                os.close();
+                in.close();
+            }
+            if (!tmp.renameTo(out)) {
+                if (out.exists()) out.delete();
+                if (!tmp.renameTo(out))
+                    throw new Exception("nao consegui guardar "
+                            + "o segmento no cache");
+            }
+        } finally {
+            if (tmp.exists()) tmp.delete();
         }
+        ViewerDrive.podarCache(dir, out);
         return out;
     }
 }

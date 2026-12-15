@@ -195,6 +195,8 @@ public class MainActivity extends Activity {
             new java.util.HashMap<Integer, TextView>();
     private final java.util.Map<Integer, TextView> channelStatusViews =
             new java.util.HashMap<Integer, TextView>();
+    private final java.util.Map<Integer, TextView> channelTeimosaViews =
+            new java.util.HashMap<Integer, TextView>();
     private boolean ptzModeTv = false;
     // TV v0.2: memoria de foco por tela, pilha de Back de um
     // nivel e direcao PTZ ativa (soltar a seta para).
@@ -571,6 +573,76 @@ public class MainActivity extends Activity {
     // v0.51: camera antiga sem quadro-chave (manual; o player
     // tambem auto-detecta segmento H.264 sem IDR).
     private boolean chLegacy(int ch) { return prefs().getBoolean("ch" + ch + "_legacy", false); }
+    private boolean chConvert(int ch) { return prefs().getBoolean("ch" + ch + "_convert", false); }
+
+    // Autocura teimosa (CamRecorder.maybeAutoHealTeimosa): estado
+    // visivel do canal. 0=nada detectado, 1=detectada sem
+    // conversao por opt-out manual, 2=detectada sem conversao
+    // ainda (autocura liga no proximo segmento fechado),
+    // 3=conversao ligada automaticamente, 4=ligada manualmente.
+    private int teimosaState(int ch) {
+        if (!prefs().getBoolean("ch" + ch + "_teimosa_detected", false))
+            return 0;
+        if (!chConvert(ch))
+            return prefs().getBoolean("ch" + ch + "_teimosa_optout", false)
+                    ? 1 : 2;
+        return prefs().getBoolean("ch" + ch + "_teimosa_auto", false)
+                ? 3 : 4;
+    }
+    // Home alerta so nos estados 1-3 (sem conversao/automatica);
+    // Editar tambem mostra o manual (4), p/ explicar os toggles.
+    private String teimosaAlertText(int ch, boolean forEdit) {
+        switch (teimosaState(ch)) {
+            case 1: return forEdit
+                    ? "Atenção: câmera sem quadro-chave detectada, mas a "
+                        + "conversão está desligada por você — a gravação "
+                        + "pode ficar preta. Ligue \u201cConverter "
+                        + "gravação\u201d abaixo para corrigir; enquanto "
+                        + "você não ligar, o app não religa sozinho."
+                    : "Atenção: câmera sem quadro-chave detectada e "
+                        + "conversão desligada por você — a gravação pode "
+                        + "ficar preta. Ligue em Editar.";
+            case 2: return forEdit
+                    ? "Atenção: câmera sem quadro-chave detectada e "
+                        + "conversão ainda desligada — a gravação pode "
+                        + "ficar preta. O app liga sozinho no próximo "
+                        + "segmento fechado, ou ligue \u201cConverter "
+                        + "gravação\u201d abaixo."
+                    : "Atenção: câmera sem quadro-chave detectada e "
+                        + "conversão ainda desligada — a gravação pode "
+                        + "ficar preta. Será ligada automaticamente no "
+                        + "próximo segmento fechado, ou ligue em Editar.";
+            case 3: return forEdit
+                    ? "Câmera sem quadro-chave detectada — conversão "
+                        + "ligada automaticamente pelo NV-CAT. Para "
+                        + "desligar, use os interruptores abaixo: "
+                        + "desligar na mão impede o app de religar "
+                        + "sozinho."
+                    : "Câmera sem quadro-chave detectada — conversão "
+                        + "ligada automaticamente pelo NV-CAT.";
+            case 4: return forEdit
+                    ? "Câmera sem quadro-chave detectada — conversão "
+                        + "ligada manualmente."
+                    : "";
+            default: return "";
+        }
+    }
+    private int teimosaAlertColor(int ch) {
+        int st = teimosaState(ch);
+        if (st == 1 || st == 2) return softPink();
+        if (st == 3) return softPeach();
+        return softBlue();
+    }
+    // Faixa/alerta que quebra linha e cresce com a fonte: nada
+    // de altura fixa nem texto cortado em tela estreita.
+    private TextView teimosaAlertView(int ch, boolean forEdit) {
+        String msg = teimosaAlertText(ch, forEdit);
+        TextView v = text(msg, 13, fg(), true);
+        v.setPadding(dp(12), dp(10), dp(12), dp(10));
+        v.setBackground(rounded(teimosaAlertColor(ch), 16));
+        if (msg.isEmpty()) v.setVisibility(View.GONE);
+        return v;
+    }
     private List<Integer> configuredChannels() {
         List<Integer> out = new ArrayList<Integer>();
         for (int i = 0; i < CamRecorder.MAX_CHANNELS; i++) if (chConfigured(i)) out.add(i);
@@ -2642,6 +2714,14 @@ public class MainActivity extends Activity {
                 sv.setText(line);
                 sv.setVisibility(line.isEmpty() ? View.GONE : View.VISIBLE);
             }
+            TextView tv = channelTeimosaViews.get(ch);
+            if (tv != null) {
+                String alert = teimosaAlertText(ch, false);
+                tv.setText(alert);
+                tv.setBackground(rounded(teimosaAlertColor(ch), 16));
+                tv.setVisibility(alert.isEmpty()
+                        ? View.GONE : View.VISIBLE);
+            }
         }
         if (statOnline != null) statOnline.setText(online + "");
         if (statRecording != null) statRecording.setText(recording + "");
@@ -2664,6 +2744,9 @@ public class MainActivity extends Activity {
             statusView.setVisibility(View.GONE);
         channelStatusViews.put(ch, statusView);
         box.addView(statusView, matchWrap(2));
+        TextView teimosaView = teimosaAlertView(ch, false);
+        channelTeimosaViews.put(ch, teimosaView);
+        box.addView(teimosaView, matchWrap(10));
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setPadding(0, dp(12), 0, 0);
@@ -4150,6 +4233,8 @@ public class MainActivity extends Activity {
         final int ch = editChannel;
         header(content, "Câmera · canal " + (ch + 1),
                 "Senha única por câmera é a chave do canal");
+        if (teimosaState(ch) != 0)
+            content.addView(teimosaAlertView(ch, true), matchWrap(12));
         LinearLayout box = cardBox(card());
         content.addView(box, matchWrap(16));
         final EditText name = field(box, "Nome", chName(ch), false);
@@ -4314,14 +4399,21 @@ public class MainActivity extends Activity {
                 boolean turnOn = !chLegacy(ch);
                 // Camera antiga e conversao andam juntas: quem
                 // nao manda quadro-chave fica preto na gravacao.
+                // Desligar na mao grava opt-out da autocura (nao
+                // religa sozinha); ligar na mao limpa o opt-out.
                 prefs().edit().putBoolean("ch" + ch + "_legacy", turnOn)
-                        .putBoolean("ch" + ch + "_convert", turnOn).commit();
+                        .putBoolean("ch" + ch + "_convert", turnOn)
+                        .putBoolean("ch" + ch + "_teimosa_optout", !turnOn)
+                        .putBoolean("ch" + ch + "_teimosa_auto", false)
+                        .commit();
                 DiagLog.log("Camera antiga (sem quadro-chave) canal "
                         + (ch + 1) + " " + (turnOn ? "LIGADA" : "DESLIGADA")
-                        + " em Editar.");
+                        + " em Editar; opt-out autocura="
+                        + (!turnOn) + ".");
                 toast(turnOn
                         ? "Câmera antiga ligada neste canal."
-                        : "Câmera antiga desligada neste canal.");
+                        : "Câmera antiga desligada neste canal. "
+                            + "O app não religará sozinho.");
                 showScreen(4);
             }
         });
@@ -4329,8 +4421,11 @@ public class MainActivity extends Activity {
         box.addView(text("Ligue só para câmera antiga que não manda "
                 + "quadro-chave (tela verde/preta na gravação). Liga "
                 + "junto a conversão da gravação. O app "
-                + "também detecta sozinho; as outras câmeras não "
-                + "são afetadas.", 12, muted(), false), matchWrap(10));
+                + "também detecta sozinho (segmento fechado de ~1 "
+                + "minuto sem quadro-chave) e liga os dois; "
+                + "desligar aqui impede o app de religar sozinho. "
+                + "As outras câmeras não são afetadas.", 12, muted(),
+                false), matchWrap(10));
 
         // v1.22: converter gravacao da camera antiga (tela preta
         // no site/gravacao, ao vivo normal).
@@ -4344,15 +4439,21 @@ public class MainActivity extends Activity {
         convertToggle.setMaxLines(2);
         convertToggle.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                boolean turnOn = !prefs().getBoolean(
-                        "ch" + ch + "_convert", false);
+                boolean turnOn = !chConvert(ch);
+                // Desligar na mao grava opt-out da autocura (nao
+                // religa sozinha); ligar na mao limpa o opt-out.
                 prefs().edit().putBoolean("ch" + ch + "_convert", turnOn)
+                        .putBoolean("ch" + ch + "_teimosa_optout", !turnOn)
+                        .putBoolean("ch" + ch + "_teimosa_auto", false)
                         .commit();
                 DiagLog.log("Converter gravacao canal " + (ch + 1) + " "
-                        + (turnOn ? "LIGADA" : "DESLIGADA") + " em Editar.");
+                        + (turnOn ? "LIGADA" : "DESLIGADA")
+                        + " em Editar; opt-out autocura="
+                        + (!turnOn) + ".");
                 toast(turnOn
                         ? "Conversão ligada: gravação desta câmera será convertida ao fechar cada segmento."
-                        : "Conversão desligada neste canal.");
+                        : "Conversão desligada neste canal. "
+                            + "O app não religará sozinho.");
                 showScreen(4);
             }
         });
@@ -4361,7 +4462,9 @@ public class MainActivity extends Activity {
                 + "vivo, mas a gravação fica preta no site/app "
                 + "(câmera antiga sem quadro-chave). Cada segmento é "
                 + "convertido com quadro-chave antes de subir. Usa "
-                + "mais processamento só neste canal.", 12, muted(),
+                + "mais processamento só neste canal. Se o app "
+                + "detectar a câmera sem quadro-chave, liga sozinho "
+                + "— salvo se você desligar aqui.", 12, muted(),
                 false), matchWrap(10));
 
         if (!chMac(ch).isEmpty()) {
@@ -4381,7 +4484,14 @@ public class MainActivity extends Activity {
                 @Override public void onClick(View v) {
                     CamRecorder.stop(ch);
                     prefs().edit().putBoolean("ch" + ch + "_configured", false)
-                            .putBoolean("ch" + ch + "_record", false).apply();
+                            .putBoolean("ch" + ch + "_record", false)
+                            .remove("ch" + ch + "_teimosa_detected")
+                            .remove("ch" + ch + "_teimosa_detected_at")
+                            .remove("ch" + ch + "_teimosa_auto")
+                            .remove("ch" + ch + "_teimosa_optout")
+                            .apply();
+                    DiagLog.log("Camera removida canal " + (ch + 1)
+                            + "; memoria teimosa do slot limpa.");
                     showScreen(0);
                 }
             });

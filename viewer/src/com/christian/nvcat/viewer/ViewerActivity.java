@@ -151,6 +151,37 @@ public class ViewerActivity extends Activity {
     private int carregandoSeq;
     private boolean modoNuvem;
 
+    // Pre-carregamento do proximo segmento: faltando <=25s de
+    // relogio p/ o segmento atual acabar (acompanharPlayhead),
+    // baixa/copia o proximo do mesmo canal p/ o cache numa
+    // thread so de arquivo -- SEM segundo decoder e sem tocar
+    // no SegmentPlayer. Uma tentativa por (atual -> proximo):
+    // preloadDe/preloadAlvo guardam o par ja tentado (em
+    // andamento, pronto ou falhou) e o tick de 500ms nao
+    // redispara. Troca de canal/dia, seek longe e recarregar
+    // as gravacoes invalidam (geracao++); o arquivo que ja
+    // estiver no cache fica (conteudo imutavel por
+    // canal+inicio, baixar/copiar reusa com checagem de
+    // bytes). reproduzir() reaproveita preloadArquivo ou
+    // entra na mesma busca em voo (buscasEmVoo), nunca baixa
+    // o mesmo segmento duas vezes ao mesmo tempo.
+    private static final long PRELOAD_RESTANTE_MS = 25000L;
+    private final Object arquivoLock = new Object();
+    private final java.util.Map<String, BuscaArquivo>
+            buscasEmVoo = new java.util.HashMap<String,
+                    BuscaArquivo>();
+    private ViewerDrive.Segmento preloadDe;
+    private ViewerDrive.Segmento preloadAlvo;
+    private File preloadArquivo;
+    private boolean preloadFalhou;
+    private int preloadGeracao;
+
+    private static class BuscaArquivo {
+        File arquivo;
+        Exception erro;
+        boolean concluida;
+    }
+
     // v0.4: tela cheia da reproducao (pedido do Christian no
     // tablet, 15/12): paisagem imersiva, painel flutuante em
     // pilula preta estilo barra de abas (Foto, Gravar/Salvar
@@ -1645,6 +1676,7 @@ public class ViewerActivity extends Activity {
     }
 
     private void carregarFamilia() {
+        invalidarPreload("recarregar gravacoes");
         modoNuvem = true;
         status.setText("Buscando gravações da família...");
         new Thread(new Runnable() {
@@ -1786,6 +1818,7 @@ public class ViewerActivity extends Activity {
     }
 
     private void carregarNuvem() {
+        invalidarPreload("recarregar gravacoes");
         modoNuvem = true;
         status.setText("Buscando gravações na nuvem...");
         new Thread(new Runnable() {
@@ -1880,6 +1913,7 @@ public class ViewerActivity extends Activity {
     // Modo aparelho: segmentos publicados pelo NV-CAT em
     // Download/Gravacoes NV-CAT/canalNN_.../<dia>/segmentos/*.mp4
     private void carregarLocal() {
+        invalidarPreload("recarregar gravacoes");
         modoNuvem = false;
         status.setText("Lendo gravações deste aparelho...");
         new Thread(new Runnable() {
@@ -1973,6 +2007,7 @@ public class ViewerActivity extends Activity {
             b.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
                     canalAtual = c.canal;
+                    invalidarPreload("troca de canal");
                     pararPlayer();
                     ViewerDrive.Segmento ultimo = null;
                     for (ViewerDrive.Segmento s : segmentosDoDia())
@@ -2016,6 +2051,7 @@ public class ViewerActivity extends Activity {
 
     private void trocarDia(long diaMs) {
         diaAtualMs = inicioDoDia(diaMs);
+        invalidarPreload("troca de dia");
         pararPlayer();
         List<ViewerDrive.Segmento> doDia = segmentosDoDia();
         playheadMs = doDia.isEmpty() ? diaAtualMs
@@ -2098,8 +2134,237 @@ public class ViewerActivity extends Activity {
         reproduzir(alvo, offset);
     }
 
+    // ---------- pre-carregamento do proximo segmento ----------
+    private static boolean mesmoSegmento(ViewerDrive.Segmento a,
+                                         ViewerDrive.Segmento b) {
+        return a != null && b != null && a.canal == b.canal
+                && a.inicioMs == b.inicioMs;
+    }
+
+    private static String chaveSegmento(ViewerDrive.Segmento seg) {
+        return seg.canal + "@" + seg.inicioMs;
+    }
+
+    // Proximo segmento do mesmo canal (o mesmo do avanco
+    // automatico; atravessa meia-noite/dia se for o seguinte).
+    // Por canal+inicio, nao por identidade: vale mesmo se a
+    // lista foi recarregada e o objeto atual e antigo.
+    private ViewerDrive.Segmento proximoSegmento(
+            ViewerDrive.Segmento seg) {
+        ViewerDrive.Segmento prox = null;
+        for (ViewerDrive.Segmento s : segmentos) {
+            if (s.canal != seg.canal
+                    || s.inicioMs <= seg.inicioMs) continue;
+            if (prox == null || s.inicioMs < prox.inicioMs)
+                prox = s;
+        }
+        return prox;
+    }
+
+    // Esquece o preload corrente (troca de canal/dia, seek
+    // longe, recarregar gravacoes, fechar). Download/copia ja
+    // em voo nao e cancelado (HTTP/SAF sem cancelamento
+    // limpo): termina p/ o cache, mas o resultado nao vira
+    // preloadArquivo; buscasEmVoo continua deduplicando quem
+    // pedir o mesmo segmento nesse meio-tempo.
+    private void invalidarPreload(String motivo) {
+        synchronized (arquivoLock) {
+            if (preloadDe == null && preloadAlvo == null) return;
+            preloadGeracao++;
+            preloadDe = null;
+            preloadAlvo = null;
+            preloadArquivo = null;
+            preloadFalhou = false;
+        }
+        DiagLog.log("Viewer preload invalidado: " + motivo);
+    }
+
+    // Chamado a cada tick do relogio (500ms) e ao iniciar o
+    // player: faltando <=25s de relogio p/ acabar o segmento
+    // (em 2x/4x o limiar sobe p/ garantir ~25s reais de
+    // download; em 0,5x/1x e exatamente 25s de relogio),
+    // dispara UMA vez o download/copia do proximo p/ o cache.
+    // Pausado nao dispara; o que ja esta em voo termina.
+    private void talvezPrecarregar(final ViewerDrive.Segmento seg) {
+        if (!tocando || player == null || atual != seg) return;
+        long restanteRelogioMs = seg.fimMs - playheadMs;
+        long limiarMs = Math.max(PRELOAD_RESTANTE_MS,
+                (long) (PRELOAD_RESTANTE_MS * velocidade));
+        if (restanteRelogioMs > limiarMs) return;
+        final ViewerDrive.Segmento prox;
+        final int geracao;
+        synchronized (arquivoLock) {
+            // Par (atual -> proximo) ja tentado: em andamento,
+            // pronto, falhou ou sem proximo. Nao redispara.
+            if (mesmoSegmento(preloadDe, seg)) return;
+            prox = proximoSegmento(seg);
+            preloadDe = seg;
+            preloadAlvo = prox;
+            preloadArquivo = null;
+            preloadFalhou = false;
+            geracao = preloadGeracao;
+        }
+        if (prox == null) return;
+        // Ja esta no aparelho/cache (modo local, sessao
+        // anterior, seek de volta): pronto sem thread/rede.
+        File jaTem = ViewerDrive.arquivoValido(prox,
+                prox.arquivoLocal) ? prox.arquivoLocal
+                : ViewerDrive.arquivoCache(this, prox);
+        if (ViewerDrive.arquivoValido(prox, jaTem)) {
+            jaTem.setLastModified(System.currentTimeMillis());
+            synchronized (arquivoLock) {
+                if (geracao == preloadGeracao
+                        && mesmoSegmento(preloadAlvo, prox))
+                    preloadArquivo = jaTem;
+            }
+            prox.arquivoLocal = jaTem;
+            DiagLog.log("Viewer preload pronto (cache) canal="
+                    + prox.canal + " inicio=" + prox.inicioMs);
+            return;
+        }
+        DiagLog.log("Viewer preload inicio canal=" + prox.canal
+                + " inicio=" + prox.inicioMs + " restanteRelogioMs="
+                + restanteRelogioMs + " velocidade=" + velocidade);
+        new Thread(new Runnable() {
+            @Override public void run() {
+                long t0 = System.currentTimeMillis();
+                try {
+                    File arquivo = obterArquivo(prox, false);
+                    if (!ViewerDrive.arquivoValido(prox, arquivo))
+                        throw new Exception(
+                                "sem arquivo p/ pre-carregar");
+                    prox.arquivoLocal = arquivo;
+                    boolean vigente;
+                    synchronized (arquivoLock) {
+                        vigente = geracao == preloadGeracao
+                                && mesmoSegmento(preloadAlvo, prox);
+                        if (vigente) preloadArquivo = arquivo;
+                    }
+                    DiagLog.log("Viewer preload pronto canal="
+                            + prox.canal + " inicio=" + prox.inicioMs
+                            + " bytes=" + arquivo.length() + " ms="
+                            + (System.currentTimeMillis() - t0)
+                            + (vigente ? ""
+                                    : " (invalidado, ficou no cache)"));
+                } catch (Exception e) {
+                    // Silencioso na tela: reproduzir() tenta de
+                    // novo e ai sim mostra o erro, se repetir.
+                    synchronized (arquivoLock) {
+                        if (geracao == preloadGeracao
+                                && mesmoSegmento(preloadAlvo, prox))
+                            preloadFalhou = true;
+                    }
+                    DiagLog.log("Viewer preload falhou canal="
+                            + prox.canal + " inicio=" + prox.inicioMs
+                            + " erro=" + e.getMessage());
+                }
+            }
+        }, "viewer-preload").start();
+    }
+
+    // Obtem o arquivo local do segmento deduplicando buscas
+    // simultaneas do mesmo canal+inicio (preload x
+    // reproduzir): quem chega depois entra na busca em voo em
+    // vez de baixar/copiar de novo. podeRetentar=true
+    // (reproduzir): se a busca alheia falhar, faz uma
+    // tentativa propria, como antes do preload existir.
+    // Fora da UI thread (espera/download bloqueantes).
+    private File obterArquivo(ViewerDrive.Segmento seg,
+                              boolean podeRetentar)
+            throws Exception {
+        String chave = chaveSegmento(seg);
+        boolean jaRetentou = false;
+        while (true) {
+            BuscaArquivo busca;
+            boolean criador;
+            synchronized (arquivoLock) {
+                busca = buscasEmVoo.get(chave);
+                if (busca == null) {
+                    busca = new BuscaArquivo();
+                    buscasEmVoo.put(chave, busca);
+                    criador = true;
+                } else {
+                    criador = false;
+                }
+            }
+            if (!criador) {
+                synchronized (arquivoLock) {
+                    while (!busca.concluida) arquivoLock.wait();
+                }
+                if (ViewerDrive.arquivoValido(seg, busca.arquivo)
+                        || (busca.arquivo != null
+                                && busca.arquivo.isFile()))
+                    return busca.arquivo;
+                if (!podeRetentar || jaRetentou) {
+                    if (busca.erro != null) throw busca.erro;
+                    return busca.arquivo;
+                }
+                jaRetentou = true;
+                continue;
+            }
+            try {
+                busca.arquivo = baixarOuCopiar(seg);
+                return busca.arquivo;
+            } catch (Exception e) {
+                busca.erro = e;
+                throw e;
+            } finally {
+                synchronized (arquivoLock) {
+                    busca.concluida = true;
+                    if (buscasEmVoo.get(chave) == busca)
+                        buscasEmVoo.remove(chave);
+                    arquivoLock.notifyAll();
+                }
+            }
+        }
+    }
+
+    // Baixa (Drive) ou copia (SAF familia) o segmento p/ o
+    // cache; reusa arquivo valido ja presente sem rede nem
+    // revarredura da arvore. Modo local: arquivo direto do
+    // aparelho. Sem arquivo local possivel, devolve o que ha
+    // (null/invalido) p/ o player tentar pela Uri, como antes.
+    private File baixarOuCopiar(ViewerDrive.Segmento seg)
+            throws Exception {
+        File cache = ViewerDrive.arquivoCache(this, seg);
+        if (ViewerDrive.arquivoValido(seg, cache)) {
+            cache.setLastModified(System.currentTimeMillis());
+            return cache;
+        }
+        File arquivo = seg.arquivoLocal;
+        if (ViewerDrive.arquivoValido(seg, arquivo))
+            return arquivo;
+        if (modoNuvem || arquivo == null || !arquivo.isFile()) {
+            if (ViewerSaf.temPasta(this)) {
+                // Familia: arquivo da arvore primeiro; segmento
+                // so do indice -> revarre procurando o .mp4
+                // (provedor atrasado).
+                if (seg.uriLocal == null)
+                    seg.uriLocal = ViewerSaf.procurarSegmento(
+                            this, seg);
+                if (seg.uriLocal != null
+                        && "content".equals(
+                                seg.uriLocal.getScheme()))
+                    arquivo = ViewerSaf.copiarSegmento(this, seg);
+            }
+            if ((arquivo == null || !arquivo.isFile())
+                    && !seg.fileId.isEmpty())
+                arquivo = ViewerDrive.baixarSegmento(this, seg);
+        }
+        return arquivo;
+    }
+
     private void reproduzir(final ViewerDrive.Segmento seg,
                             final long offsetMs) {
+        // Seek longe (outro segmento que nao e o atual, nem o
+        // proximo/pre-carregado, nem volta p/ o segmento do
+        // preload) invalida o preload; avanco automatico,
+        // retomar tela cheia e seek dentro/perto mantem.
+        if (atual != null && !mesmoSegmento(seg, atual)
+                && !mesmoSegmento(seg, preloadAlvo)
+                && !mesmoSegmento(seg, preloadDe)
+                && !mesmoSegmento(seg, proximoSegmento(atual)))
+            invalidarPreload("seek longe");
         final int seq = ++carregandoSeq;
         atual = seg;
         playheadMs = seg.inicioMs + offsetMs;
@@ -2111,37 +2376,29 @@ public class ViewerActivity extends Activity {
         new Thread(new Runnable() {
             @Override public void run() {
                 try {
-                    File arquivo = seg.arquivoLocal;
-                    if (modoNuvem || arquivo == null
-                            || !arquivo.isFile()) {
-                        if (ViewerSaf.temPasta(
-                                ViewerActivity.this)) {
-                            // Familia: arquivo da arvore
-                            // primeiro; segmento so do
-                            // indice -> revarre procurando
-                            // o .mp4 (provedor atrasado).
-                            if (seg.uriLocal == null)
-                                seg.uriLocal = ViewerSaf
-                                        .procurarSegmento(
-                                                ViewerActivity
-                                                        .this,
-                                                seg);
-                            if (seg.uriLocal != null
-                                    && "content".equals(
-                                            seg.uriLocal
-                                                    .getScheme()))
-                                arquivo = ViewerSaf
-                                        .copiarSegmento(
-                                                ViewerActivity
-                                                        .this,
-                                                seg);
-                        }
-                        if ((arquivo == null
-                                || !arquivo.isFile())
-                                && !seg.fileId.isEmpty())
-                            arquivo = ViewerDrive.baixarSegmento(
-                                    ViewerActivity.this, seg);
+                    // Reaproveita o pre-carregamento pronto;
+                    // se ainda esta em voo, obterArquivo entra
+                    // na mesma busca (dedupe); se ele falhou,
+                    // tenta de novo aqui e o erro aparece.
+                    File arquivo = null;
+                    synchronized (arquivoLock) {
+                        if (mesmoSegmento(preloadAlvo, seg)
+                                && ViewerDrive.arquivoValido(seg,
+                                        preloadArquivo))
+                            arquivo = preloadArquivo;
                     }
+                    if (arquivo != null) {
+                        arquivo.setLastModified(
+                                System.currentTimeMillis());
+                        DiagLog.log("Viewer reproduzir "
+                                + "reaproveitou preload canal="
+                                + seg.canal + " inicio="
+                                + seg.inicioMs);
+                    } else {
+                        arquivo = obterArquivo(seg, true);
+                    }
+                    if (ViewerDrive.arquivoValido(seg, arquivo))
+                        seg.arquivoLocal = arquivo;
                     final File pronto = arquivo;
                     ui.post(new Runnable() {
                         @Override public void run() {
@@ -2190,16 +2447,9 @@ public class ViewerActivity extends Activity {
                 status.setText(friendly);
             }
             @Override public void onCompletion() {
-                // Avanco automatico para o proximo segmento.
-                ViewerDrive.Segmento prox = null;
-                boolean depois = false;
-                for (ViewerDrive.Segmento s : segmentos) {
-                    if (s == seg) { depois = true; continue; }
-                    if (depois && s.canal == seg.canal) {
-                        prox = s;
-                        break;
-                    }
-                }
+                // Avanco automatico para o proximo segmento
+                // (o mesmo que o preload pre-carregou).
+                ViewerDrive.Segmento prox = proximoSegmento(seg);
                 if (prox != null) reproduzir(prox, 0);
                 else {
                     tocando = false;
@@ -2224,6 +2474,8 @@ public class ViewerActivity extends Activity {
         }
         atualizarBotoesReproducao();
         acompanharPlayhead(seg);
+        // Seek/retomar ja perto do fim: nao espera o 1o tick.
+        talvezPrecarregar(seg);
     }
 
     private int acompanharSeq;
@@ -2237,6 +2489,7 @@ public class ViewerActivity extends Activity {
                 if (timeline != null)
                     timeline.setPlayhead(playheadMs);
                 atualizarRelogio();
+                talvezPrecarregar(seg);
                 if (tocando) {
                     acompanharSeq--;
                     acompanharPlayhead(seg);
@@ -2246,6 +2499,7 @@ public class ViewerActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        invalidarPreload("fechar");
         pararPlayer();
         super.onDestroy();
     }
