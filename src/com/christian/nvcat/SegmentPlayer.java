@@ -367,7 +367,7 @@ public class SegmentPlayer {
                                     .setChannelMask(chMask)
                                     .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                                     .build(),
-                            Math.max(minBuf, rate * channels),
+                            Math.max(minBuf, rate * channels * 2), // 1s: margem anti-underrun
                             AudioTrack.MODE_STREAM,
                             AudioManager.AUDIO_SESSION_ID_GENERATE);
                     track.play();
@@ -378,8 +378,14 @@ public class SegmentPlayer {
                         long pos = clockPositionUs();
                         if (idx < audioChainFirst())
                             idx = audioChainFirst();
-                        long leadUs = Math.max(40000, Math.min(460000,
-                                latencyEstUs + 40000));
+                        // Lead folgado (+250ms, teto 750ms): alimentar
+                        // cedo so aprofunda a fila do AudioTrack, o
+                        // instante audivel de cada PTS nao muda
+                        // (stream continuo) -- sync preservado e
+                        // underrun (fila 0-80ms, gargalo camera 1)
+                        // deixa de acontecer em stall/gap curto.
+                        long leadUs = Math.max(40000, Math.min(750000,
+                                latencyEstUs + 250000));
                         // Busca detectada: posicao saltou para tras ou
                         // muito alem da amostra atual.
                         if (lastPos >= 0 && (pos < lastPos - 500000 || pos > lastPos + 500000
@@ -466,12 +472,13 @@ public class SegmentPlayer {
                                 && audioPtsAt(idx) < pos - 400000) {
                             idx++; audioDiscardEvents++;
                         }
-                        if (idx < audioChainSize()
+                        while (idx < audioChainSize()
                                 && audioPtsAt(idx) <= pos + leadUs) {
                             AudioEntry ae = audioEntryAt(idx);
                             if (ae == null) { idx = audioChainFirst(); continue; }
                             Fmp4.Sample sm = ae.sm;
                             int inIdx = dec.dequeueInputBuffer(5000);
+                            if (inIdx < 0) break;
                             if (inIdx >= 0) {
                                 ByteBuffer buf = dec.getInputBuffer(inIdx);
                                 buf.clear();
@@ -527,12 +534,14 @@ public class SegmentPlayer {
                                         long gapUs = info.presentationTimeUs
                                                 - lastWrittenPtsUs
                                                 - 1024000000L / rate;
-                                        if (gapUs > 32000 && gapUs <= 2000000) {
+                                        if (gapUs > 32000 && gapUs <= 10000000) {
                                             int silBytes = (int) (gapUs * rate
                                                     / 1000000L) * 2 * channels;
                                             byte[] sil = new byte[Math.min(silBytes, 65536)];
                                             int left = silBytes;
-                                            while (left > 0) {
+                                            while (left > 0 && !stopFlag
+                                                    && !paused && speed == 1f
+                                                    && seekToUs < 0) {
                                                 int w = track.write(sil, 0,
                                                         Math.min(left, sil.length),
                                                         AudioTrack.WRITE_BLOCKING);
