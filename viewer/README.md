@@ -75,7 +75,7 @@ Código novo: `ViewerActivity` (tela) e `ViewerDrive` (OAuth/Drive).
 ```bash
 export KS="$HOME/workspace/android-build/servidor-tablet/servidor-tablet.keystore"
 export KS_PASS="<senha do keystore>"
-bash build.sh   # gera ~/workspace/your_files/NV-CAT Viewer v0.6.apk
+bash build.sh   # gera ~/workspace/your_files/NV-CAT Viewer v0.8.apk
 ```
 
 ## Não testado (honesto)

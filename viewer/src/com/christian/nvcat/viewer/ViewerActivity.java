@@ -115,18 +115,16 @@ public class ViewerActivity extends Activity {
     private LinearLayout fsPanel;
     private TextView fsStatusBox;
     private TextView fsClockBox;
-    private final Runnable esconderPainelFs = new Runnable() {
-        @Override public void run() {
-            // Gravando trecho: painel fica, para o Salvar trecho
-            // estar sempre a mao.
-            if (!telaCheia || trechoInicioMs >= 0) return;
-            if (fsPanel != null) fsPanel.setVisibility(View.GONE);
-            if (fsStatusBox != null)
-                fsStatusBox.setVisibility(View.GONE);
-            if (fsClockBox != null)
-                fsClockBox.setVisibility(View.GONE);
-        }
-    };
+    // v0.7: painel NAO some sozinho (pedido do Christian).
+    // So o toque no video, fora do painel, alterna
+    // mostrar/esconder.
+    private void esconderPainelFs() {
+        if (fsPanel != null) fsPanel.setVisibility(View.GONE);
+        if (fsStatusBox != null)
+            fsStatusBox.setVisibility(View.GONE);
+        if (fsClockBox != null)
+            fsClockBox.setVisibility(View.GONE);
+    }
 
     private int dp(float v) {
         return (int) TypedValue.applyDimension(
@@ -160,6 +158,21 @@ public class ViewerActivity extends Activity {
         b.setPadding(dp(16), dp(8), dp(16), dp(8));
         b.setMinHeight(dp(44));
         return b;
+    }
+
+    // Botao de ferramenta da aba Gravacoes nas cores do
+    // painel de tela cheia (paleta PTZ): Foto azul/branco,
+    // Trecho claro com icone de gravar vermelho, Salvar
+    // trecho azul/branco (pedido do Christian, 15/12).
+    private void pintarBotaoFerramenta(Button b, int iconRes,
+                                       int tint, int bg, int fg) {
+        b.setTextColor(fg);
+        b.setBackground(round(bg, 24));
+        Drawable icon = getResources().getDrawable(iconRes).mutate();
+        icon.setTint(tint);
+        icon.setBounds(0, 0, dp(22), dp(22));
+        b.setCompoundDrawables(icon, null, null, null);
+        b.setCompoundDrawablePadding(dp(8));
     }
 
     private LinearLayout row() {
@@ -295,7 +308,6 @@ public class ViewerActivity extends Activity {
         if (!telaCheia) return;
         telaCheia = false;
         DiagLog.log("Viewer tela cheia desligada");
-        ui.removeCallbacks(esconderPainelFs);
         if (!isTv()) setRequestedOrientation(orientacaoAntes);
         rebuildPendente = orientacaoAntes
                 == ActivityInfo.SCREEN_ORIENTATION_PORTRAIT;
@@ -697,14 +709,16 @@ public class ViewerActivity extends Activity {
         esquerda.addView(hscroll(controls));
 
         LinearLayout tools = row();
-        Button foto = pill("Foto da gravação", SOFT_PEACH, INK);
-        foto.setCompoundDrawablesWithIntrinsicBounds(
-                R.drawable.ic_camera_foto, 0, 0, 0);
+        Button foto = pill("Foto", PTZ_BLUE, Color.WHITE);
+        pintarBotaoFerramenta(foto, R.drawable.ic_camera_foto,
+                Color.WHITE, PTZ_BLUE, Color.WHITE);
         foto.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { tirarFoto(); }
         });
         addSpaced(tools, foto);
-        clipBtn = pill("Trecho: marcar início", SOFT_PEACH, INK);
+        clipBtn = pill("Gravar trecho", PTZ_LIGHT, INK);
+        pintarBotaoFerramenta(clipBtn, R.drawable.ic_record,
+                Color.rgb(239, 83, 80), PTZ_LIGHT, INK);
         clipBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { trechoClick(); }
         });
@@ -838,8 +852,13 @@ public class ViewerActivity extends Activity {
             fsStatusBox.setVisibility(View.VISIBLE);
         if (fsClockBox != null)
             fsClockBox.setVisibility(View.VISIBLE);
-        ui.removeCallbacks(esconderPainelFs);
-        ui.postDelayed(esconderPainelFs, 3500);
+    }
+
+    private int alturaBarraStatus() {
+        int id = getResources().getIdentifier(
+                "status_bar_height", "dimen", "android");
+        return id > 0 ? getResources()
+                .getDimensionPixelSize(id) : dp(24);
     }
 
     private void buildTelaCheia() {
@@ -887,9 +906,7 @@ public class ViewerActivity extends Activity {
             @Override public void onClick(View v) {
                 if (fsPanel != null && fsPanel.getVisibility()
                         == View.VISIBLE) {
-                    ui.removeCallbacks(esconderPainelFs);
-                    esconderPainelFs.run();
-                    if (trechoInicioMs >= 0) mostrarPainelFs();
+                    esconderPainelFs();
                 } else {
                     mostrarPainelFs();
                 }
@@ -907,11 +924,17 @@ public class ViewerActivity extends Activity {
         fsStatusBox = status;
         status.setBackground(round(Color.argb(140, 0, 0, 0), 999));
         status.setPadding(dp(12), dp(6), dp(12), dp(6));
+        status.setMaxLines(2);
+        status.setEllipsize(android.text.TextUtils
+                .TruncateAt.END);
+        int topoSeguro = alturaBarraStatus() + dp(16);
         FrameLayout.LayoutParams stLp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP | Gravity.LEFT);
-        stLp.setMargins(dp(12), dp(12), dp(12), 0);
+        stLp.setMargins(dp(16), topoSeguro, dp(16), 0);
+        status.setMaxWidth(Math.max(dp(160),
+                dm.widthPixels * 55 / 100));
         shell.addView(status, stLp);
         presenceLabel = text("", 1, Color.TRANSPARENT, false);
         clockLabel = text("--:--:--", 15, Color.WHITE, true);
@@ -922,7 +945,7 @@ public class ViewerActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP | Gravity.RIGHT);
-        ckLp.setMargins(dp(12), dp(12), dp(12), 0);
+        ckLp.setMargins(dp(16), topoSeguro, dp(16), 0);
         shell.addView(clockLabel, ckLp);
 
         // Painel flutuante nas cores do painel PTZ do NV-CAT
@@ -985,7 +1008,7 @@ public class ViewerActivity extends Activity {
         FrameLayout.LayoutParams pnLp = new FrameLayout.LayoutParams(
                 larguraPainel, ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-        pnLp.bottomMargin = dp(16);
+        pnLp.bottomMargin = dp(24);
         shell.addView(fsPanel, pnLp);
         setContentView(shell);
         atualizarBotoesReproducao();
@@ -1025,8 +1048,16 @@ public class ViewerActivity extends Activity {
                             Color.rgb(239, 83, 80), PTZ_LIGHT, INK);
             } else {
                 clipBtn.setText(gravandoTrecho
-                        ? "Trecho: marcar fim e salvar"
-                        : "Trecho: marcar início");
+                        ? "Salvar trecho"
+                        : "Gravar trecho");
+                if (gravandoTrecho)
+                    pintarBotaoFerramenta(clipBtn,
+                            R.drawable.ic_floppy, Color.WHITE,
+                            PTZ_BLUE, Color.WHITE);
+                else
+                    pintarBotaoFerramenta(clipBtn,
+                            R.drawable.ic_record,
+                            Color.rgb(239, 83, 80), PTZ_LIGHT, INK);
             }
         }
     }
