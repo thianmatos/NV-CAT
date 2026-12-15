@@ -30,6 +30,7 @@ import android.provider.MediaStore;
 import android.provider.Settings;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.Window;
 import android.view.TextureView;
@@ -43,6 +44,7 @@ import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -526,7 +528,9 @@ public class ViewerActivity extends Activity {
                 : TimelineMath.ZOOM_LEVELS[2];
         salvarEstadoPlayer();
         pararPlayer();
+        pararGaleriaPlayer(true);
         buildUi();
+        if (galeriaTelaCheia) adicionarOverlayGaleria();
         if (!telaCheia) {
             renderCanais();
             atualizarBotaoDia();
@@ -561,6 +565,18 @@ public class ViewerActivity extends Activity {
     }
 
     @Override public void onBackPressed() {
+        if (galeriaTelaCheia) {
+            sairGaleriaTelaCheia();
+            return;
+        }
+        if (galeriaSelecionando && abaAtual == 2) {
+            sairSelecaoGaleria();
+            return;
+        }
+        if (galeriaItem != null && abaAtual == 2) {
+            voltarGaleria();
+            return;
+        }
         if (telaCheia) {
             sairTelaCheia();
             return;
@@ -686,6 +702,30 @@ public class ViewerActivity extends Activity {
     private LinearLayout[] paginas = new LinearLayout[4];
     private LinearLayout navBar;
     private LinearLayout galeriaBox;
+    // Galeria completa igual ao gravador (15/12): toque abre
+    // o detalhe DENTRO do app (foto com zoom / trecho com
+    // controles proprios), tocar na midia abre tela cheia
+    // horizontal. Nada de "Abrir com" externo.
+    private List<PublicStorage.GalleryItem> galeriaItens;
+    private PublicStorage.GalleryItem galeriaItem;
+    private boolean galeriaTelaCheia;
+    private FrameLayout galeriaOverlay;
+    private SegmentPlayer galeriaPlayer;
+    private long galeriaResumeMs;
+    private boolean galeriaResumePausado;
+    private boolean galeriaEnded;
+    private int galeriaGen;
+    private int orientacaoAntesGaleria =
+            ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
+    private boolean galeriaSelecionando;
+    private final java.util.Set<String> galeriaSelecionados =
+            new java.util.HashSet<String>();
+    private final java.util.Map<String, View> galeriaCelulas =
+            new java.util.HashMap<String, View>();
+    private final java.util.Map<String, TextView> galeriaChecks =
+            new java.util.HashMap<String, TextView>();
+    private TextView galeriaSelCount;
+    private Button galeriaSelDelete;
 
     private boolean paisagemLarga() {
         android.util.DisplayMetrics dm =
@@ -719,6 +759,7 @@ public class ViewerActivity extends Activity {
                 aba == 0 ? View.GONE : View.VISIBLE);
         if (presenceLabel != null) presenceLabel.setVisibility(
                 aba == 0 ? View.GONE : View.VISIBLE);
+        if (aba != 2) pararGaleriaPlayer(true);
         if (aba == 0) atualizarHome();
         if (aba == 2) abrirGaleria();
         if (aba == 3) atualizarAjustes();
@@ -3316,6 +3357,7 @@ public class ViewerActivity extends Activity {
     @Override protected void onDestroy() {
         invalidarPreload("fechar");
         pararPlayer();
+        pararGaleriaPlayer(false);
         super.onDestroy();
     }
 
@@ -3670,7 +3712,18 @@ public class ViewerActivity extends Activity {
     private void mostrarGaleria(
             final List<PublicStorage.GalleryItem> itens) {
         refreshStatus();
+        galeriaItens = itens;
         if (galeriaBox == null) return;
+        // Detalhe aberto (ex.: girou a tela): reconstroi o
+        // detalhe em vez de voltar pra grade.
+        if (galeriaItem != null) {
+            for (PublicStorage.GalleryItem c : itens)
+                if (c.uri != null && galeriaItem.uri != null
+                        && c.uri.equals(galeriaItem.uri))
+                    galeriaItem = c;
+            mostrarDetalheGaleria();
+            return;
+        }
         galeriaBox.removeAllViews();
         LinearLayout box = galeriaBox;
         LinearLayout head = row();
@@ -3679,8 +3732,11 @@ public class ViewerActivity extends Activity {
         head.addView(icon, new LinearLayout.LayoutParams(dp(40), dp(40)));
         head.addView(text("  Galeria NV-CAT", 22, INK, true));
         box.addView(head);
-        box.addView(text(itens.size() + " item(ns) · toque abre, "
-                + "segurar apaga", 13, MUTED, false));
+        box.addView(text(itens.size() + " item(ns) · toque abre "
+                + "aqui no app, segurar seleciona", 13, MUTED, false));
+        if (galeriaSelecionando) barraSelecaoGaleria(box);
+        galeriaCelulas.clear();
+        galeriaChecks.clear();
         // Colunas pela largura: celular 3, tablet 5-6, TV mais.
         int cols = Math.max(3, larguraDp() / 140);
         GridLayout grid = new GridLayout(this);
@@ -3692,10 +3748,43 @@ public class ViewerActivity extends Activity {
             cell.setOrientation(LinearLayout.VERTICAL);
             cell.setBackground(round(CARD, 12));
             cell.setPadding(dp(6), dp(6), dp(6), dp(6));
+            FrameLayout wrap = new FrameLayout(this);
+            wrap.setBackgroundColor(Color.BLACK);
             final ImageView thumb = new ImageView(this);
             thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
-            thumb.setBackgroundColor(Color.BLACK);
-            cell.addView(thumb, new LinearLayout.LayoutParams(
+            wrap.addView(thumb, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+            if (item.video) {
+                ImageView badge = new ImageView(this);
+                badge.setImageResource(R.drawable.ic_play);
+                Drawable bd = badge.getDrawable().mutate();
+                bd.setTint(Color.WHITE);
+                badge.setImageDrawable(bd);
+                badge.setBackground(round(
+                        Color.argb(170, 0, 0, 0), 999));
+                badge.setPadding(dp(5), dp(5), dp(5), dp(5));
+                FrameLayout.LayoutParams bp =
+                        new FrameLayout.LayoutParams(dp(30), dp(30));
+                bp.gravity = Gravity.BOTTOM | Gravity.LEFT;
+                bp.leftMargin = dp(6);
+                bp.bottomMargin = dp(6);
+                wrap.addView(badge, bp);
+            }
+            TextView check = text("", 15, Color.WHITE, true);
+            check.setGravity(Gravity.CENTER);
+            FrameLayout.LayoutParams ckp =
+                    new FrameLayout.LayoutParams(dp(28), dp(28));
+            ckp.gravity = Gravity.TOP | Gravity.RIGHT;
+            ckp.topMargin = dp(6);
+            ckp.rightMargin = dp(6);
+            wrap.addView(check, ckp);
+            if (item.uri != null) {
+                galeriaCelulas.put(item.uri.toString(), cell);
+                galeriaChecks.put(item.uri.toString(), check);
+            }
+            estilizarCelulaGaleria(cell, check, item);
+            cell.addView(wrap, new LinearLayout.LayoutParams(
                     cellW - dp(20), (cellW - dp(20)) * 7 / 10));
             TextView nome = text((item.video ? "▶ " : "") + item.name,
                     11, INK, false);
@@ -3705,27 +3794,41 @@ public class ViewerActivity extends Activity {
             glp.setMargins(dp(4), dp(4), dp(4), dp(4));
             grid.addView(cell, glp);
             carregarThumb(item, thumb);
+            final TextView checkRef = check;
             cell.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
-                    abrirItemGaleria(item);
+                    if (galeriaSelecionando && item.uri != null) {
+                        String key = item.uri.toString();
+                        if (galeriaSelecionados.contains(key))
+                            galeriaSelecionados.remove(key);
+                        else galeriaSelecionados.add(key);
+                        estilizarCelulaGaleria(v, checkRef, item);
+                        atualizarContagemSelecao();
+                    } else {
+                        abrirItemGaleria(item);
+                    }
                 }
             });
             cell.setOnLongClickListener(
                     new View.OnLongClickListener() {
                         @Override public boolean onLongClick(View v) {
-                            new AlertDialog.Builder(
-                                    ViewerActivity.this)
-                                    .setTitle("Apagar da galeria?")
-                                    .setMessage(item.name)
-                                    .setPositiveButton("Apagar",
-                                            new android.content.DialogInterface.OnClickListener() {
-                                                @Override public void onClick(android.content.DialogInterface d, int w) {
-                                                    PublicStorage.deleteGalleryItem(ViewerActivity.this, item);
-                                                    abrirGaleria();
-                                                }
-                                            })
-                                    .setNegativeButton("Cancelar", null)
-                                    .show();
+                            buzzForte();
+                            if (!galeriaSelecionando) {
+                                galeriaSelecionando = true;
+                                galeriaSelecionados.clear();
+                                if (item.uri != null)
+                                    galeriaSelecionados.add(
+                                            item.uri.toString());
+                                mostrarGaleria(itens);
+                            } else if (item.uri != null) {
+                                String key = item.uri.toString();
+                                if (galeriaSelecionados.contains(key))
+                                    galeriaSelecionados.remove(key);
+                                else galeriaSelecionados.add(key);
+                                estilizarCelulaGaleria(v, checkRef,
+                                        item);
+                                atualizarContagemSelecao();
+                            }
                             return true;
                         }
                     });
@@ -3773,17 +3876,1065 @@ public class ViewerActivity extends Activity {
         }, "viewer-thumb").start();
     }
 
-    private void abrirItemGaleria(PublicStorage.GalleryItem item) {
-        Intent i = new Intent(Intent.ACTION_VIEW);
-        i.setDataAndType(item.uri,
-                item.video ? "video/mp4" : "image/jpeg");
-        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+    // ---------- Galeria completa (porte do gravador) ----------
+    // Toque abre o detalhe dentro do app; tocar na foto/trecho
+    // abre tela cheia horizontal; foto com pinca/zoom; trecho
+    // no decodificador proprio (SegmentPlayer) com controles
+    // -10s/Tocar-Pausar/+10s/barra/tempos. Segurar entra na
+    // selecao multipla com vibracao (igual ao gravador):
+    // contagem so no topo, sem bola no Apagar.
+
+    private void buzzForte() {
         try {
-            startActivity(i);
-        } catch (Exception e) {
-            toast("Nenhum app para abrir este item.");
+            android.os.Vibrator v = (android.os.Vibrator)
+                    getSystemService(VIBRATOR_SERVICE);
+            if (v == null || !v.hasVibrator()) return;
+            if (Build.VERSION.SDK_INT >= 26)
+                v.vibrate(android.os.VibrationEffect
+                        .createOneShot(110,
+                                android.os.VibrationEffect
+                                        .DEFAULT_AMPLITUDE));
+            else v.vibrate(110);
+        } catch (Exception ignored) {}
+    }
+
+    private void estilizarCelulaGaleria(View cell, TextView check,
+            PublicStorage.GalleryItem item) {
+        boolean sel = galeriaSelecionando && item.uri != null
+                && galeriaSelecionados.contains(item.uri.toString());
+        GradientDrawable bg = round(sel ? SOFT_BLUE : CARD, 12);
+        bg.setStroke(sel ? Math.max(2, dp(3)) : Math.max(1, dp(1)),
+                sel ? BLUE : isDark() ? Color.rgb(51, 65, 85)
+                        : Color.rgb(203, 213, 225));
+        cell.setBackground(bg);
+        if (check != null) {
+            check.setVisibility(galeriaSelecionando
+                    ? View.VISIBLE : View.GONE);
+            check.setText(sel ? "✓" : "");
+            GradientDrawable circle = round(sel ? BLUE
+                    : Color.argb(200, 255, 255, 255), 999);
+            circle.setStroke(Math.max(1, dp(2)), BLUE);
+            check.setBackground(circle);
+            check.setTextColor(Color.WHITE);
         }
     }
+
+    private void atualizarContagemSelecao() {
+        int n = galeriaSelecionados.size();
+        if (galeriaSelCount != null)
+            galeriaSelCount.setText(n == 1
+                    ? "1 selecionado" : n + " selecionados");
+        if (galeriaSelDelete != null)
+            galeriaSelDelete.setContentDescription(n == 1
+                    ? "Apagar 1 item selecionado"
+                    : "Apagar " + n + " itens selecionados");
+    }
+
+    private void refrescarSelecaoGaleria() {
+        if (galeriaItens != null)
+            for (PublicStorage.GalleryItem it : galeriaItens) {
+                if (it.uri == null) continue;
+                View cell = galeriaCelulas.get(it.uri.toString());
+                if (cell != null)
+                    estilizarCelulaGaleria(cell,
+                            galeriaChecks.get(it.uri.toString()), it);
+            }
+        atualizarContagemSelecao();
+    }
+
+    private void sairSelecaoGaleria() {
+        galeriaSelecionando = false;
+        galeriaSelecionados.clear();
+        galeriaSelCount = null;
+        galeriaSelDelete = null;
+        if (galeriaItens != null) mostrarGaleria(galeriaItens);
+        else abrirGaleria();
+    }
+
+    private void confirmarApagarSelecao() {
+        final List<PublicStorage.GalleryItem> doomed =
+                new ArrayList<PublicStorage.GalleryItem>();
+        if (galeriaItens != null)
+            for (PublicStorage.GalleryItem it : galeriaItens)
+                if (it.uri != null && galeriaSelecionados
+                        .contains(it.uri.toString()))
+                    doomed.add(it);
+        if (doomed.isEmpty()) {
+            toast("Nenhum item selecionado.");
+            return;
+        }
+        int n = doomed.size();
+        new AlertDialog.Builder(this)
+                .setTitle(n == 1 ? "Apagar 1 item?"
+                        : "Apagar " + n + " itens?")
+                .setMessage("Apaga da Galeria NV-CAT e da galeria "
+                        + "do aparelho. As gravações não são "
+                        + "afetadas.")
+                .setNegativeButton("Cancelar", null)
+                .setPositiveButton("Apagar",
+                        new android.content.DialogInterface
+                                .OnClickListener() {
+                            @Override public void onClick(
+                                    android.content.DialogInterface d,
+                                    int which) {
+                                new Thread(new Runnable() {
+                                    @Override public void run() {
+                                        int ok = 0;
+                                        for (PublicStorage.GalleryItem it
+                                                : doomed)
+                                            if (PublicStorage
+                                                    .deleteGalleryItem(
+                                                            ViewerActivity.this,
+                                                            it))
+                                                ok++;
+                                        final int done = ok;
+                                        ui.post(new Runnable() {
+                                            @Override public void run() {
+                                                toast(done == doomed.size()
+                                                        ? done + (done == 1
+                                                                ? " item apagado."
+                                                                : " itens apagados.")
+                                                        : "Apaguei " + done
+                                                                + " de "
+                                                                + doomed.size()
+                                                                + ".");
+                                                galeriaSelecionando = false;
+                                                galeriaSelecionados.clear();
+                                                galeriaSelCount = null;
+                                                galeriaSelDelete = null;
+                                                abrirGaleria();
+                                            }
+                                        });
+                                    }
+                                }, "viewer-galeria-apagar-lote").start();
+                            }
+                        })
+                .show();
+    }
+
+    private void barraSelecaoGaleria(LinearLayout box) {
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.VERTICAL);
+        bar.setBackground(round(SOFT_BLUE, 18));
+        bar.setPadding(dp(14), dp(12), dp(14), dp(12));
+        box.addView(bar, matchWrap(10));
+        galeriaSelCount = text("", 16, INK, true);
+        bar.addView(galeriaSelCount);
+        Button voltar = pill("Voltar", CARD, INK);
+        voltar.setTextSize(12);
+        voltar.setContentDescription("Sair do modo de seleção");
+        voltar.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                sairSelecaoGaleria();
+            }
+        });
+        Button todas = pill("Selecionar todas", CARD, INK);
+        todas.setTextSize(12);
+        todas.setContentDescription("Selecionar todas");
+        todas.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (galeriaItens != null)
+                    for (PublicStorage.GalleryItem it : galeriaItens)
+                        if (it.uri != null)
+                            galeriaSelecionados.add(it.uri.toString());
+                refrescarSelecaoGaleria();
+            }
+        });
+        galeriaSelDelete = pill("Apagar", SOFT_PEACH,
+                Color.rgb(211, 47, 47));
+        galeriaSelDelete.setTextSize(12);
+        Drawable trash = getResources()
+                .getDrawable(R.drawable.ic_trash).mutate();
+        trash.setTint(Color.rgb(211, 47, 47));
+        trash.setBounds(0, 0, dp(18), dp(18));
+        galeriaSelDelete.setCompoundDrawables(trash, null, null, null);
+        galeriaSelDelete.setCompoundDrawablePadding(dp(6));
+        galeriaSelDelete.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                confirmarApagarSelecao();
+            }
+        });
+        Button[] btns = {voltar, todas, galeriaSelDelete};
+        for (Button b : btns) {
+            b.setPadding(dp(8), dp(6), dp(8), dp(6));
+            b.setMinHeight(dp(46));
+            b.setEllipsize(null);
+        }
+        todas.setSingleLine(false);
+        todas.setMaxLines(2);
+        LinearLayout row = row();
+        row.addView(voltar, new LinearLayout.LayoutParams(
+                0, dp(46), 0.8f));
+        LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(
+                0, dp(46), 1.4f);
+        tp.leftMargin = dp(8);
+        row.addView(todas, tp);
+        if (larguraDp() >= 360) {
+            LinearLayout.LayoutParams dp2 =
+                    new LinearLayout.LayoutParams(0, dp(46), 1f);
+            dp2.leftMargin = dp(8);
+            row.addView(galeriaSelDelete, dp2);
+            bar.addView(row, matchWrap(10));
+        } else {
+            bar.addView(row, matchWrap(10));
+            LinearLayout.LayoutParams delLp = matchWrap(8);
+            delLp.height = dp(46);
+            bar.addView(galeriaSelDelete, delLp);
+        }
+        atualizarContagemSelecao();
+    }
+
+    private void abrirItemGaleria(PublicStorage.GalleryItem item) {
+        galeriaItem = item;
+        galeriaResumeMs = 0;
+        galeriaResumePausado = false;
+        galeriaEnded = false;
+        mostrarDetalheGaleria();
+    }
+
+    private void voltarGaleria() {
+        pararGaleriaPlayer(false);
+        galeriaItem = null;
+        abrirGaleria();
+    }
+
+    private void pararGaleriaPlayer(boolean salvarPosicao) {
+        galeriaGen++;
+        if (galeriaPlayer != null) {
+            if (salvarPosicao) {
+                galeriaResumeMs = Math.max(0,
+                        galeriaPlayer.positionMs());
+                galeriaResumePausado = galeriaPlayer.isPaused();
+            }
+            galeriaPlayer.release();
+            galeriaPlayer = null;
+        }
+    }
+
+    private String fmtTempoGaleria(long ms) {
+        long s = Math.max(0, ms / 1000);
+        return (s / 60) + ":" + String.format(Locale.US, "%02d", s % 60);
+    }
+
+    private String fmtTamanhoGaleria(long bytes) {
+        if (bytes < 1024) return bytes + " B";
+        if (bytes < 1024 * 1024)
+            return String.format(Locale.US, "%.0f KB", bytes / 1024f);
+        return String.format(Locale.US, "%.1f MB",
+                bytes / (1024f * 1024f));
+    }
+
+    // Foto em alta resolucao com amostragem (zoom nao borra,
+    // sem estourar memoria em aparelho fraco).
+    private void carregarFotoGaleria(final ImageView img,
+            final PublicStorage.GalleryItem item, final int targetPx) {
+        final String key = item.uri + "#" + targetPx;
+        img.setTag(key);
+        new Thread(new Runnable() {
+            @Override public void run() {
+                Bitmap bmp = null;
+                try {
+                    BitmapFactory.Options bounds =
+                            new BitmapFactory.Options();
+                    bounds.inJustDecodeBounds = true;
+                    InputStream in = getContentResolver()
+                            .openInputStream(item.uri);
+                    if (in != null) {
+                        BitmapFactory.decodeStream(in, null, bounds);
+                        in.close();
+                    }
+                    int sample = 1;
+                    while (bounds.outWidth / (sample * 2) >= targetPx
+                            && bounds.outHeight / (sample * 2) >= targetPx)
+                        sample *= 2;
+                    BitmapFactory.Options opts =
+                            new BitmapFactory.Options();
+                    opts.inSampleSize = sample;
+                    in = getContentResolver().openInputStream(item.uri);
+                    if (in != null) {
+                        bmp = BitmapFactory.decodeStream(in, null, opts);
+                        in.close();
+                    }
+                } catch (Exception ignored) {}
+                final Bitmap pronto = bmp;
+                if (pronto != null) ui.post(new Runnable() {
+                    @Override public void run() {
+                        if (key.equals(img.getTag()))
+                            img.setImageBitmap(pronto);
+                    }
+                });
+            }
+        }, "viewer-galeria-foto").start();
+    }
+
+    // Foto do detalhe: proporcao da fonte, nunca estica
+    // (desenho direto no canvas, igual ao gravador).
+    private class AspectFitImageView extends ImageView {
+        private Bitmap bmp = null;
+        private final android.graphics.Paint paint =
+                new android.graphics.Paint(
+                        android.graphics.Paint.FILTER_BITMAP_FLAG);
+        AspectFitImageView(android.content.Context c) { super(c); }
+        @Override public void setImageBitmap(Bitmap b) {
+            bmp = b;
+            requestLayout();
+            invalidate();
+        }
+        @Override public void setImageResource(int resId) {
+            try {
+                bmp = BitmapFactory.decodeResource(
+                        getResources(), resId);
+            } catch (Exception e) { bmp = null; }
+            invalidate();
+        }
+        @Override protected void onMeasure(int wSpec, int hSpec) {
+            int w = MeasureSpec.getSize(wSpec);
+            float ratio = (bmp != null && bmp.getWidth() > 0
+                    && bmp.getHeight() > 0
+                    && bmp.getWidth() > bmp.getHeight())
+                    ? (float) bmp.getHeight() / bmp.getWidth()
+                    : 9f / 16f;
+            setMeasuredDimension(w, Math.round(w * ratio));
+        }
+        @Override protected void onDraw(android.graphics.Canvas cv) {
+            if (bmp == null) return;
+            float scale = Math.min(
+                    (float) getWidth() / bmp.getWidth(),
+                    (float) getHeight() / bmp.getHeight());
+            float w = bmp.getWidth() * scale;
+            float h = bmp.getHeight() * scale;
+            float left = (getWidth() - w) / 2f;
+            float top = (getHeight() - h) / 2f;
+            cv.drawBitmap(bmp, null,
+                    new android.graphics.RectF(
+                            left, top, left + w, top + h), paint);
+        }
+    }
+
+    // Foto em tela cheia: pinca da zoom, arrastar move com
+    // zoom, toque duplo alterna, toque simples mostra/esconde
+    // o voltar (nao some sozinho: regra do Viewer).
+    private class ZoomImageView extends ImageView {
+        private Bitmap bmp = null;
+        private float zoom = 1f;
+        private float panX = 0f, panY = 0f;
+        private float lastX = 0f, lastY = 0f;
+        private boolean dragging = false;
+        Runnable onTapToggle = null;
+        private final android.view.ScaleGestureDetector pinch;
+        private final android.view.GestureDetector taps;
+        private final android.graphics.Paint paint =
+                new android.graphics.Paint(
+                        android.graphics.Paint.FILTER_BITMAP_FLAG);
+
+        ZoomImageView(android.content.Context c) {
+            super(c);
+            setBackgroundColor(Color.BLACK);
+            pinch = new android.view.ScaleGestureDetector(c,
+                    new android.view.ScaleGestureDetector
+                            .SimpleOnScaleGestureListener() {
+                        @Override public boolean onScale(
+                                android.view.ScaleGestureDetector d) {
+                            applyZoom(d.getScaleFactor(),
+                                    d.getFocusX(), d.getFocusY());
+                            return true;
+                        }
+                        @Override public void onScaleEnd(
+                                android.view.ScaleGestureDetector d) {
+                            if (zoom < 1.02f) resetZoom();
+                            else clampPan();
+                        }
+                    });
+            taps = new android.view.GestureDetector(c,
+                    new android.view.GestureDetector
+                            .SimpleOnGestureListener() {
+                        @Override public boolean onDown(MotionEvent e) {
+                            return true;
+                        }
+                        @Override public boolean onSingleTapConfirmed(
+                                MotionEvent e) {
+                            if (onTapToggle != null) onTapToggle.run();
+                            return true;
+                        }
+                        @Override public boolean onDoubleTap(
+                                MotionEvent e) {
+                            if (zoom > 1.05f) resetZoom();
+                            else applyZoom(2.5f / zoom,
+                                    e.getX(), e.getY());
+                            return true;
+                        }
+                    });
+        }
+
+        @Override public void setImageBitmap(Bitmap b) {
+            bmp = b;
+            resetZoom();
+        }
+
+        @Override public void setImageResource(int resId) {
+            try {
+                bmp = BitmapFactory.decodeResource(
+                        getResources(), resId);
+            } catch (Exception e) { bmp = null; }
+            resetZoom();
+        }
+
+        private android.graphics.RectF fitRect() {
+            if (bmp == null || getWidth() == 0 || getHeight() == 0)
+                return null;
+            float scale = Math.min(
+                    (float) getWidth() / bmp.getWidth(),
+                    (float) getHeight() / bmp.getHeight());
+            float w = bmp.getWidth() * scale;
+            float h = bmp.getHeight() * scale;
+            float left = (getWidth() - w) / 2f;
+            float top = (getHeight() - h) / 2f;
+            return new android.graphics.RectF(
+                    left, top, left + w, top + h);
+        }
+
+        @Override protected void onDraw(android.graphics.Canvas cv) {
+            cv.drawColor(Color.BLACK);
+            android.graphics.RectF fit = fitRect();
+            if (fit == null) return;
+            cv.save();
+            cv.translate(getWidth() / 2f + panX,
+                    getHeight() / 2f + panY);
+            cv.scale(zoom, zoom);
+            cv.translate(-getWidth() / 2f, -getHeight() / 2f);
+            cv.drawBitmap(bmp, null, fit, paint);
+            cv.restore();
+        }
+
+        @Override protected void onSizeChanged(int w, int h,
+                int oldw, int oldh) {
+            super.onSizeChanged(w, h, oldw, oldh);
+            resetZoom();
+        }
+
+        private void resetZoom() {
+            zoom = 1f;
+            panX = 0f;
+            panY = 0f;
+            invalidate();
+        }
+
+        private void applyZoom(float factor, float focusX,
+                               float focusY) {
+            float target = Math.max(1f, Math.min(5f, zoom * factor));
+            if (target == zoom) return;
+            float cx = getWidth() / 2f;
+            float cy = getHeight() / 2f;
+            panX = focusX - cx
+                    - (focusX - cx - panX) * target / zoom;
+            panY = focusY - cy
+                    - (focusY - cy - panY) * target / zoom;
+            zoom = target;
+            clampPan();
+            invalidate();
+        }
+
+        private void clampPan() {
+            android.graphics.RectF fit = fitRect();
+            if (fit == null) return;
+            float maxX = Math.max(0f,
+                    (fit.width() * zoom - getWidth()) / 2f);
+            float maxY = Math.max(0f,
+                    (fit.height() * zoom - getHeight()) / 2f);
+            panX = Math.max(-maxX, Math.min(maxX, panX));
+            panY = Math.max(-maxY, Math.min(maxY, panY));
+            invalidate();
+        }
+
+        @Override public boolean onTouchEvent(MotionEvent e) {
+            if (getParent() != null)
+                getParent().requestDisallowInterceptTouchEvent(true);
+            pinch.onTouchEvent(e);
+            taps.onTouchEvent(e);
+            int action = e.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
+                lastX = e.getX(); lastY = e.getY();
+                dragging = zoom > 1.01f;
+            } else if (action == MotionEvent.ACTION_POINTER_DOWN) {
+                dragging = false;
+            } else if (action == MotionEvent.ACTION_MOVE) {
+                if (dragging && e.getPointerCount() == 1
+                        && !pinch.isInProgress()) {
+                    panX += e.getX() - lastX;
+                    panY += e.getY() - lastY;
+                    clampPan();
+                }
+                lastX = e.getX(); lastY = e.getY();
+            } else if (action == MotionEvent.ACTION_UP
+                    || action == MotionEvent.ACTION_CANCEL) {
+                dragging = false;
+                if (zoom < 1.02f) resetZoom();
+            }
+            return true;
+        }
+    }
+
+    // Controles do trecho (detalhe e tela cheia): -10s,
+    // Tocar/Pausar, +10s, barra e tempos, no nosso estilo.
+    private LinearLayout controlesTrechoGaleria(
+            final PublicStorage.GalleryItem item,
+            final boolean telaCheia) {
+        LinearLayout controls = new LinearLayout(this);
+        controls.setOrientation(LinearLayout.VERTICAL);
+        controls.setBackground(round(SOFT_BLUE, 18));
+        controls.setPadding(dp(12), dp(10), dp(12), dp(10));
+        LinearLayout btnRow = row();
+        final Button back10 = pill("-10s", CARD, INK);
+        back10.setContentDescription("Voltar 10 segundos");
+        final Button playPause = pill("", Color.BLACK, Color.WHITE);
+        pintarBotaoFerramenta(playPause, R.drawable.ic_pause,
+                Color.WHITE, Color.BLACK, Color.WHITE);
+        playPause.setText(galeriaEnded ? "Tocar de novo" : "Pausar");
+        playPause.setContentDescription("Pausar o trecho");
+        final Button fwd10 = pill("+10s", CARD, INK);
+        fwd10.setContentDescription("Avançar 10 segundos");
+        btnRow.addView(back10, new LinearLayout.LayoutParams(
+                0, dp(46), 1f));
+        LinearLayout.LayoutParams pp = new LinearLayout.LayoutParams(
+                0, dp(46), 1.3f);
+        pp.leftMargin = dp(8); pp.rightMargin = dp(8);
+        btnRow.addView(playPause, pp);
+        btnRow.addView(fwd10, new LinearLayout.LayoutParams(
+                0, dp(46), 1f));
+        controls.addView(btnRow);
+        LinearLayout seekRow = row();
+        final TextView posLabel = text("0:00", 13, INK, true);
+        final TextView durLabel = text("0:00", 13, MUTED, false);
+        final SeekBar seek = new SeekBar(this);
+        seek.setMax(1000);
+        seek.setContentDescription("Posição do trecho");
+        seekRow.addView(posLabel);
+        LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        sp.leftMargin = dp(8); sp.rightMargin = dp(8);
+        seekRow.addView(seek, sp);
+        seekRow.addView(durLabel);
+        controls.addView(seekRow, matchWrap(6));
+        controls.setTag(new Object[]{playPause, seek, posLabel,
+                durLabel});
+        final boolean[] scrubbing = {false};
+        final int gen = galeriaGen;
+        final Runnable[] ticker = new Runnable[1];
+        ticker[0] = new Runnable() {
+            @Override public void run() {
+                if (gen != galeriaGen) return;
+                if (galeriaPlayer != null && !scrubbing[0]) {
+                    long dur = Math.max(1, galeriaPlayer.durationMs());
+                    long pos = Math.min(dur,
+                            galeriaPlayer.positionMs());
+                    seek.setProgress((int) (pos * 1000 / dur));
+                    posLabel.setText(fmtTempoGaleria(pos));
+                    durLabel.setText(fmtTempoGaleria(dur));
+                }
+                ui.postDelayed(ticker[0], 250);
+            }
+        };
+        ui.post(ticker[0]);
+        playPause.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (galeriaEnded) {
+                    galeriaEnded = false;
+                    galeriaResumeMs = 0;
+                    galeriaResumePausado = false;
+                    if (telaCheia) adicionarOverlayGaleria();
+                    else mostrarDetalheGaleria();
+                    return;
+                }
+                if (galeriaPlayer == null) return;
+                if (galeriaPlayer.isPaused()) {
+                    galeriaResumePausado = false;
+                    galeriaPlayer.resume();
+                    playPause.setText("Pausar");
+                    pintarBotaoFerramenta(playPause,
+                            R.drawable.ic_pause, Color.WHITE,
+                            Color.BLACK, Color.WHITE);
+                    playPause.setText("Pausar");
+                } else {
+                    galeriaResumePausado = true;
+                    galeriaPlayer.pause();
+                    pintarBotaoFerramenta(playPause,
+                            R.drawable.ic_play, Color.WHITE,
+                            Color.BLACK, Color.WHITE);
+                    playPause.setText("Tocar");
+                }
+            }
+        });
+        back10.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (galeriaPlayer != null && !galeriaEnded)
+                    galeriaPlayer.seekToMs(Math.max(0,
+                            galeriaPlayer.positionMs() - 10000));
+            }
+        });
+        fwd10.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (galeriaPlayer != null && !galeriaEnded)
+                    galeriaPlayer.seekToMs(
+                            galeriaPlayer.positionMs() + 10000);
+            }
+        });
+        seek.setOnSeekBarChangeListener(
+                new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar sb,
+                    int progress, boolean fromUser) {
+                if (fromUser && galeriaPlayer != null) {
+                    long dur = Math.max(1,
+                            galeriaPlayer.durationMs());
+                    posLabel.setText(fmtTempoGaleria(
+                            progress * dur / 1000));
+                }
+            }
+            @Override public void onStartTrackingTouch(SeekBar sb) {
+                scrubbing[0] = true;
+            }
+            @Override public void onStopTrackingTouch(SeekBar sb) {
+                scrubbing[0] = false;
+                if (galeriaPlayer != null && !galeriaEnded) {
+                    long dur = Math.max(1,
+                            galeriaPlayer.durationMs());
+                    galeriaPlayer.seekToMs(
+                            sb.getProgress() * dur / 1000);
+                }
+            }
+        });
+        return controls;
+    }
+
+    // Liga o SegmentPlayer numa TextureView (trecho HEVC
+    // fragmentado: player padrao do Android mostra preto).
+    private void ligarTrechoGaleria(final TextureView texture,
+            final TextView vStatus, final LinearLayout controls,
+            final PublicStorage.GalleryItem item,
+            final boolean telaCheia) {
+        final Object[] partes = (Object[]) controls.getTag();
+        final Button playPause = (Button) partes[0];
+        final TextView durLabel = (TextView) partes[3];
+        final int[] videoSize = {16, 9};
+        final Runnable applyFit = new Runnable() {
+            @Override public void run() {
+                if (!telaCheia) return;
+                int w = texture.getWidth();
+                int h = texture.getHeight();
+                if (w <= 0 || h <= 0) return;
+                float aspect = (float) videoSize[0] / videoSize[1];
+                float targetW = Math.min(w, h * aspect);
+                float targetH = targetW / aspect;
+                android.graphics.Matrix m =
+                        new android.graphics.Matrix();
+                m.setScale(targetW / w, targetH / h, w / 2f, h / 2f);
+                texture.setTransform(m);
+            }
+        };
+        texture.setSurfaceTextureListener(
+                new TextureView.SurfaceTextureListener() {
+            @Override public void onSurfaceTextureAvailable(
+                    SurfaceTexture st, int w, int h) {
+                pararGaleriaPlayer(false);
+                File f = item.filePath != null
+                        && !item.filePath.isEmpty()
+                        ? new File(item.filePath)
+                        : new File(item.name);
+                galeriaPlayer = new SegmentPlayer(
+                        ViewerActivity.this, f, item.uri,
+                        new Surface(st),
+                        new SegmentPlayer.Listener() {
+                    @Override public void onPrepared(long durMs,
+                            int vw, int vh) {
+                        durLabel.setText(fmtTempoGaleria(durMs));
+                        if (vw > 0 && vh > 0) {
+                            videoSize[0] = vw;
+                            videoSize[1] = vh;
+                        }
+                        texture.post(applyFit);
+                        DiagLog.log("Galeria trecho: " + vw + "x"
+                                + vh + " dur=" + (durMs / 1000)
+                                + "s (decodificador proprio)");
+                        if (galeriaResumeMs > 0
+                                && galeriaPlayer != null)
+                            galeriaPlayer.seekToMs(galeriaResumeMs);
+                        if (galeriaResumePausado) {
+                            pintarBotaoFerramenta(playPause,
+                                    R.drawable.ic_play, Color.WHITE,
+                                    Color.BLACK, Color.WHITE);
+                            playPause.setText("Tocar");
+                            final SegmentPlayer p = galeriaPlayer;
+                            ui.postDelayed(new Runnable() {
+                                @Override public void run() {
+                                    if (galeriaPlayer == p
+                                            && galeriaResumePausado)
+                                        p.pause();
+                                }
+                            }, 700);
+                        }
+                    }
+                    @Override public void onPreparing(
+                            boolean preparing) {
+                        vStatus.setVisibility(preparing
+                                ? View.VISIBLE : View.GONE);
+                        if (preparing)
+                            vStatus.setText("Preparando imagem…");
+                    }
+                    @Override public void onError(String friendly) {
+                        vStatus.setVisibility(View.VISIBLE);
+                        vStatus.setText(friendly);
+                        galeriaEnded = true;
+                        pintarBotaoFerramenta(playPause,
+                                R.drawable.ic_play, Color.WHITE,
+                                Color.BLACK, Color.WHITE);
+                        playPause.setText("Tocar de novo");
+                    }
+                    @Override public void onCompletion() {
+                        galeriaEnded = true;
+                        galeriaResumeMs = 0;
+                        pintarBotaoFerramenta(playPause,
+                                R.drawable.ic_play, Color.WHITE,
+                                Color.BLACK, Color.WHITE);
+                        playPause.setText("Tocar de novo");
+                    }
+                });
+                galeriaPlayer.start();
+                texture.post(applyFit);
+            }
+            @Override public void onSurfaceTextureSizeChanged(
+                    SurfaceTexture st, int w, int h) {
+                texture.post(applyFit);
+            }
+            @Override public boolean onSurfaceTextureDestroyed(
+                    SurfaceTexture st) {
+                pararGaleriaPlayer(true);
+                return true;
+            }
+            @Override public void onSurfaceTextureUpdated(
+                    SurfaceTexture st) {}
+        });
+    }
+
+    private void mostrarDetalheGaleria() {
+        if (galeriaBox == null || galeriaItem == null) return;
+        final PublicStorage.GalleryItem item = galeriaItem;
+        pararGaleriaPlayer(true);
+        galeriaBox.removeAllViews();
+        LinearLayout box = galeriaBox;
+        LinearLayout head = row();
+        ImageView icon = new ImageView(this);
+        icon.setImageResource(R.drawable.ic_galeria);
+        head.addView(icon, new LinearLayout.LayoutParams(dp(40), dp(40)));
+        head.addView(text("  Galeria NV-CAT", 22, INK, true));
+        box.addView(head);
+        box.addView(text(item.video ? "Trecho exportado"
+                : "Foto da câmera", 13, MUTED, false));
+        Button back = pill("Voltar à galeria", CARD, INK);
+        botaoComIcone(back, R.drawable.ic_back);
+        back.setContentDescription("Voltar à Galeria NV-CAT");
+        back.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { voltarGaleria(); }
+        });
+        LinearLayout.LayoutParams backLp = matchWrap(12);
+        backLp.height = dp(48);
+        box.addView(back, backLp);
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(round(CARD, 20));
+        card.setPadding(dp(14), dp(14), dp(14), dp(14));
+        box.addView(card, matchWrap(12));
+        if (item.video) {
+            FrameLayout vFrame = new FrameLayout(this);
+            vFrame.setBackground(round(Color.BLACK, 18));
+            vFrame.setClipToOutline(true);
+            int videoH = Math.max(160, Math.min(520,
+                    (larguraDp() - 76) * 9 / 16));
+            card.addView(vFrame, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(videoH)));
+            TextureView texture = new TextureView(this);
+            texture.setContentDescription("Trecho " + item.name
+                    + ". Toque para ver em tela cheia.");
+            vFrame.addView(texture, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+            TextView vStatus = text("Abrindo trecho…",
+                    14, Color.WHITE, true);
+            vStatus.setGravity(Gravity.CENTER);
+            vFrame.addView(vStatus, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+            LinearLayout controls =
+                    controlesTrechoGaleria(item, false);
+            card.addView(controls, matchWrap(12));
+            texture.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    entrarGaleriaTelaCheia();
+                }
+            });
+            // Em tela cheia o player mora no overlay; aqui so
+            // liga quando nao esta nela (evita dois decodificadores).
+            if (!galeriaTelaCheia)
+                ligarTrechoGaleria(texture, vStatus, controls,
+                        item, false);
+        } else {
+            final AspectFitImageView img = new AspectFitImageView(this);
+            img.setImageResource(R.drawable.ic_galeria);
+            img.setClickable(true);
+            img.setFocusable(true);
+            img.setContentDescription("Foto " + item.name
+                    + ". Toque para ver em tela cheia.");
+            img.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    entrarGaleriaTelaCheia();
+                }
+            });
+            card.addView(img, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+            carregarFotoGaleria(img, item,
+                    getResources().getDisplayMetrics().widthPixels);
+        }
+        SimpleDateFormat fmt = new SimpleDateFormat(
+                "dd/MM/yyyy HH:mm:ss", Locale.US);
+        TextView nome = text(item.name, 15, INK, true);
+        card.addView(nome, matchWrap(12));
+        card.addView(text(fmt.format(new Date(item.modifiedMs))
+                + " · " + fmtTamanhoGaleria(item.size)
+                + (item.legacy
+                        ? " · pasta antiga da câmera"
+                        : " · " + (item.video
+                                ? PublicStorage.GALLERY_CLIPS_REL
+                                : PublicStorage.GALLERY_PHOTOS_REL)),
+                13, MUTED, false), matchWrap(4));
+        final int index = galeriaItens == null ? -1
+                : galeriaItens.indexOf(item);
+        LinearLayout navRow = row();
+        Button prev = pill("Anterior", SOFT_BLUE, INK);
+        botaoComIcone(prev, R.drawable.ic_prev);
+        prev.setEnabled(index > 0);
+        prev.setAlpha(index > 0 ? 1f : 0.4f);
+        prev.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (index > 0)
+                    abrirItemGaleria(galeriaItens.get(index - 1));
+            }
+        });
+        Button next = pill("Próxima", SOFT_BLUE, INK);
+        botaoComIcone(next, R.drawable.ic_next);
+        boolean hasNext = galeriaItens != null && index >= 0
+                && index < galeriaItens.size() - 1;
+        next.setEnabled(hasNext);
+        next.setAlpha(hasNext ? 1f : 0.4f);
+        next.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (galeriaItens != null && index >= 0
+                        && index < galeriaItens.size() - 1)
+                    abrirItemGaleria(galeriaItens.get(index + 1));
+            }
+        });
+        navRow.addView(prev, new LinearLayout.LayoutParams(
+                0, dp(48), 1f));
+        LinearLayout.LayoutParams nextLp =
+                new LinearLayout.LayoutParams(0, dp(48), 1f);
+        nextLp.leftMargin = dp(8);
+        navRow.addView(next, nextLp);
+        card.addView(navRow, matchWrap(14));
+        LinearLayout actionRow = row();
+        Button share = pill("Compartilhar", Color.BLACK, Color.WHITE);
+        share.setContentDescription("Compartilhar "
+                + (item.video ? "o trecho" : "a foto"));
+        share.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                Intent i = new Intent(Intent.ACTION_SEND);
+                i.setType(item.video ? "video/mp4" : "image/jpeg");
+                i.putExtra(Intent.EXTRA_STREAM, item.uri);
+                i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                startActivity(Intent.createChooser(i,
+                        item.video ? "Compartilhar trecho"
+                                : "Compartilhar foto"));
+            }
+        });
+        Button delete = pill("Apagar", SOFT_PEACH,
+                Color.rgb(211, 47, 47));
+        Drawable trash = getResources()
+                .getDrawable(R.drawable.ic_trash).mutate();
+        trash.setTint(Color.rgb(211, 47, 47));
+        trash.setBounds(0, 0, dp(20), dp(20));
+        delete.setCompoundDrawables(trash, null, null, null);
+        delete.setCompoundDrawablePadding(dp(8));
+        delete.setContentDescription("Apagar "
+                + (item.video ? "o trecho" : "a foto") + " da galeria");
+        delete.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                new AlertDialog.Builder(ViewerActivity.this)
+                        .setTitle(item.video ? "Apagar trecho?"
+                                : "Apagar foto?")
+                        .setMessage(item.name + "\n\nApaga da Galeria "
+                                + "NV-CAT e da galeria do aparelho. "
+                                + "As gravações não são afetadas.")
+                        .setNegativeButton("Cancelar", null)
+                        .setPositiveButton("Apagar",
+                                new android.content.DialogInterface
+                                        .OnClickListener() {
+                                    @Override public void onClick(
+                                            android.content.DialogInterface d,
+                                            int which) {
+                                        new Thread(new Runnable() {
+                                            @Override public void run() {
+                                                final boolean ok =
+                                                        PublicStorage
+                                                        .deleteGalleryItem(
+                                                                ViewerActivity.this,
+                                                                item);
+                                                ui.post(new Runnable() {
+                                                    @Override public void run() {
+                                                        toast(ok
+                                                                ? "Apagado da galeria."
+                                                                : "Não consegui apagar.");
+                                                        if (ok) voltarGaleria();
+                                                    }
+                                                });
+                                            }
+                                        }, "viewer-galeria-apagar").start();
+                                    }
+                                })
+                        .show();
+            }
+        });
+        actionRow.addView(share, new LinearLayout.LayoutParams(
+                0, dp(48), 1f));
+        LinearLayout.LayoutParams delLp =
+                new LinearLayout.LayoutParams(0, dp(48), 1f);
+        delLp.leftMargin = dp(8);
+        actionRow.addView(delete, delLp);
+        card.addView(actionRow, matchWrap(10));
+    }
+
+    private void entrarGaleriaTelaCheia() {
+        if (galeriaTelaCheia || galeriaItem == null) return;
+        pararGaleriaPlayer(true);
+        galeriaTelaCheia = true;
+        orientacaoAntesGaleria = getRequestedOrientation();
+        aplicarImersivo(true);
+        if (!isTv())
+            setRequestedOrientation(
+                    ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
+        adicionarOverlayGaleria();
+    }
+
+    private void sairGaleriaTelaCheia() {
+        if (!galeriaTelaCheia) return;
+        pararGaleriaPlayer(true);
+        galeriaTelaCheia = false;
+        if (galeriaOverlay != null
+                && galeriaOverlay.getParent() != null)
+            ((ViewGroup) galeriaOverlay.getParent())
+                    .removeView(galeriaOverlay);
+        galeriaOverlay = null;
+        aplicarImersivo(false);
+        setRequestedOrientation(orientacaoAntesGaleria);
+        mostrarDetalheGaleria();
+    }
+
+    private Button botaoVoltarOverlay(String descricao) {
+        Button back = new Button(this);
+        back.setText("‹");
+        back.setTextSize(30);
+        back.setTextColor(Color.WHITE);
+        back.setAllCaps(false);
+        back.setBackground(round(Color.argb(205, 0, 0, 0), 999));
+        back.setContentDescription(descricao);
+        back.setElevation(dp(8));
+        back.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                sairGaleriaTelaCheia();
+            }
+        });
+        return back;
+    }
+
+    private void adicionarOverlayGaleria() {
+        if (galeriaItem == null) return;
+        final PublicStorage.GalleryItem item = galeriaItem;
+        pararGaleriaPlayer(true);
+        if (galeriaOverlay != null
+                && galeriaOverlay.getParent() != null)
+            ((ViewGroup) galeriaOverlay.getParent())
+                    .removeView(galeriaOverlay);
+        FrameLayout overlay = new FrameLayout(this);
+        overlay.setBackgroundColor(Color.BLACK);
+        galeriaOverlay = overlay;
+        final Button back = botaoVoltarOverlay(item.video
+                ? "Voltar ao painel do trecho"
+                : "Voltar ao painel da foto");
+        if (item.video) {
+            TextureView texture = new TextureView(this);
+            texture.setContentDescription("Trecho " + item.name
+                    + ". Toque para mostrar ou esconder os controles.");
+            overlay.addView(texture, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+            TextView vStatus = text("Abrindo trecho…",
+                    14, Color.WHITE, true);
+            vStatus.setGravity(Gravity.CENTER);
+            overlay.addView(vStatus, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+            final LinearLayout controls =
+                    controlesTrechoGaleria(item, true);
+            controls.setElevation(dp(8));
+            controls.setClickable(true);
+            FrameLayout.LayoutParams cp = new FrameLayout.LayoutParams(
+                    larguraDp() > 700 ? dp(640)
+                            : ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            cp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+            cp.leftMargin = dp(16); cp.rightMargin = dp(16);
+            cp.bottomMargin = dp(16);
+            overlay.addView(controls, cp);
+            // Toque fora do painel alterna mostrar/esconder;
+            // nao some sozinho (regra do Viewer).
+            texture.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    boolean mostrar = controls.getVisibility()
+                            != View.VISIBLE;
+                    controls.setVisibility(mostrar
+                            ? View.VISIBLE : View.GONE);
+                    back.setVisibility(mostrar
+                            ? View.VISIBLE : View.GONE);
+                }
+            });
+            ligarTrechoGaleria(texture, vStatus, controls, item, true);
+        } else {
+            final ZoomImageView img = new ZoomImageView(this);
+            img.setImageResource(R.drawable.ic_galeria);
+            img.setContentDescription("Foto " + item.name
+                    + ". Toque para mostrar ou esconder o botão "
+                    + "voltar. Pinça para dar zoom.");
+            overlay.addView(img, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+            img.onTapToggle = new Runnable() {
+                @Override public void run() {
+                    back.setVisibility(back.getVisibility()
+                            == View.VISIBLE
+                            ? View.GONE : View.VISIBLE);
+                }
+            };
+            carregarFotoGaleria(img, item, 2048);
+        }
+        FrameLayout.LayoutParams bp =
+                new FrameLayout.LayoutParams(dp(48), dp(48));
+        bp.gravity = Gravity.TOP | Gravity.LEFT;
+        bp.leftMargin = dp(16);
+        bp.topMargin = dp(16);
+        overlay.addView(back, bp);
+        FrameLayout content = (FrameLayout) findViewById(
+                android.R.id.content);
+        content.addView(overlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+    }
+
 
     // ---------- site local ----------
     private void ativarSiteLocal() {
