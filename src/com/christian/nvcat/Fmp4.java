@@ -739,13 +739,50 @@ public class Fmp4 {
                 if (porAmostra >= 30000L && porAmostra <= 150000L)
                     nominal = porAmostra;
             }
+            // v1.23: reparo PRESERVA o audio. Antes o Writer nascia
+            // sem trilha de audio e todo segmento reparado saia
+            // mudo (campo 15/12: 230 reparos na noite = gravacoes
+            // sem audio). Audio ja vem com PTS de parede correto;
+            // intercala pela linha do tempo nominal do video.
+            boolean temAudio = info.audioRate > 0
+                    && !info.audioSamples.isEmpty();
             Writer w = new Writer(out, info.hevc, cfg.vps, cfg.sps,
-                    cfg.pps, info.width, info.height);
+                    cfg.pps, info.width, info.height,
+                    temAudio ? info.audioRate : 0,
+                    temAudio ? info.audioChannels : 0,
+                    temAudio ? info.audioAsc : null);
+            java.util.List<Sample> aud = new java.util.ArrayList<Sample>(
+                    info.audioSamples);
+            java.util.Collections.sort(aud,
+                    new java.util.Comparator<Sample>() {
+                        @Override public int compare(Sample a, Sample b) {
+                            return Long.compare(a.ptsUs, b.ptsUs);
+                        }
+                    });
+            int ai = 0;
             for (int i = 0; i < info.samples.size(); i++) {
+                while (ai < aud.size() && aud.get(ai).ptsUs <= i * nominal) {
+                    Sample a = aud.get(ai++);
+                    if (a.offset >= 0 && a.size > 0
+                            && a.offset + a.size <= data.length) {
+                        byte[] aac = new byte[a.size];
+                        System.arraycopy(data, a.offset, aac, 0, a.size);
+                        w.writeAudioSample(aac, a.ptsUs);
+                    }
+                }
                 Sample s = info.samples.get(i);
                 byte[] frame = sampleToAnnexB(data, s, info.hevc);
                 if (frame.length == 0) continue;
                 w.writeSample(frame, i * nominal, s.key);
+            }
+            while (ai < aud.size()) {
+                Sample a = aud.get(ai++);
+                if (a.offset >= 0 && a.size > 0
+                        && a.offset + a.size <= data.length) {
+                    byte[] aac = new byte[a.size];
+                    System.arraycopy(data, a.offset, aac, 0, a.size);
+                    w.writeAudioSample(aac, a.ptsUs);
+                }
             }
             w.close();
             Info check = parse(out);
