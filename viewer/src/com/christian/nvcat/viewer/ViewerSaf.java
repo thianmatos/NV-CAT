@@ -6,6 +6,8 @@ import android.content.SharedPreferences;
 import android.content.UriPermission;
 import android.database.Cursor;
 import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
 import android.provider.DocumentsContract;
 
 import java.io.ByteArrayOutputStream;
@@ -124,8 +126,16 @@ public class ViewerSaf {
                     .buildChildDocumentsUriUsingTree(tree, paiId);
             Cursor c = null;
             try {
-                c = ctx.getContentResolver()
-                        .query(filhos, cols, null, null, null);
+                // API 26+: query com Bundle chama
+                // queryChildDocuments(queryArgs) do provedor,
+                // caminho novo que tende a buscar fresco em
+                // vez de servir listagem cacheada (Drive).
+                if (Build.VERSION.SDK_INT >= 26)
+                    c = ctx.getContentResolver().query(filhos,
+                            cols, new Bundle(), null);
+                else
+                    c = ctx.getContentResolver()
+                            .query(filhos, cols, null, null, null);
                 if (c == null) continue;
                 while (c.moveToNext() && total < MAX_ENTRADAS) {
                     total++;
@@ -192,6 +202,9 @@ public class ViewerSaf {
         public ViewerDrive.Presenca presenca;
         public boolean achouIndex;
         public int entradas, arquivos, mp4, indexSegmentos;
+        public int mesclados;
+        public long maisRecenteMs, mp4MaisRecenteMs,
+                indexMaisRecenteMs;
     }
 
     // Le a casa da familia pela pasta escolhida. Null se nao ha
@@ -199,6 +212,18 @@ public class ViewerSaf {
     public static Resultado lerCasa(Context ctx) throws Exception {
         Uri tree = pastaSalva(ctx);
         if (tree == null) return null;
+        // Cutuca o provedor antes de varrer: alguns
+        // provedores (Drive) so refrescam a listagem
+        // quando notificados / ao sincronizar.
+        try {
+            ctx.getContentResolver().notifyChange(tree, null);
+            ctx.getContentResolver().notifyChange(
+                    DocumentsContract
+                            .buildChildDocumentsUriUsingTree(tree,
+                                    DocumentsContract
+                                            .getTreeDocumentId(tree)),
+                    null);
+        } catch (Exception ignored) {}
         List<Entrada> arquivos = varrer(ctx, tree);
         Resultado r = new Resultado();
         r.indice = new ViewerDrive.Indice();
@@ -285,11 +310,35 @@ public class ViewerSaf {
         r.mp4 = mp4;
         r.indexSegmentos = doIndex == null ? 0
                 : doIndex.segmentos.size();
-        // Se a varredura nao casou .mp4 mas o index lista
-        // segmentos, a timeline usa o index (tocar tenta o
-        // Drive API pelo fileId) em vez de ficar vazia muda.
-        if (r.indice.segmentos.isEmpty() && doIndex != null)
-            r.indice.segmentos.addAll(doIndex.segmentos);
+        // Mescla segmentos do index que a varredura ainda
+        // nao enxerga: o provedor do Drive pode servir a
+        // listagem de filhos cacheada (sintoma 15/12 06:06:
+        // timeline parada nas 05:03 com uploads ok e
+        // index com 1999 segmentos). O index.json tende a
+        // refletir antes; segmentos mesclados entram na
+        // timeline e, ao tocar, procuramos o .mp4 de novo
+        // na arvore (procurarSegmento) antes do fileId.
+        java.util.Set<String> vistos =
+                new java.util.HashSet<String>();
+        for (ViewerDrive.Segmento sg : r.indice.segmentos) {
+            vistos.add(sg.canal + "@" + (sg.inicioMs / 1000));
+            if (sg.inicioMs > r.mp4MaisRecenteMs)
+                r.mp4MaisRecenteMs = sg.inicioMs;
+        }
+        if (doIndex != null) {
+            for (ViewerDrive.Segmento sg : doIndex.segmentos) {
+                if (sg.inicioMs > r.indexMaisRecenteMs)
+                    r.indexMaisRecenteMs = sg.inicioMs;
+                if (vistos.add(sg.canal + "@"
+                        + (sg.inicioMs / 1000))) {
+                    r.indice.segmentos.add(sg);
+                    r.mesclados++;
+                }
+            }
+        }
+        for (ViewerDrive.Segmento sg : r.indice.segmentos)
+            if (sg.inicioMs > r.maisRecenteMs)
+                r.maisRecenteMs = sg.inicioMs;
         Collections.sort(r.indice.segmentos,
                 new Comparator<ViewerDrive.Segmento>() {
                     @Override public int compare(
@@ -303,8 +352,50 @@ public class ViewerSaf {
                 + " entradas=" + r.entradas + " arquivos="
                 + r.arquivos + " mp4=" + r.mp4
                 + " segmentos=" + r.indice.segmentos.size()
+                + " mescladosIndex=" + r.mesclados
+                + " mp4MaisRecente=" + r.mp4MaisRecenteMs
+                + " indexMaisRecente=" + r.indexMaisRecenteMs
                 + " canais=" + r.indice.canais.size());
         return r;
+    }
+
+    // Revarre a arvore procurando o .mp4 de um segmento
+    // vindo so do index (provedor atrasado). Retorna a
+    // URI SAF se agora ele aparece; null se ainda nao.
+    public static Uri procurarSegmento(Context ctx,
+            ViewerDrive.Segmento seg) throws Exception {
+        Uri tree = pastaSalva(ctx);
+        if (tree == null) return null;
+        try {
+            ctx.getContentResolver().notifyChange(tree, null);
+        } catch (Exception ignored) {}
+        SimpleDateFormat fmt = new SimpleDateFormat(
+                "yyyy-MM-dd_HH-mm-ss", Locale.US);
+        Pattern tsPat = Pattern.compile(
+                "(\\d{4}-\\d{2}-\\d{2})[_ ](\\d{2})[-:](\\d{2})[-:](\\d{2})");
+        for (Entrada e : varrer(ctx, tree)) {
+            if (!e.nome.toLowerCase(Locale.US).endsWith(".mp4"))
+                continue;
+            Matcher tm = tsPat.matcher(e.nome);
+            if (!tm.find()) continue;
+            long inicio;
+            try {
+                inicio = fmt.parse(tm.group(1) + "_" + tm.group(2)
+                        + "-" + tm.group(3) + "-" + tm.group(4))
+                        .getTime();
+            } catch (Exception ex) { continue; }
+            int canal = e.canal > 0 ? e.canal : 1;
+            if (canal == seg.canal
+                    && inicio / 1000 == seg.inicioMs / 1000) {
+                DiagLog.log("Viewer SAF segmento achado na "
+                        + "revarredura: " + e.nome);
+                return docUri(tree, e.docId);
+            }
+        }
+        DiagLog.log("Viewer SAF segmento ainda invisivel "
+                + "no provedor canal=" + seg.canal
+                + " inicio=" + seg.inicioMs);
+        return null;
     }
 
     // Copia o segmento SAF para o cache (reusa se ja copiado).

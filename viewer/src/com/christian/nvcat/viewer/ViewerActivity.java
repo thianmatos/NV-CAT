@@ -1379,11 +1379,21 @@ public class ViewerActivity extends Activity {
                 .setTitle("Escolher pasta da família")
                 .setMessage("Para assistir às gravações da casa "
                         + "que compartilharam com você:\n\n"
-                        + "1. Toque em \"Escolher pasta\" abaixo.\n"
-                        + "2. O seletor tenta abrir direto "
-                        + "no Google Drive. Entre em "
-                        + "\"Compartilhados comigo\" e "
-                        + "selecione a pasta NV-CAT.\n\n"
+                        + "Passo 1: toque em \"Abrir app "
+                        + "Drive\" e confira a pasta NV-CAT "
+                        + "em \"Compartilhados comigo\" "
+                        + "(isso sincroniza o Drive). "
+                        + "Volte pra ca.\n"
+                        + "Passo 2: toque em \"Escolher "
+                        + "pasta\". O seletor do Android "
+                        + "tenta abrir ja dentro do Drive; "
+                        + "selecione a pasta NV-CAT e "
+                        + "confirme.\n\n"
+                        + "Se abrir o gerenciador local sem "
+                        + "o Drive na lista, volte e toque "
+                        + "em Escolher pasta de novo: cada "
+                        + "tentativa usa um caminho "
+                        + "diferente.\n\n"
                         + "É só uma vez: depois as gravações "
                         + "novas aparecem sozinhas ao atualizar."
                         + (diagnosticarProvedorDrive() ? ""
@@ -1410,6 +1420,16 @@ public class ViewerActivity extends Activity {
                     }
                 })
                 .setNegativeButton("Cancelar", null);
+        if (!ViewerSaf.temPasta(this))
+            b.setNeutralButton("Abrir app Drive",
+                    new android.content.DialogInterface
+                            .OnClickListener() {
+                @Override public void onClick(
+                        android.content.DialogInterface d,
+                        int w) {
+                    abrirAppDrive();
+                }
+            });
         if (ViewerSaf.temPasta(this))
             b.setNeutralButton("Esquecer pasta",
                     new android.content.DialogInterface
@@ -1473,11 +1493,29 @@ public class ViewerActivity extends Activity {
         try {
             Intent i = intentPastaFamilia();
             if (Build.VERSION.SDK_INT >= 26) {
-                Uri inicial = DocumentsContract.buildRootUri(
-                        DRIVE_AUTHORITY, "shared");
+                // EXTRA_INITIAL_URI pede URI de documento/
+                // arvore, nao de raiz: raiz "shared" era
+                // ignorada. Document URI faz o DocumentsUI
+                // consultar o provedor direto, mesmo sem a
+                // raiz na lateral. DocIds virtuais do Drive
+                // nao sao publicos: rotaciona candidatos a
+                // cada cancelamento (logado).
+                String[] candidatos = {
+                    "acc=1;doc=shared", "acc=1;doc=root",
+                    "acc=0;doc=shared", "acc=0;doc=root",
+                    "shared", "root"};
+                android.content.SharedPreferences sp =
+                        getSharedPreferences("viewer",
+                                MODE_PRIVATE);
+                int t = sp.getInt("saf_tentativa", 0)
+                        % candidatos.length;
+                Uri inicial = DocumentsContract
+                        .buildDocumentUri(DRIVE_AUTHORITY,
+                                candidatos[t]);
                 i.putExtra(DocumentsContract.EXTRA_INITIAL_URI,
                         inicial);
-                DiagLog.log("Viewer SAF URI inicial=" + inicial);
+                DiagLog.log("Viewer SAF URI inicial doc="
+                        + candidatos[t] + " tentativa=" + t);
             }
             ResolveInfo r = getPackageManager().resolveActivity(
                     i, PackageManager.MATCH_DEFAULT_ONLY);
@@ -1486,7 +1524,7 @@ public class ViewerActivity extends Activity {
                             : r.activityInfo.packageName + "/"
                                     + r.activityInfo.name));
             startActivityForResult(i, REQ_PASTA_FAMILIA);
-            DiagLog.log("Viewer SAF caminho=sistema+raiz-shared");
+            DiagLog.log("Viewer SAF caminho=sistema+doc-drive");
             return;
         } catch (Exception e) {
             DiagLog.log("Viewer SAF sistema falhou: " + e);
@@ -1500,6 +1538,31 @@ public class ViewerActivity extends Activity {
             DiagLog.log("Viewer SAF normal falhou: " + e);
             toast("Não consegui abrir o seletor de pastas.");
         }
+    }
+
+    // Passo 1 guiado: abre o APP Drive (sincroniza e a
+    // pessoa confere a pasta); a permissao em si so vem do
+    // seletor SAF no passo 2 - o app Drive nao concede.
+    private void abrirAppDrive() {
+        try {
+            Intent i = new Intent(Intent.ACTION_VIEW,
+                    Uri.parse("https://drive.google.com"
+                            + "/drive/shared-with-me"));
+            i.setPackage(DRIVE_PKG);
+            startActivity(i);
+            DiagLog.log("Viewer SAF abriu app Drive shared");
+            return;
+        } catch (Exception e) {
+            DiagLog.log("Viewer SAF deep link Drive: " + e);
+        }
+        try {
+            Intent launch = getPackageManager()
+                    .getLaunchIntentForPackage(DRIVE_PKG);
+            if (launch != null) { startActivity(launch); return; }
+        } catch (Exception e) {
+            DiagLog.log("Viewer SAF launch Drive: " + e);
+        }
+        toast("Nao consegui abrir o app Google Drive.");
     }
 
     // O provedor do Drive existe/esta ativo neste aparelho?
@@ -1538,6 +1601,10 @@ public class ViewerActivity extends Activity {
                 || data.getData() == null) {
             DiagLog.log("Viewer SAF seletor cancelado/sem pasta"
                     + " result=" + resultCode);
+            android.content.SharedPreferences sp =
+                    getSharedPreferences("viewer", MODE_PRIVATE);
+            sp.edit().putInt("saf_tentativa",
+                    sp.getInt("saf_tentativa", 0) + 1).apply();
             toast("Nenhuma pasta escolhida. Se o Google Drive "
                     + "não apareceu na lista, compartilhe o "
                     + "registro nos Ajustes.");
@@ -1595,7 +1662,25 @@ public class ViewerActivity extends Activity {
                             else
                                 status.setText("Pasta da família: "
                                         + segmentos.size()
-                                        + " segmentos encontrados.");
+                                        + " segmentos · mais "
+                                        + "recente "
+                                        + new SimpleDateFormat(
+                                                "dd/MM HH:mm",
+                                                Locale.US).format(
+                                                new Date(
+                                                r.maisRecenteMs))
+                                        + " · atualizado "
+                                        + new SimpleDateFormat(
+                                                "HH:mm:ss",
+                                                Locale.US).format(
+                                                new Date())
+                                        + (r.mesclados > 0
+                                                ? " (" + r.mesclados
+                                                + " pelo índice, "
+                                                + "provedor "
+                                                + "atrasado)"
+                                                : "")
+                                        + ".");
                             mostrarPresenca(r.presenca);
                             prepararSelecao();
                         }
@@ -2009,15 +2094,32 @@ public class ViewerActivity extends Activity {
                     File arquivo = seg.arquivoLocal;
                     if (modoNuvem || arquivo == null
                             || !arquivo.isFile()) {
-                        if (!seg.fileId.isEmpty())
+                        if (ViewerSaf.temPasta(
+                                ViewerActivity.this)) {
+                            // Familia: arquivo da arvore
+                            // primeiro; segmento so do
+                            // indice -> revarre procurando
+                            // o .mp4 (provedor atrasado).
+                            if (seg.uriLocal == null)
+                                seg.uriLocal = ViewerSaf
+                                        .procurarSegmento(
+                                                ViewerActivity
+                                                        .this,
+                                                seg);
+                            if (seg.uriLocal != null
+                                    && "content".equals(
+                                            seg.uriLocal
+                                                    .getScheme()))
+                                arquivo = ViewerSaf
+                                        .copiarSegmento(
+                                                ViewerActivity
+                                                        .this,
+                                                seg);
+                        }
+                        if ((arquivo == null
+                                || !arquivo.isFile())
+                                && !seg.fileId.isEmpty())
                             arquivo = ViewerDrive.baixarSegmento(
-                                    ViewerActivity.this, seg);
-                        else if (seg.uriLocal != null
-                                && "content".equals(
-                                        seg.uriLocal.getScheme())
-                                && ViewerSaf.temPasta(
-                                        ViewerActivity.this))
-                            arquivo = ViewerSaf.copiarSegmento(
                                     ViewerActivity.this, seg);
                     }
                     final File pronto = arquivo;
