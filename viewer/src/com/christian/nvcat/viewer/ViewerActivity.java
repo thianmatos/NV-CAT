@@ -2829,7 +2829,11 @@ public class ViewerActivity extends Activity {
     }
     private void refreshUpdateBanner() {
         if (updateBanner == null || updateBannerText == null) return;
-        String pendVer = prefs().getString("update_pending_version", "");
+        // Pendente primeiro: corrige versao guardada (tag velha)
+        // pela do arquivo e apaga/limpa se arquivo <= instalada.
+        java.io.File pendFile = pendingDownloadedApk();
+        String pendVer = pendFile == null ? ""
+                : versionFromApkName(pendFile.getName());
         // Cache velho pode guardar a TAG da release (que anda mais
         // rapido que o app) em vez da versao do arquivo oferecido:
         // a faixa ficava para sempre apos atualizar. A versao real
@@ -2850,14 +2854,8 @@ public class ViewerActivity extends Activity {
                     .remove("update_avail_url").remove("update_avail_name")
                     .apply();
         }
-        if (!pendVer.isEmpty()
-                && compareVersions(pendVer, appVersion()) <= 0) {
-            pendingDownloadedApk(); // apaga arquivo e limpa pendente
-            pendVer = "";
-        }
-        boolean baixada = !pendVer.isEmpty()
-                && compareVersions(pendVer, appVersion()) > 0
-                && pendingDownloadedApk() != null;
+        boolean baixada = pendFile != null && !pendVer.isEmpty()
+                && compareVersions(pendVer, appVersion()) > 0;
         String ver = baixada ? pendVer
                 : prefs().getString("update_avail_version", "");
         boolean mostrar = !updateBannerDismissed && !ver.isEmpty()
@@ -2926,6 +2924,20 @@ public class ViewerActivity extends Activity {
 
     // Toque no logo: se ja existe atualizacao baixada e nao
     // instalada, oferece instalar; senao verifica no GitHub.
+    // Versao real do pendente = a do NOME do arquivo baixado,
+    // nunca a guardada (cache velho guardava a TAG da release,
+    // maior que o app: faixa presa apos atualizar).
+    private String versionFromApkName(String name) {
+        if (name == null) return "";
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("(?i)\\.v(\\d+\\.\\d+(?:\\.\\d+)?)\\.apk$")
+                .matcher(name);
+        if (m.find()) return m.group(1);
+        m = java.util.regex.Pattern
+                .compile("(?i)v(\\d+\\.\\d+(?:\\.\\d+)?)")
+                .matcher(name);
+        return m.find() ? m.group(1) : "";
+    }
     private java.io.File pendingDownloadedApk() {
         String ver = prefs().getString("update_pending_version", "");
         String name = prefs().getString("update_pending_name", "");
@@ -2940,9 +2952,14 @@ public class ViewerActivity extends Activity {
                         && x.length() > 0) { f = x; name = x.getName(); break; }
             }
             if (f == null || !f.exists()) return null;
-            java.util.regex.Matcher m = java.util.regex.Pattern
-                    .compile("v?(\\d+\\.\\d+(?:\\.\\d+)?)").matcher(name);
-            ver = m.find() ? m.group(1) : "";
+        }
+        // Sempre a versao do arquivo; a guardada pode ser a tag.
+        String fileVer = versionFromApkName(name);
+        if (!fileVer.isEmpty()) {
+            if (!fileVer.equals(ver))
+                prefs().edit().putString("update_pending_version", fileVer)
+                        .putString("update_pending_name", name).apply();
+            ver = fileVer;
         }
         if (ver.isEmpty() || compareVersions(ver, appVersion()) <= 0) {
             // Ja instalada (ou desconhecida): limpa o pendente.
@@ -2961,7 +2978,9 @@ public class ViewerActivity extends Activity {
     private void onLogoUpdateTap() {
         java.io.File f = pendingDownloadedApk();
         if (f == null) { checkForUpdate(true); return; }
-        final String ver = prefs().getString("update_pending_version", "");
+        String fileVer = versionFromApkName(f.getName());
+        final String ver = fileVer.isEmpty()
+                ? prefs().getString("update_pending_version", "") : fileVer;
         final String url = pendingUpdateUrl;
         final String name = pendingUpdateName;
         final Dialog dialog = new Dialog(this);
@@ -3339,7 +3358,7 @@ public class ViewerActivity extends Activity {
     private void startUpdateDownload(final String url, String assetName,
                                      final String version) {
         final String name = (assetName == null || assetName.isEmpty())
-                ? "NV-CAT.Viewer-atualizacao.apk" : assetName;
+                ? "NV-CAT.Viewer.v" + version + ".apk" : assetName;
         pendingUpdateName = name;
         pendingUpdateUrl = url;
         DiagLog.log("Atualizacao: download no app iniciado arquivo=" + name);
@@ -3424,7 +3443,10 @@ public class ViewerActivity extends Activity {
                     // Persiste o pendente: se nao instalar agora, o
                     // toque no logo oferece instalar o ja baixado.
                     prefs().edit()
-                            .putString("update_pending_version", version)
+                            .putString("update_pending_version",
+                                    versionFromApkName(name).isEmpty()
+                                            ? version
+                                            : versionFromApkName(name))
                             .putString("update_pending_name", name)
                             .putString("update_pending_url", url)
                             .apply();
