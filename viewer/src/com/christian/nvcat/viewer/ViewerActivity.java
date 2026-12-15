@@ -180,6 +180,48 @@ public class ViewerActivity extends Activity {
     private View homeStatusDot;
     private TextView homeStatusText, homeStatusSub;
     private TextView homeUltimasSub, homeArmazenamentoLabel;
+    private Button homeVerBtn, homeVerUltBtn;
+    // Estado da sincronizacao p/ o botao "Ver gravacoes"
+    // da Home (pedido do Christian, 15/12): 0 sincronizando
+    // (vermelho, travado), 1 sincronizado (verde, transitorio),
+    // 2 pronto (azul, clicavel), 3 falha (vermelho, travado).
+    // Nasce sincronizando: a primeira carga ainda nao acabou.
+    private int estadoSyncHome = 0;
+    private int syncGeracao;
+    // Atualizacao automatica das gravacoes a cada 1 minuto
+    // (pedido do Christian, 15/12), silenciosa: nao mexe na
+    // reproducao, no playhead, no zoom/janela da timeline
+    // nem no botao da Home ja sincronizado. So em primeiro
+    // plano; segundo plano para o relogio junto do player.
+    private boolean appEmFoco;
+    private boolean autoRefreshAgendado;
+    private int cargasEmVoo;
+    private final Runnable autoRefreshRunnable = new Runnable() {
+        @Override public void run() {
+            autoRefreshAgendado = false;
+            if (isFinishing()) return;
+            if (appEmFoco && !splashAtivo)
+                atualizarGravacoesAutomatico();
+            agendarAutoRefresh();
+        }
+    };
+
+    private void agendarAutoRefresh() {
+        if (autoRefreshAgendado || isFinishing()) return;
+        autoRefreshAgendado = true;
+        ui.postDelayed(autoRefreshRunnable, 60000);
+    }
+
+    private void atualizarGravacoesAutomatico() {
+        // Ja tem carga (manual ou automatica) em voo ou a
+        // primeira sincronizacao ainda nao acabou: espera
+        // o proximo minuto, sem empilhar requisicao.
+        if (cargasEmVoo > 0 || estadoSyncHome == 0) return;
+        DiagLog.log("Viewer auto-refresh 1min");
+        if (ViewerSaf.temPasta(this)) carregarFamilia(true);
+        else if (ViewerDrive.loggedIn(this)) carregarNuvem(true);
+        else carregarLocal(true);
+    }
     private TextView homeSiteLocalText;
     private Button homeSiteLocalBtn;
     private LinearLayout homeResumoBox;
@@ -427,9 +469,9 @@ public class ViewerActivity extends Activity {
         buildUi();
         handleIntent(getIntent());
         refreshStatus();
-        if (ViewerSaf.temPasta(this)) carregarFamilia();
-        else if (ViewerDrive.loggedIn(this)) carregarNuvem();
-        else carregarLocal();
+        if (ViewerSaf.temPasta(this)) carregarFamilia(false);
+        else if (ViewerDrive.loggedIn(this)) carregarNuvem(false);
+        else carregarLocal(false);
         // Verificacao silenciosa no maximo 1x/dia (aviso
         // automatico de versao nova, como no original).
         ui.postDelayed(new Runnable() {
@@ -504,8 +546,25 @@ public class ViewerActivity extends Activity {
         }
     }
 
+    // Segundo plano (fechar/minimizar/tela desligada/outro
+    // app na frente): a reproducao PARA -- gravacoes e
+    // trecho da galeria. Voltar nao da play sozinho: nas
+    // gravacoes fica o "Clique em Reproduzir" no mesmo
+    // horario; na galeria, pausado na mesma posicao.
+    @Override protected void onPause() {
+        appEmFoco = false;
+        ui.removeCallbacks(autoRefreshRunnable);
+        autoRefreshAgendado = false;
+        pararPlayer();
+        pararGaleriaPlayer(true);
+        galeriaResumePausado = true;
+        super.onPause();
+    }
+
     @Override protected void onResume() {
         super.onResume();
+        appEmFoco = true;
+        agendarAutoRefresh();
         pendingDownloadedApk();
         refreshUpdateBanner();
         refreshLoginButtons();
@@ -694,7 +753,7 @@ public class ViewerActivity extends Activity {
                         // conectado (v0.25, 15/12).
                         refreshLoginButtons();
                         refreshStatus();
-                        if (ok) carregarNuvem();
+                        if (ok) carregarNuvem(false);
                     }
                 });
             }
@@ -760,6 +819,11 @@ public class ViewerActivity extends Activity {
 
     private void mostrarAba(int aba) {
         abaAtual = aba;
+        // Sair da aba Gravacoes para a reproducao (pedido
+        // do Christian, 15/12): nao fica tocando escondido
+        // atras das outras abas. O horario fica guardado
+        // no playhead e o placeholder volta.
+        if (aba != 1) pararPlayer();
         DiagLog.log("Viewer nav toque -> aba " + aba);
         for (int i = 0; i < paginas.length; i++)
             if (paginas[i] != null)
@@ -772,7 +836,11 @@ public class ViewerActivity extends Activity {
                 aba == 0 ? View.GONE : View.VISIBLE);
         if (presenceLabel != null) presenceLabel.setVisibility(
                 aba == 0 ? View.GONE : View.VISIBLE);
-        if (aba != 2) pararGaleriaPlayer(true);
+        if (aba != 2) {
+            pararGaleriaPlayer(true);
+            // Voltar pra Galeria nao retoma sozinho.
+            galeriaResumePausado = true;
+        }
         if (aba == 0) atualizarHome();
         if (aba == 2) abrirGaleria();
         if (aba == 3) atualizarAjustes();
@@ -1022,6 +1090,7 @@ public class ViewerActivity extends Activity {
 
         // Botao grande ver gravacoes
         Button ver = pill("Ver gravações", STEEL_BLUE, Color.WHITE);
+        homeVerBtn = ver;
         ver.setTextSize(18);
         ver.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         ver.setMinHeight(dp(64));
@@ -1032,7 +1101,9 @@ public class ViewerActivity extends Activity {
         ver.setCompoundDrawables(vid, null, null, null);
         ver.setCompoundDrawablePadding(dp(10));
         ver.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { mostrarAba(1); }
+            @Override public void onClick(View v) {
+                if (estadoSyncHome == 2) mostrarAba(1);
+            }
         });
         page.addView(ver, matchWrap(14));
 
@@ -1064,9 +1135,12 @@ public class ViewerActivity extends Activity {
         ultCol.addView(homeUltimasSub);
         Button verUlt = pill("\u25b6  Ver gravações",
                 SOFT_BLUE, INK);
+        homeVerUltBtn = verUlt;
         verUlt.setMinHeight(dp(52));
         verUlt.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { mostrarAba(1); }
+            @Override public void onClick(View v) {
+                if (estadoSyncHome == 2) mostrarAba(1);
+            }
         });
         ultCol.addView(verUlt, matchWrap(0));
         ultRow.addView(ultCol, w >= 340
@@ -1332,11 +1406,91 @@ public class ViewerActivity extends Activity {
         }
     }
 
+    // --- sincronizacao da Home: vermelho -> verde -> azul ---
+    private int iniciarSincronizacaoHome() {
+        estadoSyncHome = 0;
+        int gen = ++syncGeracao;
+        pintarBotoesVerGravacoes();
+        return gen;
+    }
+
+    private void concluirSincronizacaoHome(final int gen,
+                                           boolean ok) {
+        if (gen != syncGeracao) return;
+        if (!ok) {
+            // Falha nao e "sincronizando" eterno: estado
+            // honesto em vermelho, sem liberar o botao.
+            estadoSyncHome = 3;
+            pintarBotoesVerGravacoes();
+            atualizarHome();
+            return;
+        }
+        estadoSyncHome = 1;
+        pintarBotoesVerGravacoes();
+        atualizarHome();
+        // Verde "Sincronizado" por um instante, depois o
+        // azul clicavel "Ver gravações" de sempre.
+        ui.postDelayed(new Runnable() {
+            @Override public void run() {
+                if (gen == syncGeracao && estadoSyncHome == 1) {
+                    estadoSyncHome = 2;
+                    pintarBotoesVerGravacoes();
+                    atualizarHome();
+                }
+            }
+        }, 1400);
+    }
+
+    private void pintarBotoesVerGravacoes() {
+        pintarBotaoVerGravacoes(homeVerBtn, true);
+        pintarBotaoVerGravacoes(homeVerUltBtn, false);
+    }
+
+    private void pintarBotaoVerGravacoes(Button b,
+                                         boolean principal) {
+        if (b == null) return;
+        int raio = principal ? 28 : 24;
+        if (estadoSyncHome == 0) {
+            b.setText("Sincronizando");
+            b.setTextColor(Color.WHITE);
+            b.setBackground(round(Color.rgb(198, 40, 40), raio));
+            b.setEnabled(false);
+            b.setContentDescription(
+                    "Sincronizando, aguarde");
+        } else if (estadoSyncHome == 1) {
+            b.setText("\u2713 Sincronizado");
+            b.setTextColor(Color.WHITE);
+            b.setBackground(round(Color.rgb(46, 125, 50), raio));
+            b.setEnabled(false);
+            b.setContentDescription("Sincronizado");
+        } else if (estadoSyncHome == 3) {
+            b.setText("Não sincronizado");
+            b.setTextColor(Color.WHITE);
+            b.setBackground(round(Color.rgb(198, 40, 40), raio));
+            b.setEnabled(false);
+            b.setContentDescription("Não sincronizado");
+        } else if (principal) {
+            b.setText("Ver gravações");
+            b.setTextColor(Color.WHITE);
+            b.setBackground(round(STEEL_BLUE, raio));
+            b.setEnabled(true);
+            b.setContentDescription("Ver gravações");
+        } else {
+            b.setText("\u25b6  Ver gravações");
+            b.setTextColor(INK);
+            b.setBackground(round(SOFT_BLUE, raio));
+            b.setEnabled(true);
+            b.setContentDescription("Ver gravações");
+        }
+        b.setAlpha(1f);
+    }
+
     // Repinta os campos vivos da Home com os dados reais:
     // contagem, mais recente, fonte, presenca e resumo.
     private void atualizarHome() {
         pintarConvite();
         pintarPasta();
+        pintarBotoesVerGravacoes();
         if (homeStatusText == null) return;
         long maisRecente = 0;
         for (ViewerDrive.Segmento s : segmentos)
@@ -1347,11 +1501,22 @@ public class ViewerActivity extends Activity {
         java.text.NumberFormat nf = java.text.NumberFormat
                 .getInstance(new Locale("pt", "BR"));
         if (!segmentos.isEmpty()) {
-            homeStatusDot.setBackground(round(GREEN_OK, 999));
-            homeStatusText.setText("Sincronizado \u00b7 "
-                    + nf.format(segmentos.size()) + " segmentos ("
-                    + new SimpleDateFormat("dd/MM HH:mm", Locale.US)
-                            .format(new Date(maisRecente)) + ")");
+            if (estadoSyncHome == 0 || estadoSyncHome == 3) {
+                homeStatusDot.setBackground(round(
+                        Color.rgb(198, 40, 40), 999));
+                homeStatusText.setText(estadoSyncHome == 0
+                        ? "Sincronizando..."
+                        : "Não sincronizado");
+            } else {
+                homeStatusDot.setBackground(round(GREEN_OK, 999));
+                homeStatusText.setText("Sincronizado \u00b7 "
+                        + nf.format(segmentos.size())
+                        + " segmentos ("
+                        + new SimpleDateFormat("dd/MM HH:mm",
+                                Locale.US)
+                                .format(new Date(maisRecente))
+                        + ")");
+            }
             homeStatusSub.setText(fonteAtual() + " \u00b7 "
                     + (siteAtivo ? "site local ativo"
                             : presenca.contains("desligado")
@@ -1365,14 +1530,27 @@ public class ViewerActivity extends Activity {
                     + new SimpleDateFormat("HH:mm", Locale.US)
                             .format(new Date(maisRecente)));
         } else {
-            homeStatusDot.setBackground(round(
-                    Color.rgb(245, 166, 35), 999));
             String st = status == null ? ""
                     : status.getText().toString();
-            homeStatusText.setText(st.isEmpty()
-                    ? "Sem gravações ainda" : st);
+            if (estadoSyncHome == 0) {
+                homeStatusDot.setBackground(round(
+                        Color.rgb(198, 40, 40), 999));
+                homeStatusText.setText("Sincronizando...");
+                homeUltimasSub.setText("Carregando...");
+            } else if (estadoSyncHome == 3) {
+                homeStatusDot.setBackground(round(
+                        Color.rgb(198, 40, 40), 999));
+                homeStatusText.setText(st.isEmpty()
+                        ? "Não sincronizado" : st);
+                homeUltimasSub.setText("Nenhuma gravação ainda");
+            } else {
+                homeStatusDot.setBackground(round(
+                        Color.rgb(245, 166, 35), 999));
+                homeStatusText.setText(st.isEmpty()
+                        ? "Sem gravações ainda" : st);
+                homeUltimasSub.setText("Nenhuma gravação ainda");
+            }
             homeStatusSub.setText(fonteAtual());
-            homeUltimasSub.setText("Nenhuma gravação ainda");
         }
         homeArmazenamentoLabel.setText(fonteAtual());
         homeSiteLocalText.setText(presenca.isEmpty()
@@ -1560,10 +1738,10 @@ public class ViewerActivity extends Activity {
         refresh.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (ViewerSaf.temPasta(ViewerActivity.this))
-                    carregarFamilia();
+                    carregarFamilia(false);
                 else if (ViewerDrive.loggedIn(ViewerActivity.this))
-                    carregarNuvem();
-                else carregarLocal();
+                    carregarNuvem(false);
+                else carregarLocal(false);
                 mostrarAba(1);
             }
         });
@@ -2258,10 +2436,10 @@ public class ViewerActivity extends Activity {
                             atualizarHome();
                             if (ViewerSaf.temPasta(
                                     ViewerActivity.this))
-                                carregarFamilia();
+                                carregarFamilia(false);
                             else if (ViewerDrive.loggedIn(
                                     ViewerActivity.this))
-                                carregarNuvem();
+                                carregarNuvem(false);
                             else
                                 status.setText("Convite guardado. "
                                         + "Agora entre com a conta "
@@ -2359,8 +2537,8 @@ public class ViewerActivity extends Activity {
                     atualizarHome();
                     refreshStatus();
                     if (ViewerDrive.loggedIn(ViewerActivity.this))
-                        carregarNuvem();
-                    else carregarLocal();
+                        carregarNuvem(false);
+                    else carregarLocal(false);
                 }
             });
         b.show();
@@ -2535,7 +2713,7 @@ public class ViewerActivity extends Activity {
             ViewerSaf.guardarPasta(this, data.getData());
             toast("Pasta da família guardada.");
             atualizarHome();
-            carregarFamilia();
+            carregarFamilia(false);
             mostrarAba(1);
         } catch (Exception e) {
             DiagLog.log("Viewer SAF guardar pasta: " + e);
@@ -2544,10 +2722,17 @@ public class ViewerActivity extends Activity {
         }
     }
 
-    private void carregarFamilia() {
-        invalidarPreload("recarregar gravacoes");
+    private void carregarFamilia(final boolean silencioso) {
+        if (!silencioso) invalidarPreload("recarregar gravacoes");
         modoNuvem = true;
-        status.setText("Buscando gravações da família...");
+        cargasEmVoo++;
+        // Silencioso com Home ja sincronizada nao volta o
+        // botao pro vermelho; se estava em falha, tenta
+        // recuperar (vermelho -> verde -> azul).
+        final int genSync = silencioso && estadoSyncHome != 3
+                ? -1 : iniciarSincronizacaoHome();
+        if (!silencioso)
+            status.setText("Buscando gravações da família...");
         new Thread(new Runnable() {
             @Override public void run() {
                 try {
@@ -2555,18 +2740,27 @@ public class ViewerActivity extends Activity {
                             ViewerSaf.lerCasa(ViewerActivity.this);
                     ui.post(new Runnable() {
                         @Override public void run() {
+                            cargasEmVoo--;
                             if (r == null) {
-                                status.setText("Escolha a pasta "
-                                        + "da família para ver as "
-                                        + "gravações compartilhadas.");
+                                if (!silencioso)
+                                    status.setText("Escolha a pasta "
+                                            + "da família para ver as "
+                                            + "gravações "
+                                            + "compartilhadas.");
+                                concluirSincronizacaoHome(
+                                        genSync, false);
                                 return;
                             }
+                            int canaisAntes = canais.size();
                             segmentos.clear();
                             segmentos.addAll(r.indice.segmentos);
                             canais.clear();
                             canais.addAll(r.indice.canais);
                             if (canais.isEmpty()) derivarCanais();
-                            if (segmentos.isEmpty())
+                            if (silencioso) {
+                                // sem tocar no status da
+                                // reproducao em curso
+                            } else if (segmentos.isEmpty())
                                 status.setText("Pasta da família: "
                                         + "0 segmentos encontrados ("
                                         + r.arquivos + " arquivos "
@@ -2603,18 +2797,33 @@ public class ViewerActivity extends Activity {
                                                 : "")
                                         + ".");
                             mostrarPresenca(r.presenca);
-                            prepararSelecao();
+                            if (silencioso)
+                                aplicarAtualizacaoSilenciosa(
+                                        canaisAntes);
+                            else prepararSelecao();
+                            concluirSincronizacaoHome(genSync, true);
                         }
                     });
                 } catch (final Exception e) {
                     DiagLog.log("Viewer SAF ler casa: " + e);
                     ui.post(new Runnable() {
                         @Override public void run() {
+                            cargasEmVoo--;
+                            if (silencioso) {
+                                // Mantem lista/timeline atuais;
+                                // tenta de novo no proximo
+                                // minuto.
+                                concluirSincronizacaoHome(
+                                        genSync, false);
+                                return;
+                            }
                             status.setText("Não consegui ler a "
                                     + "pasta da família. Toque em "
                                     + "\"Escolher pasta da "
                                     + "família\" e selecione a "
                                     + "pasta NV-CAT de novo.");
+                            concluirSincronizacaoHome(
+                                    genSync, false);
                         }
                     });
                 }
@@ -2664,7 +2873,7 @@ public class ViewerActivity extends Activity {
                             toast("Saiu do Google.");
                             refreshLoginButtons();
                             refreshStatus();
-                            carregarLocal();
+                            carregarLocal(false);
                         }
                     })
                     .setNeutralButton("Cancelar", null)
@@ -2686,10 +2895,14 @@ public class ViewerActivity extends Activity {
         return c.getTimeInMillis();
     }
 
-    private void carregarNuvem() {
-        invalidarPreload("recarregar gravacoes");
+    private void carregarNuvem(final boolean silencioso) {
+        if (!silencioso) invalidarPreload("recarregar gravacoes");
         modoNuvem = true;
-        status.setText("Buscando gravações na nuvem...");
+        cargasEmVoo++;
+        final int genSync = silencioso && estadoSyncHome != 3
+                ? -1 : iniciarSincronizacaoHome();
+        if (!silencioso)
+            status.setText("Buscando gravações na nuvem...");
         new Thread(new Runnable() {
             @Override public void run() {
                 try {
@@ -2699,12 +2912,14 @@ public class ViewerActivity extends Activity {
                             ViewerDrive.lerPresenca(ViewerActivity.this);
                     ui.post(new Runnable() {
                         @Override public void run() {
+                            cargasEmVoo--;
                             if (idx == null) {
                                 if (ViewerSaf.temPasta(
                                         ViewerActivity.this)) {
-                                    carregarFamilia();
+                                    carregarFamilia(silencioso);
                                     return;
                                 }
+                                if (!silencioso)
                                 status.setText("Conectado, mas as "
                                         + "gravações da casa ainda "
                                         + "não aparecem. Se você foi "
@@ -2713,14 +2928,18 @@ public class ViewerActivity extends Activity {
                                         + "família\" e selecione a "
                                         + "pasta NV-CAT "
                                         + "compartilhada.");
+                                concluirSincronizacaoHome(
+                                        genSync, false);
                                 return;
                             }
+                            int canaisAntes = canais.size();
                             segmentos.clear();
                             segmentos.addAll(idx.segmentos);
                             canais.clear();
                             canais.addAll(idx.canais);
                             if (canais.isEmpty()) derivarCanais();
-                            if (segmentos.isEmpty()
+                            if (silencioso) {
+                            } else if (segmentos.isEmpty()
                                     && !ViewerSaf.temPasta(
                                             ViewerActivity.this))
                                 status.setText("Conectado, canais "
@@ -2738,14 +2957,22 @@ public class ViewerActivity extends Activity {
                                                 : " · fuso "
                                                         + idx.fuso));
                             mostrarPresenca(pres);
-                            prepararSelecao();
+                            if (silencioso)
+                                aplicarAtualizacaoSilenciosa(
+                                        canaisAntes);
+                            else prepararSelecao();
+                            concluirSincronizacaoHome(genSync, true);
                         }
                     });
                 } catch (final Exception e) {
                     ui.post(new Runnable() {
                         @Override public void run() {
-                            status.setText("Erro na nuvem: "
-                                    + e.getMessage());
+                            cargasEmVoo--;
+                            if (!silencioso)
+                                status.setText("Erro na nuvem: "
+                                        + e.getMessage());
+                            concluirSincronizacaoHome(
+                                    genSync, false);
                         }
                     });
                 }
@@ -2783,12 +3010,17 @@ public class ViewerActivity extends Activity {
 
     // Modo aparelho: segmentos publicados pelo NV-CAT em
     // Download/Gravacoes NV-CAT/canalNN_.../<dia>/segmentos/*.mp4
-    private void carregarLocal() {
-        invalidarPreload("recarregar gravacoes");
+    private void carregarLocal(final boolean silencioso) {
+        if (!silencioso) invalidarPreload("recarregar gravacoes");
         modoNuvem = false;
-        status.setText("Lendo gravações deste aparelho...");
+        cargasEmVoo++;
+        final int genSync = silencioso && estadoSyncHome != 3
+                ? -1 : iniciarSincronizacaoHome();
+        if (!silencioso)
+            status.setText("Lendo gravações deste aparelho...");
         new Thread(new Runnable() {
             @Override public void run() {
+              try {
                 final List<ViewerDrive.Segmento> out =
                         new ArrayList<ViewerDrive.Segmento>();
                 Pattern canalPat = Pattern.compile("canal0*(\\d+)");
@@ -2826,22 +3058,61 @@ public class ViewerActivity extends Activity {
                         });
                 ui.post(new Runnable() {
                     @Override public void run() {
+                        cargasEmVoo--;
+                        int canaisAntes = canais.size();
                         segmentos.clear();
                         segmentos.addAll(out);
                         canais.clear();
                         derivarCanais();
+                        if (!silencioso)
                         status.setText(out.isEmpty()
                                 ? "Nenhum segmento do NV-CAT neste "
                                         + "aparelho (Download/Gravações "
                                         + "NV-CAT)."
                                 : "Neste aparelho: " + out.size()
                                         + " segmento(s).");
-                        presenceLabel.setText("");
-                        prepararSelecao();
+                        if (!silencioso) presenceLabel.setText("");
+                        if (silencioso)
+                            aplicarAtualizacaoSilenciosa(
+                                    canaisAntes);
+                        else prepararSelecao();
+                        concluirSincronizacaoHome(genSync, true);
                     }
                 });
+              } catch (final Exception e) {
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        cargasEmVoo--;
+                        if (!silencioso)
+                            status.setText("Erro lendo este "
+                                    + "aparelho: " + e.getMessage());
+                        concluirSincronizacaoHome(genSync, false);
+                    }
+                });
+              }
             }
         }, "viewer-local").start();
+    }
+
+    // Aplica a lista nova do auto-refresh sem atrapalhar:
+    // canal/dia/playhead/zoom/janela ficam onde estavam,
+    // o player segue no segmento atual (proximoSegmento
+    // casa por canal+inicio, nao por objeto) e o preload
+    // nao e invalidado. So as faixas da timeline crescem
+    // e os contadores da Home acompanham.
+    private void aplicarAtualizacaoSilenciosa(
+            int canaisAntes) {
+        if (canais.size() != canaisAntes) renderCanais();
+        if (timeline != null
+                && timeline.getDayStart() == diaAtualMs) {
+            List<TimelineMath.Band> bands =
+                    new ArrayList<TimelineMath.Band>();
+            for (ViewerDrive.Segmento seg : segmentosDoDia())
+                bands.add(new TimelineMath.Band(
+                        seg.inicioMs, seg.fimMs, false));
+            timeline.updateBands(bands);
+        }
+        atualizarHome();
     }
 
     private void prepararSelecao() {
@@ -3421,6 +3692,8 @@ public class ViewerActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        ui.removeCallbacks(autoRefreshRunnable);
+        autoRefreshAgendado = false;
         if (shutter != null) {
             try { shutter.release(); } catch (Exception ignored) {}
             shutter = null;
