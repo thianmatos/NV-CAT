@@ -196,6 +196,8 @@ public class ViewerActivity extends Activity {
     private LinearLayout channelRow, root;
     private TimelineView timeline;
     private TextureView texture;
+    private TextView videoPlaceholder;
+    private boolean aguardandoPlay = true;
     private Surface surface;
     private SegmentPlayer player;
     private Button playBtn, clipBtn;
@@ -1652,6 +1654,38 @@ public class ViewerActivity extends Activity {
         atualizarAjustes();
     }
 
+    // Tela preta honesta antes do play: cobre o ultimo
+    // quadro que a TextureView guarda (ex.: imagem da
+    // camera anterior ao trocar de canal) ate reproduzir.
+    private TextView criarPlaceholderVideo(boolean telaCheia) {
+        TextView ph = text("\u25b6  Clique em Reproduzir", 17,
+                Color.WHITE, true);
+        ph.setGravity(Gravity.CENTER);
+        ph.setBackgroundColor(Color.BLACK);
+        ph.setPadding(dp(16), dp(16), dp(16), dp(16));
+        ph.setVisibility(aguardandoPlay
+                ? View.VISIBLE : View.GONE);
+        ph.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (telaCheia) {
+                    if (fsPanel != null && fsPanel.getVisibility()
+                            == View.VISIBLE) esconderPainelFs();
+                    else mostrarPainelFs();
+                } else {
+                    togglePlay();
+                }
+            }
+        });
+        videoPlaceholder = ph;
+        return ph;
+    }
+
+    private void atualizarPlaceholderVideo() {
+        if (videoPlaceholder != null)
+            videoPlaceholder.setVisibility(aguardandoPlay
+                    ? View.VISIBLE : View.GONE);
+    }
+
     private void buildGravacoes(LinearLayout page) {
         // Tablet paisagem: video a esquerda, painel a direita.
         // Retrato/celular: empilha. Nada corta: fileiras rolam.
@@ -1699,6 +1733,10 @@ public class ViewerActivity extends Activity {
             @Override public void onClick(View v) { togglePlay(); }
         });
         videoBox.addView(texture, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        videoBox.addView(criarPlaceholderVideo(false),
+                new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
         LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(
@@ -1972,6 +2010,10 @@ public class ViewerActivity extends Activity {
             }
         });
         videoBox.addView(texture, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        videoBox.addView(criarPlaceholderVideo(true),
+                new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
         shell.addView(videoBox, new FrameLayout.LayoutParams(
@@ -2942,6 +2984,11 @@ public class ViewerActivity extends Activity {
         }
         atual = null;
         tocando = false;
+        // Troca de canal/dia volta p/ a tela preta com o
+        // texto; reconstrucao p/ retomar (girar/tela cheia)
+        // nao, pois vai reproduzir de novo em seguida.
+        if (retomarSeg == null) aguardandoPlay = true;
+        atualizarPlaceholderVideo();
         atualizarBotoesReproducao();
     }
 
@@ -3200,6 +3247,8 @@ public class ViewerActivity extends Activity {
                 && !mesmoSegmento(seg, proximoSegmento(atual)))
             invalidarPreload("seek longe");
         final int seq = ++carregandoSeq;
+        aguardandoPlay = false;
+        atualizarPlaceholderVideo();
         atual = seg;
         playheadMs = seg.inicioMs + offsetMs;
         if (timeline != null) timeline.setPlayhead(playheadMs);
@@ -3248,6 +3297,8 @@ public class ViewerActivity extends Activity {
                     ui.post(new Runnable() {
                         @Override public void run() {
                             if (seq != carregandoSeq) return;
+                            aguardandoPlay = true;
+                            atualizarPlaceholderVideo();
                             status.setText("Não consegui tocar "
                                     + "este segmento: "
                                     + e.getMessage());
@@ -3263,6 +3314,8 @@ public class ViewerActivity extends Activity {
     private void iniciarPlayer(final ViewerDrive.Segmento seg,
                                File arquivo, long offsetMs) {
         if (surface == null) {
+            aguardandoPlay = true;
+            atualizarPlaceholderVideo();
             toast("Aguarde a tela de vídeo preparar.");
             return;
         }
@@ -3287,6 +3340,8 @@ public class ViewerActivity extends Activity {
                 if (prox != null) reproduzir(prox, 0);
                 else {
                     tocando = false;
+                    aguardandoPlay = true;
+                    atualizarPlaceholderVideo();
                     atualizarBotoesReproducao();
                     status.setText("Fim das gravações deste canal.");
                 }
