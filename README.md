@@ -28,14 +28,28 @@ Um complementa o outro — por isso os dois moram nesta mesma página e saem jun
 | **NV-CAT** | O aparelho **servidor fixo** da casa (um celular/tablet/TV box antigo serve) | Grava as câmeras 24/7, guarda local e/ou sobe para o seu Google Drive, convida a família |
 | **NV-CAT Viewer** | **Família e usuários** que só querem acompanhar | Assiste às gravações (nuvem ou aparelho), tira foto da gravação, salva trechos e tem galeria. Sem ao vivo, sem gravar câmeras |
 
-### Convidar a família (v1.24)
+### Tutorial da família: convites e assistir às gravações
 
-Um aparelho grava, todos os outros assistem:
+Um aparelho grava, todos os outros assistem. Tutorial completo e sem jargão, para mandar para a família: [site companheiro](https://thianmatos.github.io/nvcat-site/tutorial.html).
 
-1. No aparelho que grava, com o armazenamento em nuvem (Google Drive) ligado, abra **Ajustes → Convidar família**.
-2. Digite o **e-mail Google** da pessoa e toque em **Convidar**. Ela recebe o e-mail de compartilhamento e o app gera um **código de convite** para você mandar por WhatsApp.
-3. A pessoa instala o **NV-CAT Viewer**, entra com a conta Google dela e cola o código em **Aceitar convite**.
-4. Convidado só assiste: não grava, não apaga, não mexe nas câmeras. Para tirar alguém, toque em **Revogar** (vermelho) ao lado do nome na lista de convidados.
+> **O ponto que mais confunde:** o e-mail que o Google manda **não traz código nenhum** — é só um aviso de que a pasta foi compartilhada, e não precisa fazer nada com ele. O **código do convite** é gerado no app de quem grava e enviado para a pessoa por WhatsApp (ou outro jeito).
+
+**Quem grava (só uma vez):**
+
+1. No aparelho servidor, ligue o armazenamento em nuvem (**Google Drive**) em **Ajustes**, entrando com a sua conta Google, e ligue a gravação. As gravações sobem para a pasta **NV-CAT** do seu Drive.
+2. Para convidar: **Ajustes → Convidar família**, digite o **e-mail Google** da pessoa e toque em **Convidar**.
+3. Toque em **Compartilhar código de convite** e envie o texto (começa com `NVCAT1.`) para a pessoa pelo WhatsApp.
+
+**Convidado (só uma vez):**
+
+1. Instale o **NV-CAT Viewer** desta página e confira que o app **Google Drive** está instalado e logado com a **conta convidada**.
+2. Abra o Viewer, toque em **Entrar com Google** com a conta convidada e em **Aceitar convite**, colando o código recebido.
+3. Toque em **Escolher pasta da família** → **Google Drive** → **Compartilhados comigo** → pasta **NV-CAT** → **Usar esta pasta**. A pasta só é escolhida uma vez; gravações novas entram em **Atualizar gravações**.
+4. Abra a aba **Gravações**: escolha canal e dia, toque na linha do tempo (faixas azuis), use zoom 24h/6h/1h/10min, tela cheia, **Foto** e **Gravar trecho**/**Salvar trecho** (ficam na **Galeria**).
+
+Convidado só assiste: não grava, não apaga, não mexe nas câmeras. Gravações já na nuvem funcionam mesmo com o servidor desligado; novas só com ele gravando. Para tirar alguém, **Revogar** (vermelho) ao lado do nome na lista de convidados. **Nunca** deixe a pasta NV-CAT como "qualquer pessoa com o link" — mantenha **Restrito**; o acesso da família é pelo convite + escolher a pasta, não pelo link.
+
+**Problemas comuns:** linha do tempo vazia com canais aparecendo = pasta ainda não escolhida (passo 3 do convidado) ou zoom/dia sem gravação; pasta não aparece em "Compartilhados comigo" = Drive logado em outra conta ou convite para e-mail errado; "no e-mail não tem código" = é assim mesmo, peça o código pelo WhatsApp. Atualizações: faixa **"Atualização disponível"** dentro do app ou toque no **logo**.
 
 Sem querer instalar nada, a família também pode assistir pelo [site companheiro](https://thianmatos.github.io/nvcat-site/).
 
