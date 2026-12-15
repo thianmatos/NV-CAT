@@ -400,6 +400,13 @@ public class ViewerActivity extends Activity {
         super.onCreate(b);
         DiagLog.init(this);
         MemProfile.init(this);
+        // Som de fotografia pre-carregado, igual ao gravador:
+        // load() e assincrono; criar na hora do clique sai mudo.
+        try {
+            shutter = new android.media.MediaActionSound();
+            shutter.load(
+                    android.media.MediaActionSound.SHUTTER_CLICK);
+        } catch (Exception ignored) {}
         aplicarPaleta();
         diaAtualMs = inicioDoDia(System.currentTimeMillis());
         playheadMs = System.currentTimeMillis();
@@ -3355,6 +3362,10 @@ public class ViewerActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        if (shutter != null) {
+            try { shutter.release(); } catch (Exception ignored) {}
+            shutter = null;
+        }
         invalidarPreload("fechar");
         pararPlayer();
         pararGaleriaPlayer(false);
@@ -3376,12 +3387,32 @@ public class ViewerActivity extends Activity {
         } catch (Exception ignored) {}
     }
 
-    // Overlay polaroid imprimindo (minimo 1,8s, igual ao NV-CAT),
-    // depois vira icone da galeria clicavel.
-    private void mostrarPolaroid(final Runnable aoTocar) {
+    // Overlay polaroid imprimindo: a animacao SO para quando o
+    // arquivo estiver pronto na galeria (publishToGallery
+    // retornou item), respeitando o minimo de 1,8s de um ciclo
+    // inteiro, igual ao gravador. Tocar enquanto imprime agenda
+    // a abertura da galeria para quando ficar pronto, sem abrir
+    // antes da hora. Falha no salvamento dispensa a polaroid.
+    private static class PolaroidSave {
+        FrameLayout overlay;
+        PolaroidView polaroid;
+        Runnable aoTocar;
+        long startedAt;
+        boolean pronto;
+        boolean sucesso;
+        boolean abrirQuandoPronto;
+        boolean encerrado;
+    }
+
+    private PolaroidSave mostrarPolaroid(final Runnable aoTocar) {
+        final PolaroidSave save = new PolaroidSave();
+        save.aoTocar = aoTocar;
+        save.startedAt = System.currentTimeMillis();
         final FrameLayout overlay = new FrameLayout(this);
+        save.overlay = overlay;
         overlay.setBackgroundColor(Color.argb(90, 0, 0, 0));
         final PolaroidView polaroid = new PolaroidView(this);
+        save.polaroid = polaroid;
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                 dp(190), dp(212), Gravity.CENTER);
         overlay.addView(polaroid, lp);
@@ -3391,29 +3422,74 @@ public class ViewerActivity extends Activity {
         polaroid.startPrinting();
         overlay.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                polaroid.stopPrinting();
-                ((ViewGroup) overlay.getParent()).removeView(overlay);
-                if (aoTocar != null) aoTocar.run();
+                if (!save.pronto) {
+                    save.abrirQuandoPronto = true;
+                    toast("Imprimindo\u2026 j\u00e1 abre na "
+                            + "Galeria NV-CAT.");
+                    return;
+                }
+                dispensarPolaroid(save);
+                if (save.sucesso && save.aoTocar != null)
+                    save.aoTocar.run();
             }
         });
+        // Seguranca: se o salvamento travar, nao fica para sempre.
         ui.postDelayed(new Runnable() {
             @Override public void run() {
-                if (overlay.getParent() == null) return;
-                polaroid.stopPrinting();
-                overlay.removeAllViews();
-                ImageView icon = new ImageView(ViewerActivity.this);
-                icon.setImageResource(R.drawable.ic_galeria);
-                overlay.addView(icon, new FrameLayout.LayoutParams(
-                        dp(72), dp(72), Gravity.CENTER));
-                ui.postDelayed(new Runnable() {
-                    @Override public void run() {
-                        if (overlay.getParent() != null)
-                            ((ViewGroup) overlay.getParent())
-                                    .removeView(overlay);
-                    }
-                }, 1400);
+                if (!save.pronto) dispensarPolaroid(save);
             }
-        }, 1900);
+        }, 180000);
+        return save;
+    }
+
+    private void dispensarPolaroid(PolaroidSave save) {
+        if (save == null || save.encerrado) return;
+        save.encerrado = true;
+        if (save.polaroid != null) save.polaroid.stopPrinting();
+        if (save.overlay != null
+                && save.overlay.getParent() instanceof ViewGroup)
+            ((ViewGroup) save.overlay.getParent())
+                    .removeView(save.overlay);
+    }
+
+    // Chamado na thread de UI quando o arquivo ja esta publicado
+    // na galeria (sucesso) ou o salvamento falhou.
+    private void concluirPolaroid(final PolaroidSave save,
+            final boolean sucesso) {
+        if (save == null || save.encerrado || save.pronto) return;
+        long elapsed = System.currentTimeMillis() - save.startedAt;
+        if (elapsed < 1800) {
+            ui.postDelayed(new Runnable() {
+                @Override public void run() {
+                    concluirPolaroid(save, sucesso);
+                }
+            }, 1800 - elapsed);
+            return;
+        }
+        save.pronto = true;
+        save.sucesso = sucesso;
+        if (!sucesso) {
+            dispensarPolaroid(save);
+            return;
+        }
+        if (save.abrirQuandoPronto) {
+            dispensarPolaroid(save);
+            if (save.aoTocar != null) save.aoTocar.run();
+            return;
+        }
+        if (save.overlay == null
+                || save.overlay.getParent() == null) return;
+        save.polaroid.stopPrinting();
+        save.overlay.removeAllViews();
+        ImageView icon = new ImageView(ViewerActivity.this);
+        icon.setImageResource(R.drawable.ic_galeria);
+        save.overlay.addView(icon, new FrameLayout.LayoutParams(
+                dp(72), dp(72), Gravity.CENTER));
+        ui.postDelayed(new Runnable() {
+            @Override public void run() {
+                dispensarPolaroid(save);
+            }
+        }, 1400);
     }
 
     private void abrirGaleriaAposSalvar() {
@@ -3436,7 +3512,8 @@ public class ViewerActivity extends Activity {
             return;
         }
         somFoto();
-        mostrarPolaroid(new Runnable() {
+        final PolaroidSave polaroidFoto =
+                mostrarPolaroid(new Runnable() {
             @Override public void run() {
                 abrirGaleriaAposSalvar();
             }
@@ -3460,6 +3537,8 @@ public class ViewerActivity extends Activity {
                                     ViewerActivity.this, tmp, false);
                     ui.post(new Runnable() {
                         @Override public void run() {
+                            concluirPolaroid(polaroidFoto,
+                                    item != null);
                             toast(item != null
                                     ? "Foto salva na Galeria NV-CAT."
                                     : "Não consegui salvar a foto.");
@@ -3468,6 +3547,7 @@ public class ViewerActivity extends Activity {
                 } catch (final Exception e) {
                     ui.post(new Runnable() {
                         @Override public void run() {
+                            concluirPolaroid(polaroidFoto, false);
                             toast("Erro na foto: " + e.getMessage());
                         }
                     });
@@ -3524,7 +3604,8 @@ public class ViewerActivity extends Activity {
     // em Movies/NV-CAT (galeria).
     private void exportarTrecho(final long inicioMs, final long fimMs) {
         status.setText("Gerando trecho...");
-        mostrarPolaroid(new Runnable() {
+        final PolaroidSave polaroidTrecho =
+                mostrarPolaroid(new Runnable() {
             @Override public void run() {
                 abrirGaleriaAposSalvar();
             }
@@ -3667,6 +3748,8 @@ public class ViewerActivity extends Activity {
                                     ViewerActivity.this, publicar, true);
                     ui.post(new Runnable() {
                         @Override public void run() {
+                            concluirPolaroid(polaroidTrecho,
+                                    item != null);
                             status.setText(item != null
                                     ? "Trecho salvo na Galeria NV-CAT."
                                     : "Não consegui salvar o trecho.");
@@ -3678,6 +3761,7 @@ public class ViewerActivity extends Activity {
                 } catch (final Exception e) {
                     ui.post(new Runnable() {
                         @Override public void run() {
+                            concluirPolaroid(polaroidTrecho, false);
                             status.setText("Erro no trecho: "
                                     + e.getMessage());
                         }
