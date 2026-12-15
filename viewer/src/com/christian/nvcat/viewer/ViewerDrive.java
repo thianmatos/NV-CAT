@@ -98,7 +98,9 @@ public class ViewerDrive {
                 .remove("access_expires_at").remove("email")
                 .remove("pkce_verifier").remove("oauth_state")
                 .remove("email_sem_escopo")
-                .remove("escopo_readonly").apply();
+                .remove("escopo_readonly")
+                .remove("convite_detectado_pasta")
+                .remove("convite_detectado_conta").apply();
     }
 
     // Le o e-mail da conta (userinfo). Bloqueante: fora da UI.
@@ -331,11 +333,23 @@ public class ViewerDrive {
         String q = "name='NV-CAT' and mimeType="
                 + "'application/vnd.google-apps.folder' and trashed=false";
         JSONObject r = getJson(API + "/files?q=" + enc(q)
-                + "&fields=files(id,name)&pageSize=10", token);
+                + "&fields=files(id,name,sharedWithMe,"
+                + "owners(me))&pageSize=10", token);
         if (r == null) return "";
         JSONArray files = r.optJSONArray("files");
-        if (files == null || files.length() == 0) return "";
-        return files.getJSONObject(0).optString("id", "");
+        if (files == null) return "";
+        // Com drive.readonly a busca enxerga tambem a pasta
+        // compartilhada de outra casa: ela NAO e casa propria.
+        // Propria = dono sou eu; compartilhada e tratada no
+        // passo 3 de lerJsonNome (e registra convite detectado).
+        for (int i = 0; i < files.length(); i++) {
+            JSONObject f = files.getJSONObject(i);
+            JSONArray owners = f.optJSONArray("owners");
+            boolean minha = owners != null && owners.length() > 0
+                    && owners.getJSONObject(0).optBoolean("me", false);
+            if (minha) return f.optString("id", "");
+        }
+        return "";
     }
 
     private static String acharArquivo(String token, String pastaId,
@@ -376,13 +390,19 @@ public class ViewerDrive {
                         + (txt == null ? "falhou (drive.file pode "
                                 + "esconder arquivo de outra conta)"
                                 : "ok"));
-                if (txt != null) return txt;
+                if (txt != null) {
+                    registrarConviteDetectado(ctx, cv.pastaId);
+                    return txt;
+                }
             }
             if (!cv.pastaId.isEmpty()) {
                 String id = acharArquivo(token, cv.pastaId, nome);
                 if (!id.isEmpty()) {
                     String txt = downloadText(token, id);
-                    if (txt != null) return txt;
+                    if (txt != null) {
+                        registrarConviteDetectado(ctx, cv.pastaId);
+                        return txt;
+                    }
                 }
             }
         }
@@ -393,7 +413,10 @@ public class ViewerDrive {
                 String txt = downloadText(token, id);
                 DiagLog.log("Viewer compartilhada " + nome + ": "
                         + (txt == null ? "falhou" : "ok"));
-                if (txt != null) return txt;
+                if (txt != null) {
+                    registrarConviteDetectado(ctx, compartilhada);
+                    return txt;
+                }
             }
         }
         return null;
@@ -460,7 +483,36 @@ public class ViewerDrive {
         prefs(ctx).edit()
                 .remove("convite_pasta").remove("convite_index")
                 .remove("convite_presence").remove("convite_dono")
-                .remove("convite_casa").apply();
+                .remove("convite_casa")
+                .remove("convite_detectado_pasta")
+                .remove("convite_detectado_conta").apply();
+    }
+
+    // Convite detectado pelo ACESSO real (15/12/2026): conta
+    // convidada le index/presence da pasta compartilhada via
+    // API (drive.readonly) mesmo sem codigo colado NESTE
+    // aparelho e sem pasta SAF escolhida aqui (tablet: codigo
+    // aceito no celular, seletor sem Drive). O estado honesto
+    // e "convidado com acesso", nao "falta aceitar".
+    private static void registrarConviteDetectado(Context ctx,
+                                                  String pastaId) {
+        if (pastaId == null || pastaId.isEmpty()) return;
+        prefs(ctx).edit()
+                .putString("convite_detectado_pasta", pastaId)
+                .putString("convite_detectado_conta",
+                        accountEmail(ctx)).apply();
+    }
+
+    public static boolean conviteDetectado(Context ctx) {
+        if (!loggedIn(ctx)) return false;
+        String pasta = prefs(ctx)
+                .getString("convite_detectado_pasta", "");
+        if (pasta.isEmpty()) return false;
+        String conta = prefs(ctx)
+                .getString("convite_detectado_conta", "");
+        String atual = accountEmail(ctx);
+        return conta.isEmpty() || atual.isEmpty()
+                || conta.equalsIgnoreCase(atual);
     }
 
     // Pastas NV-CAT compartilhadas com esta conta (convites).

@@ -1008,7 +1008,9 @@ public class ViewerActivity extends Activity {
     }
 
     private String fonteAtual() {
-        if (ViewerSaf.temPasta(this)) return "Pasta da família";
+        if (ViewerSaf.temPasta(this)
+                || ViewerDrive.conviteDetectado(this))
+            return "Pasta da família";
         if (modoNuvem) return "Google Drive (nuvem)";
         return "Neste aparelho";
     }
@@ -1017,8 +1019,9 @@ public class ViewerActivity extends Activity {
     // nome da casa), nunca como se faltasse aceitar.
     private void pintarConvite() {
         ViewerDrive.Convite cv = ViewerDrive.conviteSalvo(this);
-        boolean aceito = cv != null;
-        String casa = aceito && !cv.casa.isEmpty() ? cv.casa
+        boolean aceito = cv != null
+                || ViewerDrive.conviteDetectado(this);
+        String casa = cv != null && !cv.casa.isEmpty() ? cv.casa
                 : "Você é convidado";
         if (homeInviteBox != null) {
             homeInviteBox.setBackground(round(aceito
@@ -1046,6 +1049,12 @@ public class ViewerActivity extends Activity {
     // check e nome da pasta, nao como se faltasse escolher.
     private void pintarPasta() {
         boolean escolhida = ViewerSaf.temPasta(this);
+        // Sem SAF neste aparelho mas com acesso comprovado a
+        // pasta compartilhada via Drive: verde tambem, com
+        // rotulo honesto (acessivel, nao "escolhida aqui").
+        boolean acessivel = !escolhida
+                && ViewerDrive.conviteDetectado(this);
+        boolean ok = escolhida || acessivel;
         String nome = "Pasta compartilhada";
         if (escolhida) {
             try {
@@ -1060,23 +1069,31 @@ public class ViewerActivity extends Activity {
             } catch (Exception ignored) {}
         }
         if (homeFamiliaBox != null) {
-            homeFamiliaBox.setBackground(round(escolhida
+            homeFamiliaBox.setBackground(round(ok
                     ? Color.rgb(200, 230, 205) : SOFT_PEACH, 20));
             homeFamiliaTitle.setText(escolhida
-                    ? "\u2713 Pasta escolhida" : "Pasta da família");
+                    ? "\u2713 Pasta escolhida"
+                    : acessivel ? "\u2713 Pasta da família"
+                    : "Pasta da família");
             homeFamiliaSub.setText(escolhida ? nome
+                    : acessivel
+                    ? "NV-CAT \u00b7 acessível pelo Google Drive"
                     : "Escolher pasta da família");
-            homeFamiliaIcon.setColorFilter(escolhida
+            homeFamiliaIcon.setColorFilter(ok
                     ? Color.rgb(46, 125, 50) : Color.TRANSPARENT);
             homeFamiliaBox.setContentDescription(escolhida
                     ? "Pasta da família escolhida: " + nome
+                    : acessivel
+                    ? "Pasta da família acessível pelo Google Drive"
                     : "Escolher pasta da família");
         }
         for (Button b : familiaButtons) {
             b.setText(escolhida
                     ? "\u2713 Pasta da família escolhida"
+                    : acessivel
+                    ? "\u2713 Pasta da família acessível"
                     : "Escolher pasta da família");
-            b.setBackground(round(escolhida
+            b.setBackground(round(ok
                     ? Color.rgb(200, 230, 205) : SOFT_PEACH, 24));
             b.setTextColor(INK);
         }
