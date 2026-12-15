@@ -2230,7 +2230,7 @@ public class ViewerActivity extends Activity {
         DiagLog.log("Viewer preload inicio canal=" + prox.canal
                 + " inicio=" + prox.inicioMs + " restanteRelogioMs="
                 + restanteRelogioMs + " velocidade=" + velocidade);
-        new Thread(new Runnable() {
+        Thread preloadThread = new Thread(new Runnable() {
             @Override public void run() {
                 long t0 = System.currentTimeMillis();
                 try {
@@ -2264,7 +2264,11 @@ public class ViewerActivity extends Activity {
                             + " erro=" + e.getMessage());
                 }
             }
-        }, "viewer-preload").start();
+        }, "viewer-preload");
+        // Preload baixa ~7MB durante a reproducao: prioridade
+        // minima p/ nao disputar CPU/rede com decoder e pacing.
+        preloadThread.setPriority(Thread.MIN_PRIORITY);
+        preloadThread.start();
     }
 
     // Obtem o arquivo local do segmento deduplicando buscas

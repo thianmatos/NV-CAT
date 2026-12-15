@@ -10,7 +10,10 @@ import android.media.MediaExtractor;
 import android.content.Context;
 import android.media.MediaFormat;
 import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
 import android.os.Handler;
+import android.os.Process;
 import android.os.Looper;
 import android.view.Surface;
 
@@ -123,7 +126,14 @@ public class SegmentPlayer {
     public void start() {
         if (thread != null) return;
         thread = new Thread(new Runnable() {
-            @Override public void run() { runLoop(); }
+            @Override public void run() {
+                // Ritmo de exibicao nao pode esperar thread de
+                // download/preload/UI: prioridade de display.
+                try { Process.setThreadPriority(
+                        Process.THREAD_PRIORITY_DISPLAY); }
+                catch (Exception ignored) {}
+                runLoop();
+            }
         }, "nvcat-segment-player");
         thread.start();
     }
@@ -176,6 +186,9 @@ public class SegmentPlayer {
         if (audioThread != null) return;
         audioThread = new Thread(new Runnable() {
             @Override public void run() {
+                try { Process.setThreadPriority(
+                        Process.THREAD_PRIORITY_URGENT_AUDIO); }
+                catch (Exception ignored) {}
                 MediaCodec dec = null;
                 AudioTrack track = null;
                 // Agregados do audio (log unico ao fim da thread):
@@ -798,8 +811,16 @@ public class SegmentPlayer {
                     sleepQuiet(40);
                     continue;
                 }
-                if (!inputDone) {
-                    int inIdx = codec.dequeueInputBuffer(10000);
+                // Feed-ahead: enche a fila de entrada do decoder
+                // (ate 4 por volta) em vez de 1 quadro por quadro
+                // exibido. Antes, durante o sleep de ritmo o
+                // decoder ficava sem trabalho e cada quadro novo
+                // pagava a latencia inteira de decode na hora de
+                // exibir -- gargalo rapido a cada engasgo.
+                for (int fed = 0; fed < 4 && !inputDone; fed++) {
+                    int inIdx = codec.dequeueInputBuffer(
+                            fed == 0 ? 10000 : 0);
+                    if (inIdx < 0) break;
                     if (inIdx >= 0) {
                         ByteBuffer buf = inBufs[inIdx];
                         buf.clear();
@@ -1078,6 +1099,7 @@ public class SegmentPlayer {
         MediaCodec codec = null;
         final Pacing pacing = new Pacing();
         try {
+            dejitterSamples(info);
             durationUs = info.durationUs;
             final int w = info.width, h = info.height;
             DiagLog.log("Playback " + file.getName() + ": " + info.detail());
@@ -1085,9 +1107,32 @@ public class SegmentPlayer {
             MediaFormat fmt = MediaFormat.createVideoFormat(mime, w, h);
             if (info.csd != null)
                 fmt.setByteBuffer("csd-0", ByteBuffer.wrap(info.csd));
+            // Dicas p/ o decoder nao economizar latencia/quadros:
+            // frame-rate nominal do segmento, operating-rate 2x
+            // (folga p/ recuperar atraso sem rajada) e prioridade
+            // realtime. Chaves sao strings (API 29+); em aparelho
+            // antigo sao ignoradas, nunca quebram a abertura.
+            try {
+                long nominalUs = info.samples.size() > 1
+                        ? info.durationUs / info.samples.size() : 66666;
+                int fps = nominalUs > 0
+                        ? (int) Math.max(5, Math.min(60,
+                                1000000 / nominalUs)) : 15;
+                fmt.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
+                fmt.setInteger("operating-rate", fps * 2);
+                fmt.setInteger("priority", 0);
+            } catch (Exception ignored) {}
             codec = MediaCodec.createDecoderByType(mime);
             codec.configure(fmt, surface, null, 0);
             codec.start();
+            try {
+                if (Build.VERSION.SDK_INT >= 30) {
+                    Bundle params = new Bundle();
+                    params.putInt(
+                            MediaCodec.PARAMETER_KEY_LOW_LATENCY, 1);
+                    codec.setParameters(params);
+                }
+            } catch (Exception ignored) {}
             playing = true;
             startAudio(info.audioSamples, data, info.audioRate,
                     info.audioChannels, info.audioAsc);
@@ -1358,9 +1403,15 @@ public class SegmentPlayer {
                         }
                     }
                 }
-                if (!inputDone
-                        && !(followGrow && index >= info.samples.size())) {
-                    int inIdx = codec.dequeueInputBuffer(10000);
+                // Feed-ahead igual ao caminho extractor (ver la):
+                // decoder trabalha durante o sleep de ritmo.
+                for (int fed = 0; fed < 4 && !inputDone
+                        && !(followGrow
+                                && index >= info.samples.size());
+                        fed++) {
+                    int inIdx = codec.dequeueInputBuffer(
+                            fed == 0 ? 10000 : 0);
+                    if (inIdx < 0) break;
                     if (inIdx >= 0) {
                         if (index >= info.samples.size()
                                 && prerollIdx >= preroll.size()) {
@@ -1476,6 +1527,62 @@ public class SegmentPlayer {
         }
     }
 
+    // Dejitter de PTS (segmentos ja gravados): o PTS no arquivo
+    // e a CHEGADA de parede do quadro no gravador, nao a captura
+    // na camera. Wi-Fi/TCP entrega em rajada e o gravador
+    // bloqueia em fsync/upload: nos registros de 15/12, 65-90%
+    // dos quadros tinham delta fora de [33,100]ms (nominal
+    // 66ms) -- reproduzir fiel a isso e rajada de quadros
+    // seguida de congelamento, os "gargalos rapidos". O audio
+    // nao sofre: a timeline dele e contagem de amostras
+    // (dejitterizada na origem). Aqui o video ganha o mesmo
+    // tratamento em memoria, sem tocar no arquivo: PLL suave
+    // (previsto = anterior + nominal; corrige 20% do erro p/
+    // o PTS original). Simulado com jitter de rajada: desvio
+    // dos deltas cai de ~51ms p/ ~10ms, offset maximo contra a
+    // parede ~130ms transitorio (audio segue o relogio do
+    // pacing, entao o offset A/V varia dentro disso e volta).
+    // Buraco real (>500ms e >4x nominal: camera caiu) NAO e
+    // suavizado -- reancora no PTS original, congelamento
+    // fiel. Segmento novo do gravador ja nasce dejitterizado
+    // (delta RTP); aqui o erro e ~0 e nada muda.
+    private void dejitterSamples(Fmp4.Info info) {
+        int n = info.samples.size();
+        if (n < 30 || info.durationUs <= 0) return;
+        long nominal = info.durationUs / n;
+        if (nominal < 20000 || nominal > 200000) return;
+        int anomaliasAntes = 0, anomaliasDepois = 0;
+        long maxOffsetUs = 0;
+        long prevOrig = info.samples.get(0).ptsUs;
+        long prevSmooth = prevOrig;
+        for (int i = 1; i < n; i++) {
+            Fmp4.Sample sm = info.samples.get(i);
+            long orig = sm.ptsUs;
+            long delta = orig - prevOrig;
+            if (delta < 33000 || delta > 100000) anomaliasAntes++;
+            long smooth;
+            if (delta > 500000 && delta > nominal * 4) {
+                smooth = orig; // buraco real: reancora
+            } else {
+                long predicted = prevSmooth + nominal;
+                smooth = predicted + (orig - predicted) / 5;
+                if (smooth <= prevSmooth) smooth = prevSmooth + 1000;
+            }
+            long sDelta = smooth - prevSmooth;
+            if (sDelta < 33000 || sDelta > 100000) anomaliasDepois++;
+            long off = Math.abs(smooth - orig);
+            if (off > maxOffsetUs) maxOffsetUs = off;
+            sm.ptsUs = smooth;
+            prevOrig = orig;
+            prevSmooth = smooth;
+        }
+        info.durationUs = prevSmooth + nominal;
+        DiagLog.log("Playback dejitter PTS " + file.getName()
+                + ": nominal=" + (nominal / 1000) + "ms anomalias "
+                + anomaliasAntes + "->" + anomaliasDepois + "/" + n
+                + " offsetMax=" + (maxOffsetUs / 1000) + "ms");
+    }
+
     // Anti-tranco seguro: ritmo ancorado em (PTS, relogio). Se o
     // decoder atrasar mais de 250ms (engasgo, PTS saltando), a
     // ancora REBASEIA no quadro atual em vez de liberar os
@@ -1498,6 +1605,9 @@ public class SegmentPlayer {
         int ptsBackwards = 0;
         int ptsBigGaps = 0;
         long maxPtsDeltaMs = 0;
+        int deltaCurto = 0;   // <33ms: rajada
+        int deltaNormal = 0;  // 33..100ms
+        int deltaLongo = 0;   // >100ms: congelamento
 
         // Pausa/busca: so reancora no proximo quadro; as
         // estatisticas do segmento inteiro sao mantidas. O
@@ -1531,6 +1641,9 @@ public class SegmentPlayer {
                 else {
                     if (deltaMs > maxPtsDeltaMs) maxPtsDeltaMs = deltaMs;
                     if (deltaMs > 500) ptsBigGaps++;
+                    if (deltaMs < 33) deltaCurto++;
+                    else if (deltaMs > 100) deltaLongo++;
+                    else deltaNormal++;
                 }
             }
             prevPtsUs = ptsUs;
@@ -1553,8 +1666,17 @@ public class SegmentPlayer {
             }
             if (wait < 0 && -wait > maxLateMs) maxLateMs = -wait;
             if (wait > maxWaitMs) maxWaitMs = wait;
-            while (wait > 2 && !stopFlag && !paused && seekToUs < 0) {
-                sleepQuiet(Math.min(wait, 30));
+            // parkNanos acorda muito mais perto do alvo que
+            // Thread.sleep (que estoura varios ms sob carga e
+            // fazia o quadro cair no vsync seguinte: 3 ou 5
+            // vsyncs em vez de 4 a 15fps/60Hz = judder). Acorda
+            // ~1ms antes e reavalia; nunca dorme o trecho todo
+            // de uma vez p/ pausa/busca responderem na hora.
+            while (wait > 1 && !stopFlag && !paused && seekToUs < 0) {
+                long parkMs = Math.min(wait - 1, 30);
+                java.util.concurrent.locks.LockSupport.parkNanos(
+                        parkMs * 1000000L);
+                if (Thread.interrupted()) break;
                 wait = waitMs(ptsUs);
             }
             if (paused || seekToUs >= 0) reset();
@@ -1577,7 +1699,9 @@ public class SegmentPlayer {
                     + (lastPtsUs / 1000) + "ms"
                     + " deltaMax=" + maxPtsDeltaMs + "ms"
                     + " gaps>500ms=" + ptsBigGaps
-                    + " naoMonotonicos=" + ptsBackwards);
+                    + " naoMonotonicos=" + ptsBackwards
+                    + " deltas<33/33-100/>100ms=" + deltaCurto
+                    + "/" + deltaNormal + "/" + deltaLongo);
         }
     }
 

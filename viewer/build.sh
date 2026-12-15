@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build NV-CAT Viewer v0.31: pacote proprio, instala
+# Build NV-CAT Viewer v0.32: pacote proprio, instala
 # ao lado do NV-CAT. Mesma assinatura (servidor-tablet.keystore).
 export LANG=C.UTF-8 LC_ALL=C.UTF-8
 set -e
@@ -9,7 +9,7 @@ BT="$HOME/workspace/android-build/sdk-manual/build-tools/android-14"
 AJAR="$HOME/workspace/android-build/sdk-manual/platforms/android-34/android.jar"
 APP="$HOME/workspace/android-build/nv-cat-viewer"
 OUT="$APP/build"
-APK="$HOME/workspace/your_files/NV-CAT Viewer v0.31.apk"
+APK="$HOME/workspace/your_files/NV-CAT Viewer v0.32.apk"
 grep -E 'package=|versionCode|versionName|label=' "$APP/AndroidManifest.xml"
 VER=$(grep -o 'versionName="[^"]*"' "$APP/AndroidManifest.xml" | cut -d'"' -f2)
 case "$APK" in *"v$VER.apk") ;; *) echo "ERRO: nome APK nao bate versionName $VER"; exit 1;; esac
@@ -26,7 +26,7 @@ javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$AJAR" \
 "$BT/zipalign" -f 4 "$OUT/app-unsigned.apk" "$OUT/app-aligned.apk"
 "$BT/apksigner" sign \
   --ks "${KS:?defina KS com o caminho do keystore}" \
-  --ks-pass "pass:${KS_PASS:?defina KS_PASS}" --key-pass "pass:${KS_PASS}" \
+  --ks-pass "pass:${KS_PASS:?defina KS_PASS}" \
   --out "$APK" "$OUT/app-aligned.apk"
 "$BT/apksigner" verify --print-certs "$APK"
 "$BT/aapt2" dump badging "$APK" | head -8

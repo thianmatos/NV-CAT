@@ -30,10 +30,10 @@ BT="$HOME/workspace/android-build/sdk-manual/build-tools/android-14"
 AJAR="$HOME/workspace/android-build/sdk-manual/platforms/android-34/android.jar"
 APP="$HOME/workspace/android-build/nv-cat"
 OUT="$APP/build"
-APK="$HOME/workspace/your_files/NV-CAT v1.41.apk"
-# Falha alto se o manifesto oficial nao for o da v1.41.
-for esperado in 'package="com.christian.nvcat"' 'android:versionCode="141"' \
-    'android:versionName="1.41"' 'android:label="NV-CAT"' \
+APK="$HOME/workspace/your_files/NV-CAT v1.42.apk"
+# Falha alto se o manifesto oficial nao for o da v1.42.
+for esperado in 'package="com.christian.nvcat"' 'android:versionCode="142"' \
+    'android:versionName="1.42"' 'android:label="NV-CAT"' \
     'android:minSdkVersion="23"' 'android:targetSdkVersion="34"' \
     'android.permission.FOREGROUND_SERVICE_SPECIAL_USE' \
     'android:foregroundServiceType="specialUse"' \
@@ -61,7 +61,7 @@ javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$AJAR" \
 "$BT/zipalign" -f 4 "$OUT/app-unsigned.apk" "$OUT/app-aligned.apk"
 "$BT/apksigner" sign \
   --ks "${KS:?defina KS com o caminho do keystore}" \
-  --ks-pass "pass:${KS_PASS:?defina KS_PASS}" --key-pass "pass:${KS_PASS}" \
+  --ks-pass "pass:${KS_PASS:?defina KS_PASS}" \
   --out "$APK" "$OUT/app-aligned.apk"
 "$BT/apksigner" verify --print-certs "$APK"
 "$BT/aapt2" dump badging "$APK" | head -8

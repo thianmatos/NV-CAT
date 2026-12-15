@@ -3069,6 +3069,13 @@ public class CamRecorder {
         long segmentStart = 0;
         long segmentPtsBase = 0;
         long segmentWallNano = 0;
+        // Dejitter de video (ver samplePts abaixo): estado do
+        // relogio suavizado do segmento aberto.
+        long prevFrameRtpTs = -1;
+        long prevSamplePts = -1;
+        long prevWallUs = -1;
+        long nominalFrameUs = 66666;
+        long dejitterReanchors = 0;
         boolean segmentPtsWarned = false;
         // Estatisticas de audio do segmento aberto p/ o log de
         // sincronia no fechamento: descartados antes da janela,
@@ -3668,6 +3675,10 @@ public class CamRecorder {
                         + (pps == null ? 0 : pps.length) + " bytes");
                 segmentStart = System.currentTimeMillis();
                 segmentWallNano = System.nanoTime();
+                prevFrameRtpTs = -1;
+                prevSamplePts = -1;
+                prevWallUs = -1;
+                dejitterReanchors = 0;
                 segmentPtsWarned = false;
                 segmentPtsBase = ptsUs;
                 segAudioDroppedBefore = 0;
@@ -3720,7 +3731,53 @@ public class CamRecorder {
                         + (wallUs / 1000000)
                         + "s -- ignorando, parede manda");
             }
-            long samplePts = wallUs;
+            // Dejitter: PTS do arquivo NAO e mais a chegada de
+            // parede crua. Chegada tem jitter de Wi-Fi/TCP e do
+            // proprio gravador (fsync de fragmento, upload): nos
+            // registros de 15/12, 65-90% dos quadros tinham
+            // delta fora de [33,100]ms p/ nominal de 66ms, e a
+            // reproducao fiel a isso e rajada+congelamento
+            // ("gargalos rapidos"). O audio ja era dejitterizado
+            // (timeline por contagem de amostras); o video agora
+            // usa o delta RTP da camera (cadencia de captura)
+            // quando sao, com PLL suave p/ a parede (corrige
+            // 1/8 do erro, teto 12ms/quadro) p/ nao driftar do
+            // audio. RTP congelado/saltando (visto em campo:
+            // dur=1s/217s) cai p/ nominal aprendido + PLL, nunca
+            // manda sozinho. Buraco real nos DOIS relogios
+            // (>500ms: camera caiu) reancora na parede --
+            // congelamento fiel, sync preservado.
+            long samplePts;
+            if (prevSamplePts < 0) {
+                samplePts = wallUs;
+            } else {
+                long wallDelta = wallUs - prevWallUs;
+                long rtpDeltaUs = prevFrameRtpTs < 0 ? -1
+                        : (long) (int) (rtpTs - prevFrameRtpTs)
+                                * 1000000L / 90000L;
+                boolean rtpSane = rtpDeltaUs >= 5000
+                        && rtpDeltaUs <= 500000;
+                if (rtpSane && rtpDeltaUs >= 20000
+                        && rtpDeltaUs <= 200000)
+                    nominalFrameUs = nominalFrameUs * 7 / 8
+                            + rtpDeltaUs / 8;
+                if (wallDelta > 500000
+                        && (rtpDeltaUs > 500000 || !rtpSane)) {
+                    samplePts = wallUs;
+                    dejitterReanchors++;
+                } else {
+                    long step = rtpSane ? rtpDeltaUs : nominalFrameUs;
+                    long predicted = prevSamplePts + step;
+                    long corr = (wallUs - predicted) / 8;
+                    if (corr > 12000) corr = 12000;
+                    if (corr < -12000) corr = -12000;
+                    samplePts = Math.max(prevSamplePts + 1000,
+                            predicted + corr);
+                }
+            }
+            prevFrameRtpTs = rtpTs;
+            prevSamplePts = samplePts;
+            prevWallUs = wallUs;
             // Amostra MP4 sem conjuntos de parametros/AUD repetidos:
             // eles vivem no hvcC (csd). Repetir dentro da amostra
             // confundia o extrator do player.
