@@ -45,8 +45,22 @@ public class AudioPipe {
     private long lastRtpTs = -1;
     private int lastPayloadSamples = 0;
     private long silenceFilledSamples = 0;
+    private long silenceEvents = 0;
+    // Anti-drift simetrico: correcoes aplicadas e, p/ o lado
+    // atrasado, desde quando o atraso passa do limiar (guarda
+    // anti-stall: atraso que some na rajada de recuperacao nao
+    // e corrigido, so o que persiste).
+    private long driftCorrections = 0;
+    private long driftCorrectedMs = 0;
+    private long lagSinceNano = 0;
+    private long lagStartTimelineNano = 0;
     public long packets = 0;
     public long aacFrames = 0;
+
+    public long silenceFilledSamples() { return silenceFilledSamples; }
+    public long silenceEvents() { return silenceEvents; }
+    public long driftCorrections() { return driftCorrections; }
+    public long driftCorrectedMs() { return driftCorrectedMs; }
 
     public AudioPipe(int codec, int sampleRate, int channels,
                      byte[] asc, AacSink sink) {
@@ -110,6 +124,7 @@ public class AudioPipe {
                     pcm[i * 2 + 1] = (byte) ((v >> 8) & 0xFF);
                 }
                 if (!muted) playPcm(pcm);
+                long agora = System.nanoTime();
                 // TCP interleaved nao perde pacote: gap de chegada
                 // e jitter, nao buraco de amostras. Preencher com
                 // silencio somava atraso permanente a cada stall
@@ -117,33 +132,102 @@ public class AudioPipe {
                 // Buraco CONFIRMADO pelo timestamp RTP (camera
                 // descartou amostras no stall): preenche silencio
                 // exato. Jitter de chegada nao preenche (catraca).
+                int missing = 0;
                 if (rtpTs >= 0 && lastRtpTs >= 0 && encoder != null) {
                     int delta = (int) (rtpTs - lastRtpTs);
-                    int missing = delta - lastPayloadSamples;
-                    if (missing > 0 && missing <= sampleRate * 2) {
-                        encodePcm(new byte[missing * channels * 2]);
-                        silenceFilledSamples += missing;
-                        if (silenceFilledSamples % (sampleRate / 2) < missing)
-                            DiagLog.log("Audio: silencio RTP +" + missing
-                                    + " amostras (total " + silenceFilledSamples + ").");
-                    }
+                    int m = delta - lastPayloadSamples;
+                    if (m > 0 && m <= sampleRate * 2) missing = m;
                 }
                 if (rtpTs >= 0) { lastRtpTs = rtpTs; lastPayloadSamples = len; }
-                long agora = System.nanoTime();
+                // Ancora da timeline de amostras: chegada do
+                // PRIMEIRO pacote menos a duracao dele (e do
+                // silencio que o precede). Antes ancorava na
+                // criacao do encoder AAC -- tempo de criacao do
+                // codec + duracao do pacote viravam audio
+                // adiantado permanente ate o anti-drift cortar.
+                if (firstPcmNano == 0 && !encoderFailed) {
+                    firstPcmNano = agora - (long) (missing + len)
+                            * 1000000000L / sampleRate;
+                }
+                if (missing > 0) {
+                    encodePcm(new byte[missing * channels * 2]);
+                    silenceFilledSamples += missing;
+                    silenceEvents++;
+                    if (silenceFilledSamples % (sampleRate / 2) < missing)
+                        DiagLog.log("Audio: silencio RTP +" + missing
+                                + " amostras (total " + silenceFilledSamples + ").");
+                }
                 if (firstPcmNano != 0) {
                     long timelineNano = firstPcmNano
                             + pcmSamplesFed * 1000000000L / sampleRate;
-                    if (timelineNano > agora + 250000000L)
-                        firstPcmNano -= timelineNano - agora;
+                    if (timelineNano > agora + 250000000L) {
+                        // Adiantado: impossivel p/ audio capturado
+                        // (relogio da camera rapido, silencio a
+                        // mais ou ancora errada): puxa p/ a parede
+                        // na hora, como antes.
+                        long shift = timelineNano - agora;
+                        firstPcmNano -= shift;
+                        driftCorrections++;
+                        driftCorrectedMs -= shift / 1000000L;
+                        lagSinceNano = 0;
+                    } else if (timelineNano < agora - 400000000L) {
+                        // Atrasado (antes: sem correcao nenhuma --
+                        // relogio de audio lento da camera ou
+                        // amostras descartadas sem gap RTP viravam
+                        // atraso crescente, audio cada vez mais
+                        // atrasado). Mas atraso logo apos stall e
+                        // so rede: os pacotes represados chegam em
+                        // rajada e a contagem alcanca a parede
+                        // sozinha; corrigir ai seria a catraca
+                        // v1.21 ao contrario. So corrige atraso
+                        // que PERSISTE >3s de parede (relogio
+                        // lento/descarte real), empurrando a
+                        // timeline p/ parede-250ms de uma vez; o
+                        // Writer transforma o salto em duracao
+                        // longa do quadro anterior (silencio no
+                        // lugar), sem deslocar o resto.
+                        if (lagSinceNano == 0) {
+                            lagSinceNano = agora;
+                            lagStartTimelineNano = timelineNano;
+                        } else if (agora - lagSinceNano > 3000000000L
+                                && timelineNano - lagStartTimelineNano
+                                        > (agora - lagSinceNano) * 6 / 5) {
+                            // Timeline avancando >20% mais rapido
+                            // que a parede = rajada de recuperacao
+                            // ainda alcancando; reavalia depois em
+                            // vez de corrigir no meio dela.
+                            lagSinceNano = agora;
+                            lagStartTimelineNano = timelineNano;
+                        } else if (agora - lagSinceNano > 3000000000L) {
+                            long shift = (agora - 250000000L)
+                                    - timelineNano;
+                            firstPcmNano += shift;
+                            driftCorrections++;
+                            driftCorrectedMs += shift / 1000000L;
+                            lagSinceNano = 0;
+                            DiagLog.log("Audio: anti-drift empurrou "
+                                    + "timeline +" + (shift / 1000000L)
+                                    + "ms (atraso persistente, total "
+                                    + driftCorrectedMs + "ms em "
+                                    + driftCorrections + " correcoes).");
+                        }
+                    } else {
+                        lagSinceNano = 0;
+                    }
                 }
                 encodePcm(pcm);
             } else if (codec == CODEC_AAC) {
                 List<byte[]> aus = parseAacAus(data, offset, len);
                 long now = System.nanoTime();
-                for (byte[] au : aus) {
+                // Varios AU num pacote: espaça pela duracao do
+                // quadro (1024 amostras) p/ tras a partir da
+                // chegada, em vez de todos com o mesmo relogio.
+                long frameNano = 1024L * 1000000000L / sampleRate;
+                for (int i = 0; i < aus.size(); i++) {
                     aacFrames++;
-                    if (sink != null) sink.onAac(au, now);
-                    if (!muted) decodeAac(au);
+                    long nano = now - (aus.size() - 1 - i) * frameNano;
+                    if (sink != null) sink.onAac(aus.get(i), nano);
+                    if (!muted) decodeAac(aus.get(i));
                 }
             }
         } catch (Exception e) {
@@ -238,7 +322,10 @@ public class AudioPipe {
                 encoder.configure(fmt, null, null,
                         MediaCodec.CONFIGURE_FLAG_ENCODE);
                 encoder.start();
-                firstPcmNano = System.nanoTime();
+                // Ancora ja posta na chegada do 1o pacote
+                // (process); so poe aqui se algum caminho chamou
+                // encodePcm sem passar por la.
+                if (firstPcmNano == 0) firstPcmNano = System.nanoTime();
                 DiagLog.log("Audio: codificador AAC " + sampleRate
                         + "Hz x" + channels + " para gravacao.");
             }

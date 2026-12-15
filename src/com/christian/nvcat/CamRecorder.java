@@ -2858,16 +2858,24 @@ public class CamRecorder {
             if (c > 0) audioChannels = c;
         }
         // Fila de quadros AAC prontos para o muxer (preenchida pelo
-        // AudioPipe no proprio loop; drenada a cada quadro de video).
+        // AudioPipe no proprio loop; drenada a cada quadro de video
+        // POR JANELA DE PTS do segmento -- ver drainAudioWindow).
+        // Teto de 300 quadros (~19s a 16kHz): estouro descarta o
+        // mais antigo e CONTA (antes descartava em silencio, uma
+        // das causas de amostrasAudio variar tanto por segmento).
         final java.util.ArrayDeque<Object[]> pendingAac =
                 new java.util.ArrayDeque<Object[]>();
+        final long[] aacCapDropped = new long[1];
         AudioPipe audioPipe = null;
         if (audioCodec != AudioPipe.CODEC_NONE) {
             audioPipe = new AudioPipe(audioCodec, audioRate, audioChannels,
                     audioAsc, new AudioPipe.AacSink() {
                         @Override public void onAac(byte[] frame, long nano) {
                             pendingAac.add(new Object[]{frame, nano});
-                            while (pendingAac.size() > 300) pendingAac.poll();
+                            while (pendingAac.size() > 300) {
+                                pendingAac.poll();
+                                aacCapDropped[0]++;
+                            }
                         }
                     });
             audioPipe.setMuted(session.audioMuted);
@@ -3062,6 +3070,14 @@ public class CamRecorder {
         long segmentPtsBase = 0;
         long segmentWallNano = 0;
         boolean segmentPtsWarned = false;
+        // Estatisticas de audio do segmento aberto p/ o log de
+        // sincronia no fechamento: descartados antes da janela,
+        // e retratos (snapshot) dos contadores cumulativos do
+        // AudioPipe/fila no inicio do segmento.
+        long segAudioDroppedBefore = 0;
+        long segAacCapDropStart = 0;
+        long segSilenceStart = 0;
+        long segDriftCorrStart = 0;
         long firstTs = -1;
         ByteArrayOutputStream fuBuffer = new ByteArrayOutputStream();
         List<byte[]> pendingNals = new ArrayList<>();
@@ -3479,10 +3495,24 @@ public class CamRecorder {
                 noIdrWaitStart = 0;
                 session.recorderActive = false;
                 if (muxer != null) {
+                    segAudioDroppedBefore += drainAudioWindow(muxer,
+                            pendingAac, segmentWallNano,
+                            System.nanoTime());
                     closeSegment(muxer, segmentFile, session, segmentSamples,
                         System.currentTimeMillis() - segmentStart, false,
-                        hevc, segmentKeyFrames);
+                        hevc, segmentKeyFrames, segAudioDroppedBefore,
+                        aacCapDropped[0] - segAacCapDropStart,
+                        audioPipeF == null ? 0
+                                : audioPipeF.silenceFilledSamples()
+                                        - segSilenceStart,
+                        audioPipeF == null ? 0
+                                : audioPipeF.driftCorrections()
+                                        - segDriftCorrStart);
                     muxer = null; segmentFile = null;
+                    // Gravacao desligada: audio daqui em diante nao
+                    // e de segmento nenhum; nao deixar represado
+                    // p/ despejar no proximo.
+                    pendingAac.clear();
                     log(session, "Segmento fechado (gravacao desligada, ao vivo continua).");
                 }
                 continue;
@@ -3498,9 +3528,25 @@ public class CamRecorder {
                     && segmentSamples > 0
                     && System.currentTimeMillis() - segmentStart > 60 * 1000) {
                 boolean discard = session.motionOnly && segmentMaxFrame < 12000;
+                // Janela de audio do segmento que fecha termina
+                // AGORA (chegada do quadro-chave que abre o
+                // proximo): drena so o que tem PTS dentro dela;
+                // quadro com PTS futuro fica na fila p/ o proximo
+                // segmento, em vez de ser despejado aqui ou
+                // clampado em 0 la (atribuicao antiga por
+                // drenagem, nao por PTS).
+                segAudioDroppedBefore += drainAudioWindow(muxer,
+                        pendingAac, segmentWallNano, System.nanoTime());
                 closeSegment(muxer, segmentFile, session, segmentSamples,
                         System.currentTimeMillis() - segmentStart, discard,
-                        hevc, segmentKeyFrames);
+                        hevc, segmentKeyFrames, segAudioDroppedBefore,
+                        aacCapDropped[0] - segAacCapDropStart,
+                        audioPipeF == null ? 0
+                                : audioPipeF.silenceFilledSamples()
+                                        - segSilenceStart,
+                        audioPipeF == null ? 0
+                                : audioPipeF.driftCorrections()
+                                        - segDriftCorrStart);
                 muxer = null; segmentFile = null;
                 if (discard)
                     log(session, "Segmento sem movimento descartado.");
@@ -3624,6 +3670,12 @@ public class CamRecorder {
                 segmentWallNano = System.nanoTime();
                 segmentPtsWarned = false;
                 segmentPtsBase = ptsUs;
+                segAudioDroppedBefore = 0;
+                segAacCapDropStart = aacCapDropped[0];
+                segSilenceStart = audioPipeF == null ? 0
+                        : audioPipeF.silenceFilledSamples();
+                segDriftCorrStart = audioPipeF == null ? 0
+                        : audioPipeF.driftCorrections();
                 session.currentFile = file.getName();
                 session.currentPath = file.getAbsolutePath();
                 session.recorderActive = true;
@@ -3657,7 +3709,8 @@ public class CamRecorder {
             // chegada dos quadros. O PTS RTP da camera congelou
             // (dur=1s) e saltou (dur=217s/101 fragmentos num minuto)
             // em campo -- ele virou so diagnostico no log.
-            long wallUs = (System.nanoTime() - segmentWallNano) / 1000;
+            long frameNano = System.nanoTime();
+            long wallUs = (frameNano - segmentWallNano) / 1000;
             long rtpSegUs = Math.max(0, ptsUs - segmentPtsBase);
             if (!segmentPtsWarned
                     && Math.abs(rtpSegUs - wallUs) > 5000000) {
@@ -3699,20 +3752,21 @@ public class CamRecorder {
                 boolean syncSample = keyFrame
                         || (segmentNoIdr && segmentSamples == 0);
                 muxer.writeSample(sampleBytes, samplePts, syncSample);
-                // v0.85: drena o audio AAC pronto para este segmento
-                // (PTS de parede relativo ao inicio do segmento).
-                if (muxer.hasAudio()) {
-                    Object[] item;
-                    while ((item = pendingAac.poll()) != null) {
-                        long aNano = (Long) item[1];
-                        long aPtsUs = (aNano - segmentWallNano) / 1000;
-                        if (aPtsUs >= -200000)
-                            muxer.writeAudioSample((byte[]) item[0],
-                                    Math.max(0, aPtsUs));
-                    }
-                } else {
-                    pendingAac.clear();
-                }
+                // Audio por JANELA DE PTS, nao por drenagem: so
+                // entra neste segmento quadro com PTS em
+                // [inicio do segmento, relogio deste quadro de
+                // video). Antes drenava a fila inteira sem teto
+                // (backlog pos-stall despejado no segmento errado,
+                // amostrasAudio 709..1157 p/ ~63s) e clampava
+                // PTS negativo em 0 (pilha de quadros em 0
+                // deslocando o comeco). Quadro futuro (timeline
+                // de amostras ate +250ms a frente da parede) fica
+                // na fila; quadro anterior a janela (chegou tarde
+                // p/ o segmento dele, ex. atraso do encoder AAC
+                // na rotacao) e descartado e contado, nunca
+                // despejado no proximo.
+                segAudioDroppedBefore += drainAudioWindow(muxer,
+                        pendingAac, segmentWallNano, frameNano);
                 segmentSamples++;
                 if (keyFrame) segmentKeyFrames++;
                 session.currentFragments = muxer.fragments;
@@ -3723,17 +3777,37 @@ public class CamRecorder {
             if (segmentNoIdr
                     && System.currentTimeMillis() - segmentStart > 60 * 1000) {
                 boolean discard = session.motionOnly && segmentMaxFrame < 12000;
+                segAudioDroppedBefore += drainAudioWindow(muxer,
+                        pendingAac, segmentWallNano, System.nanoTime());
                 closeSegment(muxer, segmentFile, session, segmentSamples,
                         System.currentTimeMillis() - segmentStart, discard,
-                        hevc, segmentKeyFrames);
+                        hevc, segmentKeyFrames, segAudioDroppedBefore,
+                        aacCapDropped[0] - segAacCapDropStart,
+                        audioPipeF == null ? 0
+                                : audioPipeF.silenceFilledSamples()
+                                        - segSilenceStart,
+                        audioPipeF == null ? 0
+                                : audioPipeF.driftCorrections()
+                                        - segDriftCorrStart);
                 muxer = null; segmentFile = null;
                 if (discard)
                     log(session, "Segmento sem movimento descartado.");
             }
         }
-        if (muxer != null) closeSegment(muxer, segmentFile, session, segmentSamples,
-                        System.currentTimeMillis() - segmentStart, false,
-                        hevc, segmentKeyFrames);
+        if (muxer != null) {
+            segAudioDroppedBefore += drainAudioWindow(muxer,
+                    pendingAac, segmentWallNano, System.nanoTime());
+            closeSegment(muxer, segmentFile, session, segmentSamples,
+                    System.currentTimeMillis() - segmentStart, false,
+                    hevc, segmentKeyFrames, segAudioDroppedBefore,
+                    aacCapDropped[0] - segAacCapDropStart,
+                    audioPipeF == null ? 0
+                            : audioPipeF.silenceFilledSamples()
+                                    - segSilenceStart,
+                    audioPipeF == null ? 0
+                            : audioPipeF.driftCorrections()
+                                    - segDriftCorrStart);
+        }
         } finally {
             if (audioPipeF != null) {
                 log(session, "Audio: fim da sessao, pacotes="
@@ -3853,15 +3927,60 @@ public class CamRecorder {
         }
     }
 
+    // Drena p/ o muxer so o audio com PTS (nanoTime da timeline
+    // de amostras/chegada) dentro da janela [startNano, endNano)
+    // do segmento. Quadro futuro fica na fila (pode ser do
+    // proximo segmento); quadro anterior a janela e descartado
+    // e contado no retorno (chegou tarde p/ o segmento dele --
+    // atraso do encoder AAC na rotacao, backlog pos-stall de
+    // segmento ja fechado). Nunca clamp em 0, nunca despeja
+    // backlog no segmento errado. A fila nao e estritamente
+    // ordenada (correcao anti-drift puxa PTS p/ tras), entao
+    // varre tudo em vez de parar no primeiro futuro; a fila e
+    // pequena no regime normal (drenada a cada quadro de video).
+    // Sem trilha de audio no muxer: limpa e conta tudo.
+    private static long drainAudioWindow(Fmp4.Writer muxer,
+            java.util.ArrayDeque<Object[]> pending,
+            long startNano, long endNano) {
+        if (muxer == null || pending.isEmpty()) return 0;
+        if (!muxer.hasAudio()) {
+            long n = pending.size();
+            pending.clear();
+            return n;
+        }
+        long dropped = 0;
+        java.util.Iterator<Object[]> it = pending.iterator();
+        while (it.hasNext()) {
+            Object[] item = it.next();
+            long aNano = (Long) item[1];
+            if (aNano < startNano) {
+                it.remove();
+                dropped++;
+            } else if (aNano < endNano) {
+                it.remove();
+                muxer.writeAudioSample((byte[]) item[0],
+                        (aNano - startNano) / 1000);
+            }
+            // aNano >= endNano: futuro, fica p/ a proxima janela.
+        }
+        return dropped;
+    }
+
     // Fecha o muxer, valida e so entao renomeia .part -> .mp4 e
     // publica. v0.25: segmento com amostras NUNCA e descartado --
     // se o stop() falhar ou a validacao reprovar, tenta reparo e,
     // em ultimo caso, mantem o arquivo para reparo manual, sempre
     // logando o motivo. Descarte so sem amostras/arquivo vazio.
+    // audioDroppedBefore/Cap, silenceSamples e driftCorrections
+    // sao os contadores DESTE segmento (p/ o log de sincronia).
     private static File closeSegment(Fmp4.Writer muxer, File part,
                                      final Session session, long samples,
                                      long wallMs, boolean discard,
-                                     boolean hevc, long segmentKeyFrames) {
+                                     boolean hevc, long segmentKeyFrames,
+                                     long audioDroppedBefore,
+                                     long audioDroppedCap,
+                                     long silenceSamples,
+                                     long driftCorrections) {
         // Fechando: sai do estado "gravando agora"; o fechado entra
         // na lista pela varredura assim que renomeia/publica.
         if (part != null && part.getName().equals(session.currentFile)) {
@@ -3885,6 +4004,50 @@ public class CamRecorder {
                 + (wallMs / 1000) + "s anomaliasPts="
                 + (muxer == null ? 0 : muxer.ptsAnomalies)
                 + (stopError == null ? " fechamento=ok" : " fechamento=ERRO " + stopError));
+        // Log de sincronia A/V do segmento (1 linha/segmento):
+        // offsetInicial = 1o PTS audio - 1o PTS video (+ audio
+        // comeca depois do video); amostrasAudio real/esperado
+        // (esperado = duracao do escritor x rate/1024);
+        // driftFim = ultimo PTS audio - ultimo PTS video
+        // (perto de 0 = sincronizado no fim; os dois quadros
+        // finais duram ~64-66ms, entao nao somar duracao);
+        // silencioRTP = amostras preenchidas por gap RTP
+        // confirmado neste segmento; descartados = antes da
+        // janela + estouro da fila; antiDrift = correcoes da
+        // timeline de amostras neste segmento.
+        if (muxer != null && muxer.hasAudio()) {
+            long expected = muxer.durationUs * muxer.audioRate()
+                    / 1024000000L;
+            log(session, "Audio segmento " + part.getName()
+                    + ": offsetInicial="
+                    + (muxer.firstAudioPtsUs < 0
+                            || muxer.firstVideoPtsUs < 0 ? "semAudio"
+                            : ((muxer.firstAudioPtsUs
+                                    - muxer.firstVideoPtsUs) / 1000)
+                                    + "ms")
+                    + " amostrasAudio=" + muxer.audioSamples + "/"
+                    + expected
+                    + " driftFim="
+                    + (muxer.lastAudioPtsUs < 0
+                            || muxer.lastVideoPtsUs < 0 ? "semAudio"
+                            : ((muxer.lastAudioPtsUs
+                                    - muxer.lastVideoPtsUs) / 1000)
+                                    + "ms")
+                    + " silencioRTP=" + silenceSamples + " amostras ("
+                    + (muxer.audioRate() > 0
+                            ? silenceSamples * 1000 / muxer.audioRate()
+                            : 0) + "ms)"
+                    + " descartados="
+                    + (audioDroppedBefore + audioDroppedCap)
+                    + " (antesJanela=" + audioDroppedBefore
+                    + " filaCheia=" + audioDroppedCap + ")"
+                    + " anomaliasAudio=" + muxer.audioPtsAnomalies
+                    + " antiDrift=" + driftCorrections);
+        } else if (muxer != null) {
+            log(session, "Audio segmento " + part.getName()
+                    + ": sem trilha de audio descartados="
+                    + (audioDroppedBefore + audioDroppedCap));
+        }
         if (samples <= 0 || len < 1024) {
             log(session, "Segmento descartado (sem conteudo): " + part.getName()
                     + " amostras=" + samples + " bytes=" + len

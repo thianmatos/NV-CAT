@@ -3,6 +3,7 @@ package com.christian.nvcat.viewer;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioManager;
+import android.media.AudioTimestamp;
 import android.media.AudioTrack;
 import android.media.MediaCodec;
 import android.media.MediaExtractor;
@@ -45,6 +46,50 @@ public class SegmentPlayer {
     private volatile float speed = 1f;
     private volatile long durationUs = 0;
     private volatile long positionUs = 0;
+    // Relogio continuo do pacing (basePts + elapsed*speed),
+    // publicado pelo Pacing a cada ancora/rebase. E a posicao
+    // que o audio segue: positionUs so muda no quadro exibido
+    // (degrau de ~66ms a 15fps) e antes era publicado ANTES do
+    // sleep de ritmo e do render, entao o audio via um PTS ate
+    // ~200ms no futuro (esperaMax dos logs) e, com o gate de
+    // +80ms, alimentava amostras ate ~280ms cedo demais; o
+    // buffer de 0.5s do AudioTrack + latencia de hardware
+    // empurravam para atrasado em outros momentos. Sem
+    // compensacao, o offset variava dos dois lados.
+    // clockBasePtsUs=-1 = sem relogio (pausa/busca/pre-roll/
+    // troca de velocidade): audio fica mudo ate o proximo
+    // quadro exibido ancorar de novo.
+    private volatile long clockBasePtsUs = -1;
+    private volatile long clockBaseWallNs = 0;
+    private final Object clockLock = new Object();
+
+    private long clockPositionUs() {
+        synchronized (clockLock) {
+            if (clockBasePtsUs < 0) return positionUs;
+            long elapsedUs =
+                    (System.nanoTime() - clockBaseWallNs) / 1000;
+            long pos = clockBasePtsUs + (long) (elapsedUs * speed);
+            // Decoder travado/borda ao vivo: o relogio nao corre
+            // alem do ultimo quadro exibido +500ms; sem isso o
+            // audio avancava sozinho sobre a imagem congelada.
+            // (500ms > maior delta normal entre quadros, entao
+            // nao segura o audio em reproducao saudavel.)
+            long cap = positionUs + 500000;
+            return pos > cap ? cap : pos;
+        }
+    }
+
+    private boolean clockValid() {
+        synchronized (clockLock) { return clockBasePtsUs >= 0; }
+    }
+
+    // {basePtsUs, baseWallNs} atomico, ou null sem relogio.
+    private long[] clockSnapshot() {
+        synchronized (clockLock) {
+            if (clockBasePtsUs < 0) return null;
+            return new long[] {clockBasePtsUs, clockBaseWallNs};
+        }
+    }
     private volatile boolean firstFrameShown = false;
     private volatile long seekToUs = -1;
     // v0.27: segmento ainda gravando (.part fMP4): ao alcancar o
@@ -87,7 +132,16 @@ public class SegmentPlayer {
     public void resume() { paused = false; }
     public boolean isPlaying() { return playing && !paused; }
     public boolean isPaused() { return paused; }
-    public void setSpeed(float s) { speed = Math.max(0.1f, s); }
+    public void setSpeed(float s) {
+        float ns = Math.max(0.1f, s);
+        if (ns == speed) return;
+        speed = ns;
+        // O relogio antigo foi ancorado na velocidade anterior;
+        // sem invalidar, clockPositionUs saltava (elapsed inteiro
+        // reescalado) e o audio reposicionava errado ao voltar
+        // para 1x. O proximo quadro reancora (Pacing.onFrame).
+        synchronized (clockLock) { clockBasePtsUs = -1; }
+    }
     public long durationMs() { return durationUs / 1000; }
     public long positionMs() { return positionUs / 1000; }
     public void seekToMs(long ms) { seekToUs = Math.max(0, ms * 1000); }
@@ -133,6 +187,41 @@ public class SegmentPlayer {
                 int audioWriteErrors = 0;
                 int audioMutes = 0;
                 boolean audioMuted = false;
+                // Sincronia A/V: latencia estimada escrita->audivel
+                // (mixer+hardware), medida via AudioTrack
+                // .getTimestamp e usada (a) para pular o audio
+                // adiante ao (re)comecar uma epoca -- a amostra
+                // de PTS P comeca a ser escrita quando o relogio
+                // do video esta em P-latencia, para soar em P --
+                // e (b) como lead de alimentacao (+40ms de margem
+                // anti-underrun). Comeca em 100ms (tipico) e
+                // converge pela medicao; sem medicao valida fica
+                // no ultimo valor (fallback seguro, sem correcao).
+                long latencyEstUs = 100000;
+                // Epoca = trecho continuo escrito apos um flush.
+                // Mapeia frame do AudioTrack -> PTS para medir o
+                // offset: epochHeadBase e o playbackHead na
+                // primeira escrita da epoca (capturado pos-flush,
+                // vale resete o contador ou nao), epochBasePtsUs
+                // o PTS dessa primeira amostra de PCM.
+                long epochBasePtsUs = -1;
+                long epochHeadBase = -1;
+                long epochFramesWritten = 0;
+                long epochLatencyUsedUs = latencyEstUs;
+                boolean epochValid = true;
+                long lastFedPtsUs = -1;
+                AudioTimestamp audioTs = new AudioTimestamp();
+                long lastMeasureMs = 0;
+                int syncMeasures = 0;
+                int syncInvalid = 0;
+                int syncCorrections = 0;
+                long syncOffsetSumUs = 0;
+                long syncOffsetMinUs = Long.MAX_VALUE;
+                long syncOffsetMaxUs = Long.MIN_VALUE;
+                long syncLastOffsetUs = 0;
+                long syncLastQueuedMs = -1;
+                int lateStreak = 0;
+                int earlyStreak = 0;
                 try {
                     DiagLog.log("Playback audio: AAC " + rate + "Hz x"
                             + channels + " amostras=" + samples.size());
@@ -167,27 +256,44 @@ public class SegmentPlayer {
                     int idx = 0;
                     long lastPos = -1;
                     while (!stopFlag) {
-                        long pos = positionUs;
+                        long pos = clockPositionUs();
+                        long leadUs = Math.max(40000, Math.min(300000,
+                                latencyEstUs + 40000));
                         // Busca detectada: posicao saltou para tras ou
                         // muito alem da amostra atual.
                         if (lastPos >= 0 && (pos < lastPos - 500000 || pos > lastPos + 500000
                                 || (idx < samples.size()
                                         && samples.get(idx).ptsUs > pos + 3000000))) {
+                            // Amostra mais perto de pos+latencia:
+                            // ela so fica audivel ~latencia depois
+                            // de escrita, ou seja, em sincronia.
+                            long target = pos + latencyEstUs;
                             idx = 0;
-                            while (idx < samples.size()
-                                    && samples.get(idx).ptsUs < pos) idx++;
+                            while (idx + 1 < samples.size()
+                                    && Math.abs(samples.get(idx + 1).ptsUs - target)
+                                            <= Math.abs(samples.get(idx).ptsUs - target))
+                                idx++;
+                            epochBasePtsUs = -1;
+                            epochFramesWritten = 0;
+                            epochValid = true;
+                            epochLatencyUsedUs = latencyEstUs;
+                            lateStreak = 0;
+                            earlyStreak = 0;
                             try { dec.flush(); } catch (Exception ignored) {}
                             try {
                                 track.pause(); track.flush();
                                 // Se esta mudo (pausa/velocidade/
-                                // busca), quem retoma e o bloco de
-                                // desmute abaixo; nao dar play aqui.
-                                if (!paused && speed == 1f && seekToUs < 0)
+                                // busca/pre-roll), quem retoma e o
+                                // bloco de desmute abaixo; nao dar
+                                // play aqui.
+                                if (!paused && speed == 1f && seekToUs < 0
+                                        && clockValid())
                                     track.play();
                             } catch (Exception ignored) {}
                         }
                         lastPos = pos;
-                        if (paused || speed != 1f || seekToUs >= 0 || !firstFrameShown) {
+                        if (paused || speed != 1f || seekToUs >= 0
+                                || !firstFrameShown || !clockValid()) {
                             // Pause+flush de verdade: sem isso o
                             // buffer do AudioTrack continuava
                             // tocando apos pausar e voltava fora
@@ -208,9 +314,18 @@ public class SegmentPlayer {
                             // video (nao toca audio velho em
                             // velocidade para "alcancar").
                             audioMuted = false;
+                            long target = pos + latencyEstUs;
                             idx = 0;
-                            while (idx < samples.size()
-                                    && samples.get(idx).ptsUs < pos) idx++;
+                            while (idx + 1 < samples.size()
+                                    && Math.abs(samples.get(idx + 1).ptsUs - target)
+                                            <= Math.abs(samples.get(idx).ptsUs - target))
+                                idx++;
+                            epochBasePtsUs = -1;
+                            epochFramesWritten = 0;
+                            epochValid = true;
+                            epochLatencyUsedUs = latencyEstUs;
+                            lateStreak = 0;
+                            earlyStreak = 0;
                             try { dec.flush(); } catch (Exception ignored) {}
                             try {
                                 track.pause(); track.flush(); track.play();
@@ -218,7 +333,7 @@ public class SegmentPlayer {
                         }
                         boolean fed = false;
                         if (idx < samples.size()
-                                && samples.get(idx).ptsUs <= pos + 80000) {
+                                && samples.get(idx).ptsUs <= pos + leadUs) {
                             Fmp4.Sample sm = samples.get(idx);
                             int inIdx = dec.dequeueInputBuffer(5000);
                             if (inIdx >= 0) {
@@ -229,6 +344,7 @@ public class SegmentPlayer {
                                 dec.queueInputBuffer(inIdx, 0,
                                         Math.min(sm.size, buf.capacity()),
                                         sm.ptsUs, 0);
+                                lastFedPtsUs = sm.ptsUs;
                                 idx++;
                                 fed = true;
                             }
@@ -249,6 +365,24 @@ public class SegmentPlayer {
                                     // so parte: o resto e descartado
                                     // (nao bloqueia a sincronia), mas
                                     // agora e contado e logado.
+                                    if (epochBasePtsUs < 0) {
+                                        // Primeira escrita da epoca:
+                                        // ancora frame->PTS. PTS do
+                                        // decoder conferido contra o
+                                        // relogio; fora de +-2s usa a
+                                        // ultima amostra alimentada.
+                                        epochHeadBase =
+                                                track.getPlaybackHeadPosition()
+                                                        & 0xffffffffL;
+                                        long p = info.presentationTimeUs;
+                                        epochBasePtsUs =
+                                                (p >= pos - 2000000
+                                                        && p <= pos + 2000000)
+                                                ? p
+                                                : (lastFedPtsUs >= 0
+                                                        ? lastFedPtsUs : pos);
+                                        epochFramesWritten = 0;
+                                    }
                                     int written = 0;
                                     while (written < pcm.length) {
                                         int w = track.write(pcm, written,
@@ -257,14 +391,22 @@ public class SegmentPlayer {
                                         if (w <= 0) { written = w; break; }
                                         written += w;
                                     }
+                                    if (written > 0)
+                                        epochFramesWritten += written
+                                                / (2 * channels);
                                     if (written < 0) {
                                         audioWriteErrors++;
                                         audioDiscardEvents++;
                                         audioDiscardedBytes += pcm.length;
+                                        // PCM perdido quebra o mapa
+                                        // frame->PTS: sem medicao
+                                        // nesta epoca.
+                                        epochValid = false;
                                     } else if (written < pcm.length) {
                                         audioDiscardEvents++;
                                         audioDiscardedBytes +=
                                                 pcm.length - written;
+                                        epochValid = false;
                                     }
                                 } else {
                                     audioDiscardEvents++;
@@ -272,6 +414,180 @@ public class SegmentPlayer {
                                 }
                             }
                             dec.releaseOutputBuffer(oidx, false);
+                        }
+                        // Medicao do offset A/V ~1x/s: o timestamp
+                        // diz em que instante de parede o frame F
+                        // fica audivel; o relogio do video diz em
+                        // que instante o PTS desse frame deveria
+                        // soar. offset>0 = audio atrasado.
+                        long nowMs = System.currentTimeMillis();
+                        if (!audioMuted && epochValid && epochBasePtsUs >= 0
+                                && epochFramesWritten > rate / 2
+                                && nowMs - lastMeasureMs >= 1000) {
+                            lastMeasureMs = nowMs;
+                            boolean ok = false;
+                            long offsetUs = 0;
+                            long ptsAtFrame = -1;
+                            try {
+                                long head = track.getPlaybackHeadPosition()
+                                        & 0xffffffffL;
+                                long headDelta =
+                                        (head - epochHeadBase) & 0xffffffffL;
+                                boolean headOk =
+                                        headDelta <= epochFramesWritten + rate;
+                                if (headOk)
+                                    syncLastQueuedMs =
+                                            (epochFramesWritten - headDelta)
+                                                    * 1000 / rate;
+                                if (track.getTimestamp(audioTs)) {
+                                    long frameDelta = audioTs.framePosition
+                                            - epochHeadBase;
+                                    long[] snap = clockSnapshot();
+                                    // Validacao dura: contador fora da
+                                    // epoca (flush/OEM que reseta so
+                                    // um dos contadores), timestamp
+                                    // velho/futuro demais ou offset
+                                    // absurdo = medicao descartada,
+                                    // latencia fica como esta.
+                                    if (snap != null && headOk
+                                            && frameDelta >= 0
+                                            && frameDelta <= epochFramesWritten
+                                            // Frame "apresentado" nao pode
+                                            // estar >100ms a frente do
+                                            // playbackHead nem >1s atras
+                                            // dele (OEM que devolve a
+                                            // fronteira escrita como
+                                            // apresentada cai aqui).
+                                            && frameDelta <= headDelta + rate / 10
+                                            && frameDelta >= headDelta - rate
+                                            && Math.abs(audioTs.nanoTime
+                                                    - System.nanoTime())
+                                                    < 1000000000L) {
+                                        ptsAtFrame = epochBasePtsUs
+                                                + frameDelta * 1000000L / rate;
+                                        // Audio so toca em 1x (mudo
+                                        // fora disso): parede do PTS
+                                        // = base + (pts-basePts).
+                                        long wallForPts = snap[1]
+                                                + (ptsAtFrame - snap[0]) * 1000L;
+                                        offsetUs = (audioTs.nanoTime
+                                                - wallForPts) / 1000;
+                                        ok = Math.abs(offsetUs) <= 1000000;
+                                    }
+                                }
+                            } catch (Exception ignored) {}
+                            if (ok) {
+                                syncMeasures++;
+                                syncLastOffsetUs = offsetUs;
+                                syncOffsetSumUs += offsetUs;
+                                if (offsetUs < syncOffsetMinUs)
+                                    syncOffsetMinUs = offsetUs;
+                                if (offsetUs > syncOffsetMaxUs)
+                                    syncOffsetMaxUs = offsetUs;
+                                // Latencia real ~= usada na epoca +
+                                // offset residual; aproxima metade
+                                // do caminho por medicao (sem
+                                // realimentar o proprio ajuste).
+                                long candidate = Math.max(0, Math.min(260000,
+                                        epochLatencyUsedUs + offsetUs));
+                                latencyEstUs += (candidate - latencyEstUs) / 2;
+                                if (syncMeasures % 5 == 1
+                                        || Math.abs(offsetUs) > 150000)
+                                    DiagLog.log("Playback audio sync "
+                                            + file.getName()
+                                            + ": video=" + (pos / 1000)
+                                            + "ms frameAudio="
+                                            + (ptsAtFrame / 1000)
+                                            + "ms offset="
+                                            + (offsetUs >= 0 ? "+" : "")
+                                            + (offsetUs / 1000)
+                                            + "ms (+=audio atrasado)"
+                                            + " latenciaEst="
+                                            + (latencyEstUs / 1000)
+                                            + "ms fila=" + syncLastQueuedMs
+                                            + "ms lead=" + (leadUs / 1000)
+                                            + "ms");
+                                // Correcao so com offset grande e
+                                // sustentado (2 medicoes): aumentar
+                                // o lead nao acelera o que ja esta
+                                // na fila -- audio atrasado exige
+                                // flush+pular para pos+latencia;
+                                // adiantado, pausar a track pelo
+                                // adianto (fila preservada).
+                                if (offsetUs > 150000) {
+                                    lateStreak++;
+                                    earlyStreak = 0;
+                                } else if (offsetUs < -150000) {
+                                    earlyStreak++;
+                                    lateStreak = 0;
+                                } else {
+                                    lateStreak = 0;
+                                    earlyStreak = 0;
+                                }
+                                if (lateStreak >= 2) {
+                                    lateStreak = 0;
+                                    syncCorrections++;
+                                    long target = clockPositionUs()
+                                            + latencyEstUs;
+                                    idx = 0;
+                                    while (idx + 1 < samples.size()
+                                            && Math.abs(samples.get(idx + 1).ptsUs - target)
+                                                    <= Math.abs(samples.get(idx).ptsUs - target))
+                                        idx++;
+                                    epochBasePtsUs = -1;
+                                    epochFramesWritten = 0;
+                                    epochValid = true;
+                                    epochLatencyUsedUs = latencyEstUs;
+                                    try { dec.flush(); }
+                                    catch (Exception ignored) {}
+                                    try {
+                                        track.pause(); track.flush();
+                                        track.play();
+                                    } catch (Exception ignored) {}
+                                    DiagLog.log("Playback audio sync "
+                                            + "correcao (atrasado "
+                                            + (offsetUs / 1000)
+                                            + "ms): flush e pulo para "
+                                            + (target / 1000) + "ms");
+                                } else if (earlyStreak >= 2) {
+                                    earlyStreak = 0;
+                                    syncCorrections++;
+                                    long delayMs = Math.min(400,
+                                            -offsetUs / 1000);
+                                    // A pausa artificial nao e
+                                    // latencia de hardware: desconta
+                                    // da epoca para a estimativa da
+                                    // proxima nao herdar o atraso.
+                                    epochLatencyUsedUs -= delayMs * 1000;
+                                    try { track.pause(); }
+                                    catch (Exception ignored) {}
+                                    sleepQuiet(delayMs);
+                                    if (!paused && speed == 1f
+                                            && seekToUs < 0 && clockValid()) {
+                                        try { track.play(); }
+                                        catch (Exception ignored) {}
+                                    } else {
+                                        audioMuted = true;
+                                        audioMutes++;
+                                    }
+                                    DiagLog.log("Playback audio sync "
+                                            + "correcao (adiantado "
+                                            + (-offsetUs / 1000)
+                                            + "ms): track pausada "
+                                            + delayMs + "ms");
+                                }
+                            } else {
+                                syncInvalid++;
+                                lateStreak = 0;
+                                earlyStreak = 0;
+                                if (syncInvalid == 1 || syncInvalid % 10 == 0)
+                                    DiagLog.log("Playback audio sync sem "
+                                            + "medicao valida (x"
+                                            + syncInvalid + ", fila="
+                                            + syncLastQueuedMs
+                                            + "ms): mantendo latenciaEst="
+                                            + (latencyEstUs / 1000) + "ms");
+                            }
                         }
                         if (!fed && !drained) sleepQuiet(15);
                         if (idx >= samples.size() && !playing
@@ -282,12 +598,31 @@ public class SegmentPlayer {
                     DiagLog.log("Playback audio falhou (video continua): " + e);
                 } finally {
                     if (audioDiscardedBytes > 0 || audioWriteErrors > 0
-                            || audioMutes > 0)
+                            || audioMutes > 0 || syncMeasures > 0
+                            || syncInvalid > 0)
                         DiagLog.log("Playback audio fim " + file.getName()
                                 + ": descartados=" + audioDiscardedBytes
                                 + "B em " + audioDiscardEvents
                                 + " writes, errosWrite=" + audioWriteErrors
-                                + ", pausas/flush=" + audioMutes);
+                                + ", pausas/flush=" + audioMutes
+                                + ", sync medicoes=" + syncMeasures
+                                + " invalidas=" + syncInvalid
+                                + " correcoes=" + syncCorrections
+                                + (syncMeasures > 0
+                                        ? " offsetMedio="
+                                                + (syncOffsetSumUs
+                                                        / syncMeasures / 1000)
+                                                + "ms offsetMin="
+                                                + (syncOffsetMinUs / 1000)
+                                                + "ms offsetMax="
+                                                + (syncOffsetMaxUs / 1000)
+                                                + "ms ultimo="
+                                                + (syncLastOffsetUs / 1000)
+                                                + "ms"
+                                        : "")
+                                + " latenciaEstFinal="
+                                + (latencyEstUs / 1000)
+                                + "ms filaFinal=" + syncLastQueuedMs + "ms");
                     try { if (track != null) { track.stop(); track.release(); } }
                     catch (Exception ignored) {}
                     try { if (dec != null) { dec.stop(); dec.release(); } }
@@ -512,9 +847,14 @@ public class SegmentPlayer {
                     if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
                         outputDone = true;
                     } else {
-                        positionUs = info.presentationTimeUs; firstFrameShown = true;
-                        // ritmo com rebase anti-rajada (ver Pacing)
+                        // ritmo com rebase anti-rajada (ver Pacing);
+                        // positionUs so apos o sleep, colado no
+                        // render -- antes o audio via este PTS ate
+                        // ~200ms antes de a imagem aparecer.
                         pacing.onFrame(info.presentationTimeUs);
+                        if (seekToUs < 0)
+                            positionUs = info.presentationTimeUs;
+                        firstFrameShown = true;
                     }
                     codec.releaseOutputBuffer(outIdx, true);
                 }
@@ -1104,11 +1444,15 @@ public class SegmentPlayer {
                                     + totalFed + " alimentados, "
                                     + totalDecoded + " decodificados)");
                         }
-                        positionUs = outInfo.presentationTimeUs; firstFrameShown = true;
                         // ritmo com rebase anti-rajada (ver Pacing);
                         // pre-roll/legado nao passa aqui (release
                         // sem exibir acima), so quadro exibido.
+                        // positionUs so apos o sleep, colado no
+                        // render (ver caminho extractor).
                         pacing.onFrame(outInfo.presentationTimeUs);
+                        if (seekToUs < 0)
+                            positionUs = outInfo.presentationTimeUs;
+                        firstFrameShown = true;
                     }
                     codec.releaseOutputBuffer(outIdx, true);
                 }
@@ -1150,13 +1494,32 @@ public class SegmentPlayer {
         long firstPtsUs = -1;
         long lastPtsUs = -1;
         private long prevPtsUs = -1;
+        private float lastSpeed = 1f;
         int ptsBackwards = 0;
         int ptsBigGaps = 0;
         long maxPtsDeltaMs = 0;
 
         // Pausa/busca: so reancora no proximo quadro; as
-        // estatisticas do segmento inteiro sao mantidas.
-        void reset() { basePts = -1; }
+        // estatisticas do segmento inteiro sao mantidas. O
+        // relogio do audio invalida junto (mudo ate reancorar).
+        void reset() {
+            basePts = -1;
+            synchronized (clockLock) { clockBasePtsUs = -1; }
+        }
+
+        // Ancora (primeiro quadro/rebase/velocidade): este quadro
+        // e exibido logo em seguida, sem sleep, entao o relogio
+        // do audio e positionUs nascem nele.
+        private void anchor(long ptsUs) {
+            basePts = ptsUs;
+            baseWallNs = System.nanoTime();
+            lastSpeed = speed;
+            positionUs = ptsUs;
+            synchronized (clockLock) {
+                clockBaseWallNs = baseWallNs;
+                clockBasePtsUs = ptsUs;
+            }
+        }
 
         void onFrame(long ptsUs) {
             frames++;
@@ -1171,9 +1534,12 @@ public class SegmentPlayer {
                 }
             }
             prevPtsUs = ptsUs;
-            if (basePts < 0) {
-                basePts = ptsUs;
-                baseWallNs = System.nanoTime();
+            if (basePts < 0 || speed != lastSpeed) {
+                // Velocidade mudou: reancora aqui. Sem isso o
+                // waitMs reescalava o trecho inteiro ja tocado
+                // (sleep gigante ao voltar para 1x, ou rajada
+                // rebaseada) e o relogio do audio saltava junto.
+                anchor(ptsUs);
                 return;
             }
             long wait = waitMs(ptsUs);
@@ -1182,8 +1548,7 @@ public class SegmentPlayer {
                 // tentar alcancar o relogio em rajada.
                 rebases++;
                 if (-wait > maxLateMs) maxLateMs = -wait;
-                basePts = ptsUs;
-                baseWallNs = System.nanoTime();
+                anchor(ptsUs);
                 return;
             }
             if (wait < 0 && -wait > maxLateMs) maxLateMs = -wait;
@@ -1192,7 +1557,7 @@ public class SegmentPlayer {
                 sleepQuiet(Math.min(wait, 30));
                 wait = waitMs(ptsUs);
             }
-            if (paused || seekToUs >= 0) basePts = -1;
+            if (paused || seekToUs >= 0) reset();
         }
 
         private long waitMs(long ptsUs) {

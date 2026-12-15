@@ -38,6 +38,19 @@ public class Fmp4 {
         private byte[] pendingData;
         private long pendingPts;
         private boolean pendingKey;
+        // Audio pendente (1 quadro): a duracao dele no trun e o
+        // que falta ate o PTS do proximo, igual ao video. Antes
+        // era fixa (1024/rate): buraco de audio dentro do
+        // fragmento sumia e o resto do fragmento tocava adiantado.
+        private byte[] pendingAudioData;
+        private long pendingAudioPts;
+        // Estatisticas p/ log de sincronia no fechamento do
+        // segmento (PTS ATRIBUIDOS, os que vao p/ o arquivo).
+        public long firstVideoPtsUs = -1;
+        public long lastVideoPtsUs = -1;
+        public long firstAudioPtsUs = -1;
+        public long lastAudioPtsUs = -1;
+        public int audioPtsAnomalies = 0;
         private long fragStartPts = -1;
         private long fragDurUs = 0;
         // v0.31/v0.33: o timestamp RTP das cameras congelou
@@ -74,27 +87,48 @@ public class Fmp4 {
         // RTP da camera, que congelou (dur=1s) e depois saltou
         // (dur=217s/101 fragmentos num minuto de parede, porque a
         // duracao nominal "aprendida" de um salto era repetida).
-        // A duracao de cada amostra e o que falta para a linha do
-        // tempo alcancar o relogio de parede, limitada a
-        // [20ms, 200ms]: rajada comprime, buraco acelera ate
-        // alcancar, e a duracao total fica colada no tempo real
-        // (~31 fragmentos por minuto a 15fps).
+        // Correcao de sincronia A/V (pos-v1.40): a duracao de cada
+        // amostra e EXATAMENTE o que falta ate o PTS de parede da
+        // proxima -- o trun so guarda duracoes e o PTS no arquivo e
+        // tfdt + duracoes acumuladas, entao qualquer clamp aqui
+        // vira drift da linha do tempo do video contra a parede
+        // (e contra o audio, que sempre foi parede). O clamp
+        // antigo [20ms,200ms] fazia: rajada pos-stall esticar o
+        // video (audio adiantado) e buraco >200ms comprimir o
+        // video (audio atrasado), com recuperacao lenta a cada
+        // quadro. Agora: rajada comprime ate 1ms/quadro (minimo
+        // p/ PTS estritamente crescente), buraco vira duracao
+        // longa do quadro anterior (imagem congela, audio segue,
+        // igual a parede). Teto de 30s e so sanidade contra
+        // ptsUs absurdo de outro chamador; anomalia continua
+        // contada nos limiares antigos p/ o log nao mudar de
+        // significado. Reparo/clipe/conversor passam PTS nominal
+        // ou de encoder: duracao exata preserva o que eles ja
+        // calculavam (antes o clamp so distorcia fora de
+        // [20ms,200ms]).
         private long timelineEndUs = 0;
         public void writeSample(byte[] annexB, long ptsUs, boolean key)
                 throws IOException {
             byte[] lp = lengthPrefixed(annexB);
             if (lp.length == 0) return;
             if (pendingData != null) {
-                long ideal = ptsUs - timelineEndUs;
-                long dur = Math.max(20000L, Math.min(200000L, ideal));
+                long ideal = ptsUs - pendingPts;
+                long dur = Math.max(1000L,
+                        Math.min(30000000L, ideal));
                 if (ideal < 33333L || ideal > 100000L) ptsAnomalies++;
                 addToFragment(pendingData, pendingPts, dur, pendingKey);
-                timelineEndUs += dur;
+                timelineEndUs = pendingPts + dur;
                 durationUs = timelineEndUs;
                 pendingPts = timelineEndUs;
             } else {
-                pendingPts = timelineEndUs;
+                // Primeiro quadro: PTS de parede como veio (~0 no
+                // gravador), nunca forcado a 0 -- e a referencia
+                // do offset inicial audio-video no log.
+                pendingPts = Math.max(0, ptsUs);
+                timelineEndUs = pendingPts;
+                firstVideoPtsUs = pendingPts;
             }
+            lastVideoPtsUs = pendingPts;
             pendingData = lp;
             pendingKey = key;
             samples++;
@@ -103,15 +137,40 @@ public class Fmp4 {
         }
 
         // Amostra AAC crua (sem ADTS) com PTS na linha do tempo do
-        // segmento (relogio de parede, igual ao video).
+        // segmento (relogio de parede, igual ao video). Mesma
+        // regra do video: segura 1 quadro e a duracao dele e o
+        // que falta ate o PTS do proximo (minimo 1ms p/ PTS
+        // crescente quando varios quadros chegam com o mesmo
+        // relogio; buraco vira duracao longa = silencio no lugar
+        // certo, em vez de empacotar o resto do fragmento
+        // adiantado). PTS para tras (correcao anti-drift do
+        // AudioPipe) e absorvido pelo minimo e se corrige no
+        // quadro seguinte, sem deslocar o resto do segmento.
         public void writeAudioSample(byte[] aac, long ptsUs) {
             if (audioRate <= 0 || aac == null || aac.length == 0) return;
-            long dur = 1024L * 1000000L / audioRate;
-            fragAudioData.add(aac);
-            fragAudioMeta.add(new long[]{Math.max(0, ptsUs), dur, 1});
+            long nominal = 1024L * 1000000L / audioRate;
+            if (pendingAudioData != null) {
+                long ideal = ptsUs - pendingAudioPts;
+                long dur = Math.max(1000L,
+                        Math.min(30000000L, ideal));
+                if (Math.abs(ideal - nominal) > nominal / 2)
+                    audioPtsAnomalies++;
+                fragAudioData.add(pendingAudioData);
+                fragAudioMeta.add(new long[]{pendingAudioPts, dur, 1});
+                pendingAudioPts = pendingAudioPts + dur;
+            } else {
+                pendingAudioPts = Math.max(0, ptsUs);
+                firstAudioPtsUs = pendingAudioPts;
+            }
+            lastAudioPtsUs = pendingAudioPts;
+            pendingAudioData = aac;
             audioSamples++;
         }
         public boolean hasAudio() { return audioRate > 0; }
+        public int audioRate() { return audioRate; }
+        public long audioFrameDurUs() {
+            return audioRate > 0 ? 1024L * 1000000L / audioRate : 0;
+        }
 
         private void addToFragment(byte[] data, long pts, long dur, boolean key) {
             if (fragData.isEmpty()) { fragStartPts = pts; fragDurUs = 0; }
@@ -215,9 +274,15 @@ public class Fmp4 {
         public void close() throws IOException {
             if (pendingData != null) {
                 addToFragment(pendingData, pendingPts, 66666L, pendingKey);
-                timelineEndUs += 66666L;
+                timelineEndUs = pendingPts + 66666L;
                 durationUs = timelineEndUs;
                 pendingData = null;
+            }
+            if (pendingAudioData != null) {
+                fragAudioData.add(pendingAudioData);
+                fragAudioMeta.add(new long[]{pendingAudioPts,
+                        audioFrameDurUs(), 1});
+                pendingAudioData = null;
             }
             flushFragment();
             out.flush();
