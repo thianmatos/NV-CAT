@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build NV-CAT Viewer v0.10: pacote proprio, instala
+# Build NV-CAT Viewer v0.12: pacote proprio, instala
 # ao lado do NV-CAT. Mesma assinatura (servidor-tablet.keystore).
 export LANG=C.UTF-8 LC_ALL=C.UTF-8
 set -e
@@ -7,9 +7,9 @@ export JAVA_HOME="$HOME/workspace/android-build/tools/jdk-17.0.21.1+2"
 export PATH="$JAVA_HOME/bin:$PATH"
 BT="$HOME/workspace/android-build/sdk-manual/build-tools/android-14"
 AJAR="$HOME/workspace/android-build/sdk-manual/platforms/android-34/android.jar"
-APP="$(cd "$(dirname "$0")" && pwd)"
+APP="$HOME/workspace/android-build/nv-cat-viewer"
 OUT="$APP/build"
-APK="$HOME/workspace/your_files/NV-CAT Viewer v0.10.apk"
+APK="$HOME/workspace/your_files/NV-CAT Viewer v0.12.apk"
 grep -E 'package=|versionCode|versionName|label=' "$APP/AndroidManifest.xml"
 rm -rf "$OUT"; mkdir -p "$OUT/classes" "$OUT/dex" "$OUT/gen"
 "$BT/aapt2" compile --dir "$APP/res" -o "$OUT/res.zip"

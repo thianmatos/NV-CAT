@@ -1,0 +1,349 @@
+package com.christian.nvcat.viewer;
+
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.UriPermission;
+import android.database.Cursor;
+import android.net.Uri;
+import android.provider.DocumentsContract;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+// Plano B3 do convite de familia (15/12/2026): o escopo
+// drive.file esconde do convidado a pasta compartilhada por
+// outra conta. Saida sem escopo restrito: o convidado escolhe
+// UMA vez, no seletor do Android (ACTION_OPEN_DOCUMENT_TREE),
+// a pasta NV-CAT compartilhada no provedor do Google Drive.
+// A permissao de leitura da arvore e persistente
+// (takePersistableUriPermission) e vale para toda a subarvore:
+// cada "Atualizar gravacoes" revarre a arvore, entao segmentos
+// novos que o gravador subir aparecem sem reselecionar a pasta
+// (sujeito ao provedor do Drive refletir os arquivos novos).
+//
+// Estrutura no Drive do dono:
+//   NV-CAT/index.json, presence.json
+//   NV-CAT/canalNN_nome/AAAA-MM-DD/AAAA-MM-DD_HH-mm-ss.mp4
+// Lemos index.json (canais/duracoes) e varremos os .mp4; o
+// segmento e tocado copiando o stream SAF para o cache (o
+// player precisa de arquivo local p/ seek/reparo).
+public class ViewerSaf {
+
+    private static final String PREF_TREE = "saf_tree_uri";
+    private static final Pattern CANAL_PAT =
+            Pattern.compile("canal0*(\\d+)");
+    private static final int MAX_ENTRADAS = 30000;
+    private static final int MAX_PROFUNDIDADE = 6;
+    static int ultimasEntradas, ultimosArquivos;
+
+    private static SharedPreferences prefs(Context ctx) {
+        return ctx.getSharedPreferences("nvcat_viewer",
+                Context.MODE_PRIVATE);
+    }
+
+    public static Uri pastaSalva(Context ctx) {
+        String s = prefs(ctx).getString(PREF_TREE, "");
+        if (s.isEmpty()) return null;
+        Uri uri = Uri.parse(s);
+        // Permissao ainda vale? (revogada/desinstalou Drive etc.)
+        for (UriPermission p : ctx.getContentResolver()
+                .getPersistedUriPermissions())
+            if (p.getUri().equals(uri) && p.isReadPermission())
+                return uri;
+        return null;
+    }
+
+    public static boolean temPasta(Context ctx) {
+        return pastaSalva(ctx) != null;
+    }
+
+    public static void guardarPasta(Context ctx, Uri treeUri) {
+        ctx.getContentResolver().takePersistableUriPermission(
+                treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        prefs(ctx).edit().putString(PREF_TREE, treeUri.toString())
+                .apply();
+        DiagLog.log("Viewer SAF pasta da familia guardada: "
+                + treeUri.getAuthority());
+    }
+
+    public static void esquecerPasta(Context ctx) {
+        Uri uri = pastaSalva(ctx);
+        if (uri != null) {
+            try {
+                ctx.getContentResolver()
+                        .releasePersistableUriPermission(uri,
+                                Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            } catch (Exception ignored) {}
+        }
+        prefs(ctx).edit().remove(PREF_TREE).apply();
+    }
+
+    private static class Entrada {
+        String docId, nome, mime;
+        long tamanho;
+        int canal; // canal herdado da pasta ancestral, 0 = nenhum
+    }
+
+    // Varre a arvore inteira (BFS). Retorna entradas de arquivo;
+    // pastas so sao seguidas. Erros de uma subpasta nao derrubam
+    // a varredura toda.
+    private static List<Entrada> varrer(Context ctx, Uri tree)
+            throws Exception {
+        List<Entrada> arquivos = new ArrayList<Entrada>();
+        String raizId = DocumentsContract.getTreeDocumentId(tree);
+        ArrayDeque<Object[]> fila = new ArrayDeque<Object[]>();
+        fila.add(new Object[]{raizId, 0, 0});
+        String[] cols = new String[]{
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE,
+                DocumentsContract.Document.COLUMN_SIZE};
+        int total = 0;
+        while (!fila.isEmpty() && total < MAX_ENTRADAS) {
+            Object[] atual = fila.poll();
+            String paiId = (String) atual[0];
+            int profundidade = (Integer) atual[1];
+            int canalPai = (Integer) atual[2];
+            Uri filhos = DocumentsContract
+                    .buildChildDocumentsUriUsingTree(tree, paiId);
+            Cursor c = null;
+            try {
+                c = ctx.getContentResolver()
+                        .query(filhos, cols, null, null, null);
+                if (c == null) continue;
+                while (c.moveToNext() && total < MAX_ENTRADAS) {
+                    total++;
+                    Entrada e = new Entrada();
+                    e.docId = c.getString(0);
+                    e.nome = c.getString(1) == null
+                            ? "" : c.getString(1);
+                    e.mime = c.getString(2) == null
+                            ? "" : c.getString(2);
+                    e.tamanho = c.isNull(3) ? 0 : c.getLong(3);
+                    e.canal = canalPai;
+                    // Provedor do Drive pode expor pasta com
+                    // mime vnd.google-apps.folder em vez de
+                    // MIME_TYPE_DIR: sem isto a varredura parava
+                    // na raiz (index/presence sim, .mp4 nao) --
+                    // sintoma de campo 15/12 05:35.
+                    boolean pasta = DocumentsContract.Document
+                            .MIME_TYPE_DIR.equals(e.mime)
+                            || e.mime.contains("folder");
+                    if (pasta) {
+                        Matcher m = CANAL_PAT.matcher(e.nome);
+                        int canal = m.find()
+                                ? Integer.parseInt(m.group(1))
+                                : canalPai;
+                        if (profundidade < MAX_PROFUNDIDADE)
+                            fila.add(new Object[]{e.docId,
+                                    profundidade + 1, canal});
+                    } else {
+                        arquivos.add(e);
+                    }
+                }
+            } catch (Exception ex) {
+                DiagLog.log("Viewer SAF varredura parcial: " + ex);
+            } finally {
+                if (c != null) c.close();
+            }
+        }
+        ultimasEntradas = total;
+        ultimosArquivos = arquivos.size();
+        DiagLog.log("Viewer SAF varredura: " + total
+                + " entradas, " + arquivos.size() + " arquivos");
+        return arquivos;
+    }
+
+    private static Uri docUri(Uri tree, String docId) {
+        return DocumentsContract.buildDocumentUriUsingTree(tree, docId);
+    }
+
+    private static String lerTexto(Context ctx, Uri uri)
+            throws Exception {
+        InputStream in = ctx.getContentResolver()
+                .openInputStream(uri);
+        if (in == null) return null;
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        byte[] buf = new byte[65536];
+        int n;
+        while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+        in.close();
+        return new String(bos.toByteArray(), StandardCharsets.UTF_8);
+    }
+
+    public static class Resultado {
+        public ViewerDrive.Indice indice;
+        public ViewerDrive.Presenca presenca;
+        public boolean achouIndex;
+        public int entradas, arquivos, mp4, indexSegmentos;
+    }
+
+    // Le a casa da familia pela pasta escolhida. Null se nao ha
+    // pasta guardada; indice vazio se a pasta nao tem gravacoes.
+    public static Resultado lerCasa(Context ctx) throws Exception {
+        Uri tree = pastaSalva(ctx);
+        if (tree == null) return null;
+        List<Entrada> arquivos = varrer(ctx, tree);
+        Resultado r = new Resultado();
+        r.indice = new ViewerDrive.Indice();
+
+        Entrada indexE = null, presenceE = null;
+        for (Entrada e : arquivos) {
+            if ("index.json".equals(e.nome) && indexE == null)
+                indexE = e;
+            if ("presence.json".equals(e.nome) && presenceE == null)
+                presenceE = e;
+        }
+        ViewerDrive.Indice doIndex = null;
+        if (indexE != null) {
+            try {
+                String txt = lerTexto(ctx, docUri(tree, indexE.docId));
+                if (txt != null) {
+                    doIndex = ViewerDrive.parseIndice(txt);
+                    r.achouIndex = true;
+                }
+            } catch (Exception ex) {
+                DiagLog.log("Viewer SAF index.json: " + ex);
+            }
+        }
+        if (presenceE != null) {
+            try {
+                String txt = lerTexto(ctx,
+                        docUri(tree, presenceE.docId));
+                if (txt != null)
+                    r.presenca = ViewerDrive.parsePresenca(txt);
+            } catch (Exception ex) {
+                DiagLog.log("Viewer SAF presence.json: " + ex);
+            }
+        }
+        if (doIndex != null) {
+            r.indice.fuso = doIndex.fuso;
+            r.indice.canais.addAll(doIndex.canais);
+        }
+        // Duracoes reais do index, casadas por canal+inicio.
+        Map<String, ViewerDrive.Segmento> porChave =
+                new HashMap<String, ViewerDrive.Segmento>();
+        if (doIndex != null)
+            for (ViewerDrive.Segmento s : doIndex.segmentos)
+                porChave.put(s.canal + "@" + (s.inicioMs / 1000), s);
+
+        SimpleDateFormat fmt = new SimpleDateFormat(
+                "yyyy-MM-dd_HH-mm-ss", Locale.US);
+        Pattern tsPat = Pattern.compile(
+                "(\\d{4}-\\d{2}-\\d{2})[_ ](\\d{2})[-:](\\d{2})[-:](\\d{2})");
+        int mp4 = 0;
+        for (Entrada e : arquivos) {
+            if (!e.nome.toLowerCase(Locale.US).endsWith(".mp4"))
+                continue;
+            mp4++;
+            Matcher tm = tsPat.matcher(e.nome);
+            if (!tm.find()) continue;
+            long inicio;
+            try {
+                inicio = fmt.parse(tm.group(1) + "_" + tm.group(2)
+                        + "-" + tm.group(3) + "-" + tm.group(4))
+                        .getTime();
+            } catch (Exception ex) {
+                continue;
+            }
+            ViewerDrive.Segmento s = new ViewerDrive.Segmento();
+            s.canal = e.canal > 0 ? e.canal : 1;
+            s.inicioMs = inicio;
+            s.duracaoMs = 60000;
+            s.fimMs = inicio + 60000;
+            s.bytes = e.tamanho;
+            s.nome = e.nome;
+            s.uriLocal = docUri(tree, e.docId);
+            ViewerDrive.Segmento ref = porChave.get(
+                    s.canal + "@" + (inicio / 1000));
+            if (ref != null) {
+                s.fimMs = ref.fimMs;
+                s.duracaoMs = ref.duracaoMs;
+                s.codec = ref.codec;
+                if (s.bytes <= 0) s.bytes = ref.bytes;
+            }
+            r.indice.segmentos.add(s);
+        }
+        r.entradas = ultimasEntradas;
+        r.arquivos = ultimosArquivos;
+        r.mp4 = mp4;
+        r.indexSegmentos = doIndex == null ? 0
+                : doIndex.segmentos.size();
+        // Se a varredura nao casou .mp4 mas o index lista
+        // segmentos, a timeline usa o index (tocar tenta o
+        // Drive API pelo fileId) em vez de ficar vazia muda.
+        if (r.indice.segmentos.isEmpty() && doIndex != null)
+            r.indice.segmentos.addAll(doIndex.segmentos);
+        Collections.sort(r.indice.segmentos,
+                new Comparator<ViewerDrive.Segmento>() {
+                    @Override public int compare(
+                            ViewerDrive.Segmento a,
+                            ViewerDrive.Segmento b) {
+                        return Long.compare(a.inicioMs, b.inicioMs);
+                    }
+                });
+        DiagLog.log("Viewer SAF casa: index=" + r.achouIndex
+                + " indexSegmentos=" + r.indexSegmentos
+                + " entradas=" + r.entradas + " arquivos="
+                + r.arquivos + " mp4=" + r.mp4
+                + " segmentos=" + r.indice.segmentos.size()
+                + " canais=" + r.indice.canais.size());
+        return r;
+    }
+
+    // Copia o segmento SAF para o cache (reusa se ja copiado).
+    public static File copiarSegmento(Context ctx,
+                                      ViewerDrive.Segmento seg)
+            throws Exception {
+        File dir = new File(ctx.getCacheDir(), "segmentos");
+        if (!dir.exists()) dir.mkdirs();
+        String nome = "canal" + seg.canal + "_" + seg.inicioMs
+                + ".mp4";
+        File out = new File(dir, nome);
+        if (out.isFile() && out.length() > 1024
+                && (seg.bytes <= 0 || out.length() == seg.bytes))
+            return out;
+        InputStream in = ctx.getContentResolver()
+                .openInputStream(seg.uriLocal);
+        if (in == null)
+            throw new Exception("nao consegui abrir o segmento "
+                    + "na pasta da familia");
+        File tmp = new File(dir, nome + ".part");
+        OutputStream os = new FileOutputStream(tmp);
+        byte[] buf = new byte[65536];
+        int n;
+        while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+        os.close();
+        in.close();
+        if (out.exists()) out.delete();
+        tmp.renameTo(out);
+        File[] todos = dir.listFiles();
+        if (todos != null && todos.length > 12) {
+            java.util.Arrays.sort(todos, new Comparator<File>() {
+                @Override public int compare(File a, File b) {
+                    return Long.compare(a.lastModified(),
+                            b.lastModified());
+                }
+            });
+            for (int i = 0; i < todos.length - 12; i++)
+                if (!todos[i].equals(out)) todos[i].delete();
+        }
+        return out;
+    }
+}

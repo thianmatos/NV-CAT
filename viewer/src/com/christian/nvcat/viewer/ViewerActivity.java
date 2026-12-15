@@ -250,7 +250,8 @@ public class ViewerActivity extends Activity {
         buildUi();
         handleIntent(getIntent());
         refreshStatus();
-        if (ViewerDrive.loggedIn(this)) carregarNuvem();
+        if (ViewerSaf.temPasta(this)) carregarFamilia();
+        else if (ViewerDrive.loggedIn(this)) carregarNuvem();
         else carregarLocal();
         // Verificacao silenciosa no maximo 1x/dia (aviso
         // automatico de versao nova, como no original).
@@ -648,6 +649,14 @@ public class ViewerActivity extends Activity {
             @Override public void onClick(View v) { aceitarConvite(); }
         });
         addSpaced(actions, invite);
+        Button familia = pill("Escolher pasta da família",
+                SOFT_PEACH, INK);
+        familia.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                escolherPastaFamilia();
+            }
+        });
+        addSpaced(actions, familia);
         Button local = pill("Neste aparelho", SOFT_BLUE, INK);
         local.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
@@ -670,7 +679,9 @@ public class ViewerActivity extends Activity {
         Button refresh = pill("Atualizar gravações", SOFT_BLUE, INK);
         refresh.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                if (ViewerDrive.loggedIn(ViewerActivity.this))
+                if (ViewerSaf.temPasta(ViewerActivity.this))
+                    carregarFamilia();
+                else if (ViewerDrive.loggedIn(ViewerActivity.this))
                     carregarNuvem();
                 else carregarLocal();
                 mostrarAba(1);
@@ -687,11 +698,27 @@ public class ViewerActivity extends Activity {
             @Override public void onClick(View v) { aceitarConvite(); }
         });
         addSpaced(actions, invite);
+        Button familia = pill("Escolher pasta da família",
+                SOFT_PEACH, INK);
+        familia.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                escolherPastaFamilia();
+            }
+        });
+        addSpaced(actions, familia);
         Button login = pill("Entrar com Google", Color.BLACK, Color.WHITE);
         login.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { loginClick(); }
         });
         addSpaced(actions, login);
+        Button shareLog = pill("Compartilhar registro (.txt)",
+                SOFT_BLUE, INK);
+        shareLog.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                compartilharRegistro();
+            }
+        });
+        addSpaced(actions, shareLog);
         page.addView(actions);
         page.addView(text("NV-CAT Viewer · By @thianmatos\n"
                 + "Só assistir: sem ao vivo, sem gravar câmeras. "
@@ -1166,15 +1193,60 @@ public class ViewerActivity extends Activity {
         }
     }
 
+    private void compartilharRegistro() {
+        try {
+            DiagLog.log("Viewer registro compartilhado: pasta="
+                    + ViewerSaf.temPasta(this) + " login="
+                    + ViewerDrive.loggedIn(this) + " convite="
+                    + (ViewerDrive.conviteSalvo(this) != null)
+                    + " segmentos=" + segmentos.size()
+                    + " canais=" + canais.size());
+            java.io.File dir = new java.io.File(getCacheDir(),
+                    "logs");
+            if (!dir.exists()) dir.mkdirs();
+            String nome = "NV-CAT-Viewer-registro-"
+                    + new java.text.SimpleDateFormat(
+                            "yyyyMMdd-HHmmss", java.util.Locale.US)
+                            .format(new java.util.Date()) + ".txt";
+            java.io.File f = new java.io.File(dir, nome);
+            java.io.FileOutputStream fos =
+                    new java.io.FileOutputStream(f);
+            fos.write(DiagLog.all().getBytes("UTF-8"));
+            fos.close();
+            android.net.Uri uri = android.net.Uri.parse(
+                    "content://com.christian.nvcat.viewer"
+                            + ".updatefiles/" + nome);
+            Intent i = new Intent(Intent.ACTION_SEND);
+            i.setType("text/plain");
+            i.putExtra(Intent.EXTRA_STREAM, uri);
+            i.putExtra(Intent.EXTRA_SUBJECT,
+                    "Registro NV-CAT Viewer");
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            i.setClipData(android.content.ClipData.newRawUri(
+                    "Registro NV-CAT Viewer", uri));
+            startActivity(Intent.createChooser(i,
+                    "Compartilhar registro NV-CAT Viewer"));
+        } catch (Exception e) {
+            toast("Não foi possível compartilhar o registro: "
+                    + e.getMessage());
+        }
+    }
+
     private void toast(String s) {
         Toast.makeText(this, s, Toast.LENGTH_SHORT).show();
     }
 
     private void refreshStatus() {
-        if (false) {
+        if (ViewerSaf.temPasta(this)) {
+            status.setText("Pasta da família escolhida. "
+                    + "Gravações compartilhadas da casa.");
         } else if (ViewerDrive.loggedIn(this)) {
-            status.setText("Conectado ao Google Drive. "
-                    + "Gravações da nuvem (NV-CAT).");
+            status.setText(ViewerDrive.conviteSalvo(this) != null
+                    ? "Conectado como convidado, mas nenhuma "
+                            + "pasta escolhida — toque em "
+                            + "\"Escolher pasta da família\"."
+                    : "Conectado ao Google Drive. "
+                            + "Gravações da nuvem (NV-CAT).");
         } else {
             status.setText("Entre com Google para ver as gravações "
                     + "da nuvem, ou use as deste aparelho.");
@@ -1212,7 +1284,10 @@ public class ViewerActivity extends Activity {
                                             ViewerActivity.this,
                                             campo.getText().toString());
                             toast("Convite aceito: " + cv.casa);
-                            if (ViewerDrive.loggedIn(
+                            if (ViewerSaf.temPasta(
+                                    ViewerActivity.this))
+                                carregarFamilia();
+                            else if (ViewerDrive.loggedIn(
                                     ViewerActivity.this))
                                 carregarNuvem();
                             else
@@ -1236,6 +1311,144 @@ public class ViewerActivity extends Activity {
                 }
             });
         b.show();
+    }
+
+    // Plano B3: convidado escolhe a pasta NV-CAT compartilhada
+    // no seletor do Android (provedor do Google Drive). A
+    // permissao da arvore fica guardada; segmentos novos
+    // aparecem ao atualizar, sem escolher de novo.
+    private static final int REQ_PASTA_FAMILIA = 4711;
+
+    private void escolherPastaFamilia() {
+        AlertDialog.Builder b = new AlertDialog.Builder(this)
+                .setTitle("Escolher pasta da família")
+                .setMessage("Para assistir às gravações da casa "
+                        + "que compartilharam com você:\n\n"
+                        + "1. Toque em \"Escolher pasta\" abaixo.\n"
+                        + "2. No seletor, abra o Google Drive, "
+                        + "entre em \"Compartilhados comigo\" e "
+                        + "selecione a pasta NV-CAT.\n\n"
+                        + "É só uma vez: depois as gravações "
+                        + "novas aparecem sozinhas ao atualizar."
+                        + (ViewerSaf.temPasta(this)
+                                ? "\n\nVocê já tem uma pasta "
+                                        + "escolhida; escolher "
+                                        + "outra troca a casa."
+                                : ""))
+                .setPositiveButton("Escolher pasta",
+                        new android.content.DialogInterface
+                                .OnClickListener() {
+                    @Override public void onClick(
+                            android.content.DialogInterface d,
+                            int w) {
+                        Intent i = new Intent(
+                                Intent.ACTION_OPEN_DOCUMENT_TREE);
+                        i.addFlags(Intent
+                                .FLAG_GRANT_READ_URI_PERMISSION
+                                | Intent
+                                .FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+                        try {
+                            startActivityForResult(i,
+                                    REQ_PASTA_FAMILIA);
+                        } catch (Exception e) {
+                            toast("Não consegui abrir o "
+                                    + "seletor de pastas.");
+                        }
+                    }
+                })
+                .setNegativeButton("Cancelar", null);
+        if (ViewerSaf.temPasta(this))
+            b.setNeutralButton("Esquecer pasta",
+                    new android.content.DialogInterface
+                            .OnClickListener() {
+                @Override public void onClick(
+                        android.content.DialogInterface d, int w) {
+                    ViewerSaf.esquecerPasta(ViewerActivity.this);
+                    toast("Pasta da família esquecida.");
+                    refreshStatus();
+                    if (ViewerDrive.loggedIn(ViewerActivity.this))
+                        carregarNuvem();
+                    else carregarLocal();
+                }
+            });
+        b.show();
+    }
+
+    @Override protected void onActivityResult(int requestCode,
+            int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQ_PASTA_FAMILIA) return;
+        if (resultCode != RESULT_OK || data == null
+                || data.getData() == null) return;
+        try {
+            ViewerSaf.guardarPasta(this, data.getData());
+            toast("Pasta da família guardada.");
+            carregarFamilia();
+            mostrarAba(1);
+        } catch (Exception e) {
+            DiagLog.log("Viewer SAF guardar pasta: " + e);
+            toast("Não consegui guardar essa pasta. "
+                    + "Tente de novo.");
+        }
+    }
+
+    private void carregarFamilia() {
+        modoNuvem = true;
+        status.setText("Buscando gravações da família...");
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    final ViewerSaf.Resultado r =
+                            ViewerSaf.lerCasa(ViewerActivity.this);
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            if (r == null) {
+                                status.setText("Escolha a pasta "
+                                        + "da família para ver as "
+                                        + "gravações compartilhadas.");
+                                return;
+                            }
+                            segmentos.clear();
+                            segmentos.addAll(r.indice.segmentos);
+                            canais.clear();
+                            canais.addAll(r.indice.canais);
+                            if (canais.isEmpty()) derivarCanais();
+                            if (segmentos.isEmpty())
+                                status.setText("Pasta da família: "
+                                        + "0 segmentos encontrados ("
+                                        + r.arquivos + " arquivos "
+                                        + "vistos, index="
+                                        + (r.achouIndex ? "sim"
+                                                : "não")
+                                        + "). Confira se escolheu "
+                                        + "a pasta NV-CAT em "
+                                        + "\"Compartilhados comigo\" "
+                                        + "e toque em \"Atualizar "
+                                        + "gravações\" nos Ajustes. "
+                                        + "Se continuar, compartilhe "
+                                        + "o registro nos Ajustes.");
+                            else
+                                status.setText("Pasta da família: "
+                                        + segmentos.size()
+                                        + " segmentos encontrados.");
+                            mostrarPresenca(r.presenca);
+                            prepararSelecao();
+                        }
+                    });
+                } catch (final Exception e) {
+                    DiagLog.log("Viewer SAF ler casa: " + e);
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            status.setText("Não consegui ler a "
+                                    + "pasta da família. Toque em "
+                                    + "\"Escolher pasta da "
+                                    + "família\" e selecione a "
+                                    + "pasta NV-CAT de novo.");
+                        }
+                    });
+                }
+            }
+        }, "viewer-familia").start();
     }
 
     private void loginClick() {
@@ -1284,8 +1497,19 @@ public class ViewerActivity extends Activity {
                     ui.post(new Runnable() {
                         @Override public void run() {
                             if (idx == null) {
-                                status.setText("Nenhum index.json na "
-                                        + "pasta NV-CAT do Drive ainda.");
+                                if (ViewerSaf.temPasta(
+                                        ViewerActivity.this)) {
+                                    carregarFamilia();
+                                    return;
+                                }
+                                status.setText("Conectado, mas as "
+                                        + "gravações da casa ainda "
+                                        + "não aparecem. Se você foi "
+                                        + "convidado(a), toque em "
+                                        + "\"Escolher pasta da "
+                                        + "família\" e selecione a "
+                                        + "pasta NV-CAT "
+                                        + "compartilhada.");
                                 return;
                             }
                             segmentos.clear();
@@ -1293,10 +1517,23 @@ public class ViewerActivity extends Activity {
                             canais.clear();
                             canais.addAll(idx.canais);
                             if (canais.isEmpty()) derivarCanais();
-                            status.setText("Nuvem: " + segmentos.size()
-                                    + " segmento(s)"
-                                    + (idx.fuso.isEmpty() ? ""
-                                            : " · fuso " + idx.fuso));
+                            if (segmentos.isEmpty()
+                                    && !ViewerSaf.temPasta(
+                                            ViewerActivity.this))
+                                status.setText("Conectado, canais "
+                                        + "visíveis, mas 0 segmentos "
+                                        + "e nenhuma pasta escolhida "
+                                        + "— toque em \"Escolher "
+                                        + "pasta da família\" na Home "
+                                        + "e selecione a pasta "
+                                        + "NV-CAT compartilhada.");
+                            else
+                                status.setText("Nuvem: "
+                                        + segmentos.size()
+                                        + " segmento(s)"
+                                        + (idx.fuso.isEmpty() ? ""
+                                                : " · fuso "
+                                                        + idx.fuso));
                             mostrarPresenca(pres);
                             prepararSelecao();
                         }
@@ -1579,6 +1816,13 @@ public class ViewerActivity extends Activity {
                         if (!seg.fileId.isEmpty())
                             arquivo = ViewerDrive.baixarSegmento(
                                     ViewerActivity.this, seg);
+                        else if (seg.uriLocal != null
+                                && "content".equals(
+                                        seg.uriLocal.getScheme())
+                                && ViewerSaf.temPasta(
+                                        ViewerActivity.this))
+                            arquivo = ViewerSaf.copiarSegmento(
+                                    ViewerActivity.this, seg);
                     }
                     final File pronto = arquivo;
                     ui.post(new Runnable() {
@@ -1821,6 +2065,9 @@ public class ViewerActivity extends Activity {
         File f = s.arquivoLocal;
         if ((f == null || !f.isFile()) && !s.fileId.isEmpty())
             f = ViewerDrive.baixarSegmento(this, s);
+        if ((f == null || !f.isFile()) && s.uriLocal != null
+                && ViewerSaf.temPasta(this))
+            f = ViewerSaf.copiarSegmento(this, s);
         InputStream in;
         if (f != null && f.isFile())
             in = new java.io.FileInputStream(f);

@@ -421,6 +421,10 @@ public class ViewerDrive {
     public static Indice lerIndice(Context ctx) throws Exception {
         String txt = lerJsonNome(ctx, "index.json");
         if (txt == null) return null;
+        return parseIndice(txt);
+    }
+
+    public static Indice parseIndice(String txt) throws Exception {
         JSONObject o = new JSONObject(txt);
         Indice idx = new Indice();
         idx.fuso = o.optString("fuso", o.optString("timezone", ""));
@@ -463,6 +467,10 @@ public class ViewerDrive {
     public static Presenca lerPresenca(Context ctx) throws Exception {
         String txt = lerJsonNome(ctx, "presence.json");
         if (txt == null) return null;
+        return parsePresenca(txt);
+    }
+
+    public static Presenca parsePresenca(String txt) throws Exception {
         JSONObject o = new JSONObject(txt);
         Presenca p = new Presenca();
         p.online = o.optBoolean("online", false);

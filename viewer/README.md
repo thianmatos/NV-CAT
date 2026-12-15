@@ -163,3 +163,26 @@ com.christian.nvcat.viewer.updatefiles), permissão de instalar
 apps quando falta, e toque no logo oferecendo Instalar agora /
 Baixar novamente / Depois se já houver APK baixado e não
 instalado. Falha de download/instalador cai para o navegador.
+
+## Convite de família — Plano B3 (v0.11, 15/12/2026)
+
+Teste de campo: convidado conectado não enxergava canais —
+o escopo `drive.file` esconde a pasta compartilhada por outra
+conta. Sem escopo restrito (drive.readonly/CASA), a saída é o
+seletor de documentos do Android: botão **"Escolher pasta da
+família"** (Home/Ajustes) abre `ACTION_OPEN_DOCUMENT_TREE`;
+o convidado seleciona uma vez a pasta **NV-CAT** em
+"Compartilhados comigo" no provedor do Google Drive. A
+permissão de leitura da árvore é persistente
+(`takePersistableUriPermission`, `ViewerSaf.java`); cada
+"Atualizar gravações" revarre a árvore, então segmentos novos
+aparecem sem reselecionar (sujeito ao provedor do Drive
+refletir os arquivos novos). Lê `index.json`/`presence.json`
+e os `.mp4` de `canalNN_nome/AAAA-MM-DD/`; segmento é copiado
+para o cache para tocar (seek/reparo). Fluxos anteriores
+(código de convite, casa própria, Neste aparelho) mantidos;
+se a nuvem não mostra index e há pasta escolhida, cai para
+ela. Limites: precisa do app Google Drive instalado e da
+conta convidada nele; varredura de árvore grande pode demorar
+na primeira vez; revogar o compartilhamento corta o acesso.
+Não publicado — teste de campo com a conta convidada decide.
