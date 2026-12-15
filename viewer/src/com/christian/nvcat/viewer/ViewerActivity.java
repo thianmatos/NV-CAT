@@ -497,7 +497,8 @@ public class ViewerActivity extends Activity {
     // pilula embaixo (mesmo estilo do original). Paginas sao
     // construidas uma vez e alternadas por visibilidade: o
     // player/superficie nao morre ao trocar de aba.
-    private int abaAtual = 1;
+    // Abre na Home (aba 0); Gravações é a aba 1.
+    private int abaAtual = 0;
     private LinearLayout[] paginas = new LinearLayout[4];
     private LinearLayout navBar;
     private LinearLayout galeriaBox;
