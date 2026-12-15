@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build NV-CAT Viewer v0.45: pacote proprio, instala
+# Build NV-CAT Viewer v0.46: pacote proprio, instala
 # ao lado do NV-CAT. Mesma assinatura (servidor-tablet.keystore).
 export LANG=C.UTF-8 LC_ALL=C.UTF-8
 set -e
@@ -9,7 +9,7 @@ BT="$HOME/workspace/android-build/sdk-manual/build-tools/android-14"
 AJAR="$HOME/workspace/android-build/sdk-manual/platforms/android-34/android.jar"
 APP="$HOME/workspace/android-build/nv-cat-viewer"
 OUT="$APP/build"
-APK="$HOME/workspace/your_files/NV-CAT Viewer v0.45.apk"
+APK="$HOME/workspace/your_files/NV-CAT Viewer v0.46.apk"
 grep -E 'package=|versionCode|versionName|label=' "$APP/AndroidManifest.xml"
 VER=$(grep -o 'versionName="[^"]*"' "$APP/AndroidManifest.xml" | cut -d'"' -f2)
 case "$APK" in *"v$VER.apk") ;; *) echo "ERRO: nome APK nao bate versionName $VER"; exit 1;; esac

@@ -714,6 +714,10 @@ public class ViewerActivity extends Activity {
     // controles proprios), tocar na midia abre tela cheia
     // horizontal. Nada de "Abrir com" externo.
     private List<PublicStorage.GalleryItem> galeriaItens;
+    private List<PublicStorage.GalleryItem> galeriaTodos;
+    // Filtro da galeria igual ao gravador: 0 tudo, 1 fotos,
+    // 2 videos (trechos).
+    private int galeriaFiltro;
     private PublicStorage.GalleryItem galeriaItem;
     private boolean galeriaTelaCheia;
     private FrameLayout galeriaOverlay;
@@ -3794,18 +3798,29 @@ public class ViewerActivity extends Activity {
     }
 
     private void mostrarGaleria(
-            final List<PublicStorage.GalleryItem> itens) {
+            final List<PublicStorage.GalleryItem> todos) {
         refreshStatus();
+        galeriaTodos = todos;
+        final List<PublicStorage.GalleryItem> itens =
+                new ArrayList<PublicStorage.GalleryItem>();
+        for (PublicStorage.GalleryItem it : todos) {
+            if (galeriaFiltro == 1 && it.video) continue;
+            if (galeriaFiltro == 2 && !it.video) continue;
+            itens.add(it);
+        }
         galeriaItens = itens;
         if (galeriaBox == null) return;
         // Detalhe aberto (ex.: girou a tela): reconstroi o
-        // detalhe em vez de voltar pra grade.
+        // detalhe em vez de voltar pra grade. Em tela cheia
+        // NAO reconstruir: o player mora no overlay e o
+        // detalhe reconstruido o matava (tela preta eterna
+        // em "Preparando imagem...", bug 15/12).
         if (galeriaItem != null) {
-            for (PublicStorage.GalleryItem c : itens)
+            for (PublicStorage.GalleryItem c : todos)
                 if (c.uri != null && galeriaItem.uri != null
                         && c.uri.equals(galeriaItem.uri))
                     galeriaItem = c;
-            mostrarDetalheGaleria();
+            if (!galeriaTelaCheia) mostrarDetalheGaleria();
             return;
         }
         galeriaBox.removeAllViews();
@@ -3818,6 +3833,44 @@ public class ViewerActivity extends Activity {
         box.addView(head);
         box.addView(text(itens.size() + " item(ns) · toque abre "
                 + "aqui no app, segurar seleciona", 13, MUTED, false));
+        // Seletor Tudo/Fotos/Videos igual ao gravador.
+        // Selecionado azul/branco (contraste nos dois temas);
+        // nao selecionado card do tema com contorno.
+        LinearLayout chips = row();
+        String[] rotulos = {"Tudo", "Fotos", "Vídeos"};
+        for (int i = 0; i < rotulos.length; i++) {
+            final int filtro = i;
+            boolean sel = galeriaFiltro == i;
+            Button chip = pill(rotulos[i],
+                    sel ? BLUE : CARD, sel ? Color.WHITE : INK);
+            chip.setTextSize(14);
+            chip.setSingleLine(true);
+            if (!sel) {
+                GradientDrawable bg = round(CARD, 24);
+                bg.setStroke(Math.max(1, dp(1)), MUTED);
+                chip.setBackground(bg);
+            }
+            chip.setContentDescription("Mostrar "
+                    + rotulos[i].toLowerCase(Locale.US)
+                    + " na Galeria NV-CAT"
+                    + (sel ? ", selecionado" : ""));
+            chip.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    if (galeriaFiltro == filtro) return;
+                    galeriaFiltro = filtro;
+                    galeriaSelecionando = false;
+                    galeriaSelecionados.clear();
+                    galeriaSelCount = null;
+                    galeriaSelDelete = null;
+                    mostrarGaleria(todos);
+                }
+            });
+            LinearLayout.LayoutParams cp =
+                    new LinearLayout.LayoutParams(0, dp(46), 1f);
+            if (i > 0) cp.leftMargin = dp(8);
+            chips.addView(chip, cp);
+        }
+        box.addView(chips, matchWrap(12));
         if (galeriaSelecionando) barraSelecaoGaleria(box);
         galeriaCelulas.clear();
         galeriaChecks.clear();
@@ -3833,7 +3886,9 @@ public class ViewerActivity extends Activity {
             cell.setBackground(round(CARD, 12));
             cell.setPadding(dp(6), dp(6), dp(6), dp(6));
             FrameLayout wrap = new FrameLayout(this);
-            wrap.setBackgroundColor(Color.BLACK);
+            wrap.setBackgroundColor(isDark()
+                    ? Color.rgb(15, 23, 42)
+                    : Color.rgb(226, 232, 240));
             final ImageView thumb = new ImageView(this);
             thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
             wrap.addView(thumb, new FrameLayout.LayoutParams(
@@ -3903,7 +3958,7 @@ public class ViewerActivity extends Activity {
                                 if (item.uri != null)
                                     galeriaSelecionados.add(
                                             item.uri.toString());
-                                mostrarGaleria(itens);
+                                mostrarGaleria(todos);
                             } else if (item.uri != null) {
                                 String key = item.uri.toString();
                                 if (galeriaSelecionados.contains(key))
@@ -3919,8 +3974,13 @@ public class ViewerActivity extends Activity {
         }
         box.addView(grid);
         if (itens.isEmpty())
-            box.addView(text("Nada ainda. Tire uma foto ou salve "
-                    + "um trecho na aba Gravações.", 14, MUTED, false));
+            box.addView(text(galeriaFiltro == 1
+                    ? "Nenhuma foto ainda."
+                    : galeriaFiltro == 2
+                            ? "Nenhum vídeo ainda."
+                            : "Nada ainda. Tire uma foto ou salve "
+                                    + "um trecho na aba Gravações.",
+                    14, MUTED, false), matchWrap(12));
     }
 
     private void carregarThumb(
@@ -4031,7 +4091,7 @@ public class ViewerActivity extends Activity {
         galeriaSelecionados.clear();
         galeriaSelCount = null;
         galeriaSelDelete = null;
-        if (galeriaItens != null) mostrarGaleria(galeriaItens);
+        if (galeriaTodos != null) mostrarGaleria(galeriaTodos);
         else abrirGaleria();
     }
 
@@ -4124,12 +4184,15 @@ public class ViewerActivity extends Activity {
                 refrescarSelecaoGaleria();
             }
         });
-        galeriaSelDelete = pill("Apagar", SOFT_PEACH,
-                Color.rgb(211, 47, 47));
+        galeriaSelDelete = pill("Apagar",
+                isDark() ? Color.rgb(127, 29, 29) : SOFT_PEACH,
+                isDark() ? Color.rgb(254, 202, 202)
+                        : Color.rgb(185, 28, 28));
         galeriaSelDelete.setTextSize(12);
         Drawable trash = getResources()
                 .getDrawable(R.drawable.ic_trash).mutate();
-        trash.setTint(Color.rgb(211, 47, 47));
+        trash.setTint(isDark() ? Color.rgb(254, 202, 202)
+                : Color.rgb(185, 28, 28));
         trash.setBounds(0, 0, dp(18), dp(18));
         galeriaSelDelete.setCompoundDrawables(trash, null, null, null);
         galeriaSelDelete.setCompoundDrawablePadding(dp(6));
@@ -4488,8 +4551,19 @@ public class ViewerActivity extends Activity {
         controls.addView(btnRow);
         LinearLayout seekRow = row();
         final TextView posLabel = text("0:00", 13, INK, true);
-        final TextView durLabel = text("0:00", 13, MUTED, false);
+        final TextView durLabel = text("0:00", 13,
+                isDark() ? Color.WHITE : MUTED, false);
         final SeekBar seek = new SeekBar(this);
+        seek.setProgressTintList(
+                android.content.res.ColorStateList.valueOf(
+                        isDark() ? Color.rgb(147, 197, 253) : BLUE));
+        seek.setProgressBackgroundTintList(
+                android.content.res.ColorStateList.valueOf(
+                        isDark() ? Color.rgb(30, 41, 59)
+                                : Color.rgb(203, 213, 225)));
+        seek.setThumbTintList(
+                android.content.res.ColorStateList.valueOf(
+                        isDark() ? Color.WHITE : BLUE));
         seek.setMax(1000);
         seek.setContentDescription("Posição do trecho");
         seekRow.addView(posLabel);
@@ -4521,31 +4595,7 @@ public class ViewerActivity extends Activity {
         ui.post(ticker[0]);
         playPause.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                if (galeriaEnded) {
-                    galeriaEnded = false;
-                    galeriaResumeMs = 0;
-                    galeriaResumePausado = false;
-                    if (telaCheia) adicionarOverlayGaleria();
-                    else mostrarDetalheGaleria();
-                    return;
-                }
-                if (galeriaPlayer == null) return;
-                if (galeriaPlayer.isPaused()) {
-                    galeriaResumePausado = false;
-                    galeriaPlayer.resume();
-                    playPause.setText("Pausar");
-                    pintarBotaoFerramenta(playPause,
-                            R.drawable.ic_pause, Color.WHITE,
-                            Color.BLACK, Color.WHITE);
-                    playPause.setText("Pausar");
-                } else {
-                    galeriaResumePausado = true;
-                    galeriaPlayer.pause();
-                    pintarBotaoFerramenta(playPause,
-                            R.drawable.ic_play, Color.WHITE,
-                            Color.BLACK, Color.WHITE);
-                    playPause.setText("Tocar");
-                }
+                alternarPlayPauseGaleria(playPause, telaCheia);
             }
         });
         back10.setOnClickListener(new View.OnClickListener() {
@@ -4587,6 +4637,58 @@ public class ViewerActivity extends Activity {
             }
         });
         return controls;
+    }
+
+    // Play/pause do trecho: botao E toque no video (detalhe).
+    // Tela cheia e so pelo botao do canto -- gestos separados
+    // pra nao confundir (pedido do Christian, 15/12).
+    private void alternarPlayPauseGaleria(Button playPause,
+            boolean telaCheia) {
+        if (galeriaEnded) {
+            galeriaEnded = false;
+            galeriaResumeMs = 0;
+            galeriaResumePausado = false;
+            if (telaCheia) adicionarOverlayGaleria();
+            else mostrarDetalheGaleria();
+            return;
+        }
+        if (galeriaPlayer == null) return;
+        if (galeriaPlayer.isPaused()) {
+            galeriaResumePausado = false;
+            galeriaPlayer.resume();
+            pintarBotaoFerramenta(playPause,
+                    R.drawable.ic_pause, Color.WHITE,
+                    Color.BLACK, Color.WHITE);
+            playPause.setText("Pausar");
+            playPause.setContentDescription("Pausar o trecho");
+        } else {
+            galeriaResumePausado = true;
+            galeriaPlayer.pause();
+            pintarBotaoFerramenta(playPause,
+                    R.drawable.ic_play, Color.WHITE,
+                    Color.BLACK, Color.WHITE);
+            playPause.setText("Tocar");
+            playPause.setContentDescription("Tocar o trecho");
+        }
+    }
+
+    // Botao redondo de tela cheia no canto da midia (detalhe).
+    private Button botaoTelaCheiaGaleria(String descricao) {
+        Button b = new Button(this);
+        b.setBackground(round(Color.argb(205, 0, 0, 0), 999));
+        Drawable icon = getResources()
+                .getDrawable(R.drawable.ic_fullscreen).mutate();
+        icon.setTint(Color.WHITE);
+        icon.setBounds(0, 0, dp(22), dp(22));
+        b.setCompoundDrawables(icon, null, null, null);
+        b.setContentDescription(descricao);
+        b.setElevation(dp(8));
+        b.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                entrarGaleriaTelaCheia();
+            }
+        });
+        return b;
     }
 
     // Liga o SegmentPlayer numa TextureView (trecho HEVC
@@ -4701,7 +4803,9 @@ public class ViewerActivity extends Activity {
     private void mostrarDetalheGaleria() {
         if (galeriaBox == null || galeriaItem == null) return;
         final PublicStorage.GalleryItem item = galeriaItem;
-        pararGaleriaPlayer(true);
+        // Em tela cheia o player e do overlay; parar aqui
+        // deixava a tela cheia preta pra sempre.
+        if (!galeriaTelaCheia) pararGaleriaPlayer(true);
         galeriaBox.removeAllViews();
         LinearLayout box = galeriaBox;
         LinearLayout head = row();
@@ -4736,22 +4840,36 @@ public class ViewerActivity extends Activity {
                     ViewGroup.LayoutParams.MATCH_PARENT, dp(videoH)));
             TextureView texture = new TextureView(this);
             texture.setContentDescription("Trecho " + item.name
-                    + ". Toque para ver em tela cheia.");
+                    + ". Toque para tocar ou pausar. "
+                    + "Tela cheia no botão do canto.");
             vFrame.addView(texture, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT));
             TextView vStatus = text("Abrindo trecho…",
                     14, Color.WHITE, true);
             vStatus.setGravity(Gravity.CENTER);
+            // Status por cima NAO pode roubar o toque do video.
+            vStatus.setClickable(false);
+            vStatus.setFocusable(false);
             vFrame.addView(vStatus, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT));
+            Button fsBtn = botaoTelaCheiaGaleria(
+                    "Ver o trecho em tela cheia");
+            FrameLayout.LayoutParams fsLp =
+                    new FrameLayout.LayoutParams(dp(48), dp(48));
+            fsLp.gravity = Gravity.TOP | Gravity.RIGHT;
+            fsLp.topMargin = dp(10); fsLp.rightMargin = dp(10);
+            vFrame.addView(fsBtn, fsLp);
             LinearLayout controls =
                     controlesTrechoGaleria(item, false);
             card.addView(controls, matchWrap(12));
+            final Button ppBtn =
+                    (Button) ((Object[]) controls.getTag())[0];
             texture.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
-                    entrarGaleriaTelaCheia();
+                    if (!galeriaEnded)
+                        alternarPlayPauseGaleria(ppBtn, false);
                 }
             });
             // Em tela cheia o player mora no overlay; aqui so
@@ -4771,7 +4889,18 @@ public class ViewerActivity extends Activity {
                     entrarGaleriaTelaCheia();
                 }
             });
-            card.addView(img, new LinearLayout.LayoutParams(
+            FrameLayout imgFrame = new FrameLayout(this);
+            imgFrame.addView(img, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+            Button fsBtnFoto = botaoTelaCheiaGaleria(
+                    "Ver a foto em tela cheia");
+            FrameLayout.LayoutParams fsFotoLp =
+                    new FrameLayout.LayoutParams(dp(48), dp(48));
+            fsFotoLp.gravity = Gravity.TOP | Gravity.RIGHT;
+            fsFotoLp.topMargin = dp(10); fsFotoLp.rightMargin = dp(10);
+            imgFrame.addView(fsBtnFoto, fsFotoLp);
+            card.addView(imgFrame, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT));
             carregarFotoGaleria(img, item,
@@ -4823,7 +4952,10 @@ public class ViewerActivity extends Activity {
         navRow.addView(next, nextLp);
         card.addView(navRow, matchWrap(14));
         LinearLayout actionRow = row();
-        Button share = pill("Compartilhar", Color.BLACK, Color.WHITE);
+        Button share = pill("Compartilhar", BLUE, Color.WHITE);
+        pintarBotaoFerramenta(share, R.drawable.ic_share,
+                Color.WHITE, BLUE, Color.WHITE);
+        share.setText("Compartilhar");
         share.setContentDescription("Compartilhar "
                 + (item.video ? "o trecho" : "a foto"));
         share.setOnClickListener(new View.OnClickListener() {
@@ -4837,11 +4969,14 @@ public class ViewerActivity extends Activity {
                                 : "Compartilhar foto"));
             }
         });
-        Button delete = pill("Apagar", SOFT_PEACH,
-                Color.rgb(211, 47, 47));
+        Button delete = pill("Apagar",
+                isDark() ? Color.rgb(127, 29, 29) : SOFT_PEACH,
+                isDark() ? Color.rgb(254, 202, 202)
+                        : Color.rgb(185, 28, 28));
         Drawable trash = getResources()
                 .getDrawable(R.drawable.ic_trash).mutate();
-        trash.setTint(Color.rgb(211, 47, 47));
+        trash.setTint(isDark() ? Color.rgb(254, 202, 202)
+                : Color.rgb(185, 28, 28));
         trash.setBounds(0, 0, dp(20), dp(20));
         delete.setCompoundDrawables(trash, null, null, null);
         delete.setCompoundDrawablePadding(dp(8));
@@ -4902,7 +5037,22 @@ public class ViewerActivity extends Activity {
         if (!isTv())
             setRequestedOrientation(
                     ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
-        adicionarOverlayGaleria();
+        boolean jaPaisagem = getResources().getConfiguration()
+                .orientation == android.content.res.Configuration
+                        .ORIENTATION_LANDSCAPE;
+        if (jaPaisagem || isTv()) {
+            adicionarOverlayGaleria();
+        } else {
+            // Espera girar: reconstruir() cria o overlay uma
+            // vez so, ja em paisagem (criar antes e de novo
+            // na rotacao reiniciava o player duas vezes).
+            ui.postDelayed(new Runnable() {
+                @Override public void run() {
+                    if (galeriaTelaCheia && galeriaOverlay == null)
+                        adicionarOverlayGaleria();
+                }
+            }, 900);
+        }
     }
 
     private void sairGaleriaTelaCheia() {
@@ -4960,6 +5110,8 @@ public class ViewerActivity extends Activity {
             TextView vStatus = text("Abrindo trecho…",
                     14, Color.WHITE, true);
             vStatus.setGravity(Gravity.CENTER);
+            vStatus.setClickable(false);
+            vStatus.setFocusable(false);
             overlay.addView(vStatus, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT));
