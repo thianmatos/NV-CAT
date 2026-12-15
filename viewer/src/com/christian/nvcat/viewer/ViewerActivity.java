@@ -132,6 +132,24 @@ public class ViewerActivity extends Activity {
         return lp;
     }
     private TextView status, clockLabel, presenceLabel;
+    // Home em cards (referencia do Christian, 15/12): campos
+    // vivos atualizados por atualizarHome() a cada carga.
+    private View homeStatusDot;
+    private TextView homeStatusText, homeStatusSub;
+    private TextView homeUltimasSub, homeArmazenamentoLabel;
+    private TextView homeSiteLocalText;
+    private Button homeSiteLocalBtn;
+    private LinearLayout homeResumoBox;
+    private LinearLayout homeInviteBox;
+    private ImageView homeInviteIcon;
+    private TextView homeInviteTitle, homeInviteSub;
+    private final java.util.List<Button> inviteButtons =
+            new java.util.ArrayList<Button>();
+    private LinearLayout homeFamiliaBox;
+    private ImageView homeFamiliaIcon;
+    private TextView homeFamiliaTitle, homeFamiliaSub;
+    private final java.util.List<Button> familiaButtons =
+            new java.util.ArrayList<Button>();
     private LinearLayout channelRow, root;
     private TimelineView timeline;
     private TextureView texture;
@@ -570,6 +588,13 @@ public class ViewerActivity extends Activity {
                 paginas[i].setVisibility(
                         i == aba ? View.VISIBLE : View.GONE);
         pintarNav();
+        // Na Home o estado mora na pilula do topo dos cards;
+        // as linhas soltas so aparecem nas outras abas.
+        if (status != null) status.setVisibility(
+                aba == 0 ? View.GONE : View.VISIBLE);
+        if (presenceLabel != null) presenceLabel.setVisibility(
+                aba == 0 ? View.GONE : View.VISIBLE);
+        if (aba == 0) atualizarHome();
         if (aba == 2) abrirGaleria();
     }
 
@@ -629,6 +654,8 @@ public class ViewerActivity extends Activity {
 
     private void buildUi() {
         loginButtons.clear();
+        inviteButtons.clear();
+        familiaButtons.clear();
         if (telaCheia) {
             buildTelaCheia();
             return;
@@ -734,43 +761,397 @@ public class ViewerActivity extends Activity {
         mostrarAba(abaAtual);
     }
 
+    // ---------- Home em cards (referencia 15/12) ----------
+    // Recriada nativa: pilula de status, card principal com
+    // Google, botao grande, ultimas gravacoes, conexoes e
+    // familia, armazenamento e resumo. Responsivo: colunas
+    // viram pilha em tela estreita, texto quebra, nada corta.
+    private static final int CARD_BG = Color.rgb(244, 247, 250);
+    private static final int STEEL_BLUE = Color.rgb(53, 94, 140);
+    private static final int GREEN_OK = Color.rgb(46, 160, 67);
+
+    private LinearLayout homeCard(LinearLayout page) {
+        LinearLayout card = pagina();
+        card.setBackground(round(CARD_BG, 24));
+        card.setPadding(dp(20), dp(18), dp(20), dp(18));
+        LinearLayout.LayoutParams lp = matchWrap(14);
+        page.addView(card, lp);
+        return card;
+    }
+
+    private ImageView homeIcon(int res, int sizeDp) {
+        ImageView iv = new ImageView(this);
+        iv.setImageResource(res);
+        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        iv.setLayoutParams(new LinearLayout.LayoutParams(
+                dp(sizeDp), dp(sizeDp)));
+        return iv;
+    }
+
     private void buildHome(LinearLayout page) {
-        page.addView(text("Sua casa, de onde você estiver", 20, INK, true));
-        page.addView(text("Um aparelho grava, a família assiste. "
-                + "Entre com Google ou aceite um convite para ver "
-                + "as gravações da nuvem, ou veja as gravações "
-                + "deste aparelho.", 14, MUTED, false));
-        LinearLayout actions = larguraDp() >= 600
-                ? row() : pagina();
+        int w = larguraDp();
+        // Pilula de status sincronizado + sublinha
+        LinearLayout pillStatus = row();
+        pillStatus.setBackground(round(
+                Color.argb(140, 255, 255, 255), 999));
+        pillStatus.setPadding(dp(14), dp(8), dp(14), dp(8));
+        homeStatusDot = new View(this);
+        homeStatusDot.setBackground(round(GREEN_OK, 999));
+        LinearLayout.LayoutParams dotLp =
+                new LinearLayout.LayoutParams(dp(10), dp(10));
+        dotLp.rightMargin = dp(8);
+        pillStatus.addView(homeStatusDot, dotLp);
+        homeStatusText = text("Sincronizando...", 14, INK, true);
+        pillStatus.addView(homeStatusText,
+                new LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        page.addView(pillStatus, matchWrap(12));
+        homeStatusSub = text("", 13, MUTED, false);
+        homeStatusSub.setPadding(dp(4), dp(6), dp(4), 0);
+        page.addView(homeStatusSub);
+
+        // Card principal
+        LinearLayout main = homeCard(page);
+        main.addView(text("Sua casa, de onde você estiver",
+                22, INK, true));
+        TextView body = text("Um aparelho grava, a família "
+                + "assiste. Entre com Google ou aceite um "
+                + "convite para ver as gravações da nuvem, ou "
+                + "veja as gravações deste aparelho.",
+                15, MUTED, false);
+        body.setPadding(0, dp(8), 0, dp(16));
+        main.addView(body);
         Button login = botaoLogin();
-        addSpaced(actions, login);
-        Button invite = pill("Aceitar convite", SOFT_PEACH, INK);
+        login.setTextSize(15);
+        login.setMinHeight(dp(56));
+        main.addView(login, matchWrap(0));
+
+        // Botao grande ver gravacoes
+        Button ver = pill("Ver gravações", STEEL_BLUE, Color.WHITE);
+        ver.setTextSize(18);
+        ver.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        ver.setMinHeight(dp(64));
+        ver.setBackground(round(STEEL_BLUE, 28));
+        Drawable vid = getResources().getDrawable(
+                R.drawable.ic_video).mutate();
+        vid.setBounds(0, 0, dp(26), dp(26));
+        ver.setCompoundDrawables(vid, null, null, null);
+        ver.setCompoundDrawablePadding(dp(10));
+        ver.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { mostrarAba(1); }
+        });
+        page.addView(ver, matchWrap(14));
+
+        // Ultimas gravacoes
+        LinearLayout ult = homeCard(page);
+        LinearLayout ultRow = new LinearLayout(this);
+        ultRow.setOrientation(w >= 340
+                ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+        ultRow.setGravity(Gravity.CENTER_VERTICAL);
+        FrameLayout thumb = new FrameLayout(this);
+        thumb.setBackground(round(Color.rgb(219, 229, 240), 18));
+        ImageView play = homeIcon(R.drawable.ic_play_circle, 52);
+        FrameLayout.LayoutParams playLp =
+                new FrameLayout.LayoutParams(dp(52), dp(52),
+                        Gravity.CENTER);
+        thumb.addView(play, playLp);
+        LinearLayout.LayoutParams thumbLp =
+                new LinearLayout.LayoutParams(
+                        w >= 340 ? dp(118)
+                                : ViewGroup.LayoutParams.MATCH_PARENT,
+                        dp(92));
+        if (w >= 340) thumbLp.rightMargin = dp(16);
+        else thumbLp.bottomMargin = dp(12);
+        ultRow.addView(thumb, thumbLp);
+        LinearLayout ultCol = pagina();
+        ultCol.addView(text("Últimas Gravações", 18, INK, true));
+        homeUltimasSub = text("Carregando...", 14, MUTED, false);
+        homeUltimasSub.setPadding(0, dp(4), 0, dp(12));
+        ultCol.addView(homeUltimasSub);
+        Button verUlt = pill("\u25b6  Ver gravações",
+                SOFT_BLUE, INK);
+        verUlt.setMinHeight(dp(52));
+        verUlt.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { mostrarAba(1); }
+        });
+        ultCol.addView(verUlt, matchWrap(0));
+        ultRow.addView(ultCol, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        ult.addView(ultRow);
+
+        // Conexoes e familia
+        LinearLayout fam = homeCard(page);
+        fam.addView(text("Conexões e Família", 17, INK, true));
+        LinearLayout famRow = new LinearLayout(this);
+        famRow.setOrientation(w >= 360
+                ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+        LinearLayout invite = homeAcaoFamilia(
+                R.drawable.ic_person_add, "Aceitar convite",
+                "Colar código do convite");
+        homeInviteBox = invite;
+        homeInviteIcon = (ImageView) invite.getChildAt(0);
+        LinearLayout inviteCol =
+                (LinearLayout) invite.getChildAt(1);
+        homeInviteTitle = (TextView) inviteCol.getChildAt(0);
+        homeInviteSub = (TextView) inviteCol.getChildAt(1);
         invite.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { aceitarConvite(); }
         });
-        addSpaced(actions, invite);
-        Button familia = pill("Escolher pasta da família",
-                SOFT_PEACH, INK);
+        LinearLayout familia = homeAcaoFamilia(
+                R.drawable.ic_folder, "Pasta da família",
+                "Escolher pasta da família");
+        homeFamiliaBox = familia;
+        homeFamiliaIcon = (ImageView) familia.getChildAt(0);
+        LinearLayout familiaCol =
+                (LinearLayout) familia.getChildAt(1);
+        homeFamiliaTitle = (TextView) familiaCol.getChildAt(0);
+        homeFamiliaSub = (TextView) familiaCol.getChildAt(1);
         familia.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 escolherPastaFamilia();
             }
         });
-        addSpaced(actions, familia);
-        Button local = pill("Neste aparelho", SOFT_BLUE, INK);
-        local.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                carregarLocal();
-                mostrarAba(1);
-            }
-        });
-        addSpaced(actions, local);
-        Button ver = pill("Ver gravações", SOFT_BLUE, INK);
-        ver.setOnClickListener(new View.OnClickListener() {
+        if (w >= 360) {
+            LinearLayout.LayoutParams a = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+            a.topMargin = dp(14); a.rightMargin = dp(6);
+            famRow.addView(invite, a);
+            LinearLayout.LayoutParams b = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+            b.topMargin = dp(14); b.leftMargin = dp(6);
+            famRow.addView(familia, b);
+        } else {
+            famRow.addView(invite, matchWrap(14));
+            famRow.addView(familia, matchWrap(10));
+        }
+        fam.addView(famRow);
+
+        // Armazenamento e dispositivos
+        LinearLayout arm = homeCard(page);
+        arm.addView(text("Armazenamento & Dispositivos",
+                17, INK, true));
+        LinearLayout fonte = row();
+        fonte.setBackground(round(Color.rgb(207, 224, 242), 18));
+        fonte.setPadding(dp(16), dp(14), dp(16), dp(14));
+        fonte.setClickable(true);
+        fonte.setFocusable(true);
+        fonte.addView(homeIcon(R.drawable.ic_phone, 24));
+        homeArmazenamentoLabel = text("Neste aparelho",
+                16, INK, false);
+        homeArmazenamentoLabel.setPadding(dp(12), 0, 0, 0);
+        fonte.addView(homeArmazenamentoLabel,
+                new LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        fonte.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { mostrarAba(1); }
         });
-        addSpaced(actions, ver);
-        page.addView(larguraDp() >= 600 ? hscroll(actions) : actions);
+        arm.addView(fonte, matchWrap(14));
+        // Linha do site local (presenca real do gravador)
+        LinearLayout siteRow = new LinearLayout(this);
+        siteRow.setOrientation(w >= 420
+                ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+        siteRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout siteTxt = row();
+        siteTxt.addView(homeIcon(R.drawable.ic_warning, 22));
+        homeSiteLocalText = text("", 13, MUTED, false);
+        homeSiteLocalText.setPadding(dp(10), 0, dp(10), 0);
+        siteTxt.addView(homeSiteLocalText,
+                new LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        siteRow.addView(siteTxt, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        homeSiteLocalBtn = pill("Ativar site local",
+                Color.TRANSPARENT, INK);
+        GradientDrawable outline = round(Color.TRANSPARENT, 999);
+        outline.setStroke(dp(1), Color.rgb(150, 165, 185));
+        homeSiteLocalBtn.setBackground(outline);
+        homeSiteLocalBtn.setTextSize(13);
+        homeSiteLocalBtn.setOnClickListener(
+                new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                ativarSiteLocal();
+            }
+        });
+        LinearLayout.LayoutParams siteBtnLp =
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT);
+        if (w < 420) siteBtnLp.topMargin = dp(10);
+        siteRow.addView(homeSiteLocalBtn, siteBtnLp);
+        arm.addView(siteRow, matchWrap(14));
+
+        // Resumo do sistema
+        LinearLayout resumo = homeCard(page);
+        resumo.addView(text("Resumo do Sistema", 17, INK, true));
+        homeResumoBox = row();
+        resumo.addView(hscroll(homeResumoBox), matchWrap(12));
+        atualizarHome();
+    }
+
+    private LinearLayout homeAcaoFamilia(int iconRes, String titulo,
+                                         String subtitulo) {
+        LinearLayout box = row();
+        box.setBackground(round(SOFT_PEACH, 20));
+        box.setPadding(dp(16), dp(16), dp(16), dp(16));
+        box.setClickable(true);
+        box.setFocusable(true);
+        box.setContentDescription(titulo);
+        box.addView(homeIcon(iconRes, 26));
+        LinearLayout col = pagina();
+        col.setPadding(dp(12), 0, 0, 0);
+        col.addView(text(titulo, 16, INK, true));
+        if (subtitulo != null)
+            col.addView(text(subtitulo, 13, MUTED, false));
+        box.addView(col, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        return box;
+    }
+
+    private String fonteAtual() {
+        if (ViewerSaf.temPasta(this)) return "Pasta da família";
+        if (modoNuvem) return "Google Drive (nuvem)";
+        return "Neste aparelho";
+    }
+
+    // Estado do convite: salvo = ja aceito/convidado (verde,
+    // nome da casa), nunca como se faltasse aceitar.
+    private void pintarConvite() {
+        ViewerDrive.Convite cv = ViewerDrive.conviteSalvo(this);
+        boolean aceito = cv != null;
+        String casa = aceito && !cv.casa.isEmpty() ? cv.casa
+                : "Você é convidado";
+        if (homeInviteBox != null) {
+            homeInviteBox.setBackground(round(aceito
+                    ? Color.rgb(200, 230, 205) : SOFT_PEACH, 20));
+            homeInviteTitle.setText(aceito
+                    ? "\u2713 Convite aceito" : "Aceitar convite");
+            homeInviteSub.setText(aceito ? casa
+                    : "Colar código do convite");
+            homeInviteIcon.setColorFilter(aceito
+                    ? Color.rgb(46, 125, 50) : Color.TRANSPARENT);
+            homeInviteBox.setContentDescription(aceito
+                    ? "Convite aceito: " + casa
+                    : "Aceitar convite");
+        }
+        for (Button b : inviteButtons) {
+            b.setText(aceito ? "\u2713 Convite aceito \u00b7 " + casa
+                    : "Aceitar convite");
+            b.setBackground(round(aceito
+                    ? Color.rgb(200, 230, 205) : SOFT_PEACH, 24));
+            b.setTextColor(INK);
+        }
+    }
+
+    // Estado da pasta da familia: escolhida = verde com
+    // check e nome da pasta, nao como se faltasse escolher.
+    private void pintarPasta() {
+        boolean escolhida = ViewerSaf.temPasta(this);
+        String nome = "Pasta compartilhada";
+        if (escolhida) {
+            try {
+                String docId = android.provider.DocumentsContract
+                        .getTreeDocumentId(
+                                ViewerSaf.pastaSalva(this));
+                String dec = android.net.Uri.decode(docId);
+                int barra = dec.lastIndexOf('/');
+                if (barra >= 0 && barra < dec.length() - 1)
+                    nome = dec.substring(barra + 1);
+                else if (!dec.isEmpty()) nome = dec;
+            } catch (Exception ignored) {}
+        }
+        if (homeFamiliaBox != null) {
+            homeFamiliaBox.setBackground(round(escolhida
+                    ? Color.rgb(200, 230, 205) : SOFT_PEACH, 20));
+            homeFamiliaTitle.setText(escolhida
+                    ? "\u2713 Pasta escolhida" : "Pasta da família");
+            homeFamiliaSub.setText(escolhida ? nome
+                    : "Escolher pasta da família");
+            homeFamiliaIcon.setColorFilter(escolhida
+                    ? Color.rgb(46, 125, 50) : Color.TRANSPARENT);
+            homeFamiliaBox.setContentDescription(escolhida
+                    ? "Pasta da família escolhida: " + nome
+                    : "Escolher pasta da família");
+        }
+        for (Button b : familiaButtons) {
+            b.setText(escolhida
+                    ? "\u2713 Pasta da família escolhida"
+                    : "Escolher pasta da família");
+            b.setBackground(round(escolhida
+                    ? Color.rgb(200, 230, 205) : SOFT_PEACH, 24));
+            b.setTextColor(INK);
+        }
+    }
+
+    // Repinta os campos vivos da Home com os dados reais:
+    // contagem, mais recente, fonte, presenca e resumo.
+    private void atualizarHome() {
+        pintarConvite();
+        pintarPasta();
+        if (homeStatusText == null) return;
+        long maisRecente = 0;
+        for (ViewerDrive.Segmento s : segmentos)
+            if (s.inicioMs > maisRecente) maisRecente = s.inicioMs;
+        String presenca = presenceLabel == null ? ""
+                : presenceLabel.getText().toString();
+        boolean siteAtivo = presenca.startsWith("Site local ativo");
+        java.text.NumberFormat nf = java.text.NumberFormat
+                .getInstance(new Locale("pt", "BR"));
+        if (!segmentos.isEmpty()) {
+            homeStatusDot.setBackground(round(GREEN_OK, 999));
+            homeStatusText.setText("Sincronizado \u00b7 "
+                    + nf.format(segmentos.size()) + " segmentos ("
+                    + new SimpleDateFormat("dd/MM HH:mm", Locale.US)
+                            .format(new Date(maisRecente)) + ")");
+            homeStatusSub.setText(fonteAtual() + " \u00b7 "
+                    + (siteAtivo ? "site local ativo"
+                            : presenca.contains("desligado")
+                                    ? "site local desligado"
+                                    : canais.size() + " canais"));
+            boolean hoje = inicioDoDia(maisRecente)
+                    == inicioDoDia(System.currentTimeMillis());
+            homeUltimasSub.setText((hoje ? "Hoje, "
+                    : new SimpleDateFormat("dd/MM, ", Locale.US)
+                            .format(new Date(maisRecente)))
+                    + new SimpleDateFormat("HH:mm", Locale.US)
+                            .format(new Date(maisRecente)));
+        } else {
+            homeStatusDot.setBackground(round(
+                    Color.rgb(245, 166, 35), 999));
+            String st = status == null ? ""
+                    : status.getText().toString();
+            homeStatusText.setText(st.isEmpty()
+                    ? "Sem gravações ainda" : st);
+            homeStatusSub.setText(fonteAtual());
+            homeUltimasSub.setText("Nenhuma gravação ainda");
+        }
+        homeArmazenamentoLabel.setText(fonteAtual());
+        homeSiteLocalText.setText(presenca.isEmpty()
+                ? "Site local: sem informação do gravador."
+                : presenca);
+        homeSiteLocalBtn.setVisibility(siteAtivo
+                ? View.GONE : View.VISIBLE);
+        homeResumoBox.removeAllViews();
+        String[] chips = {
+                nf.format(segmentos.size()) + " segmentos",
+                canais.size() + (canais.size() == 1
+                        ? " canal" : " canais"),
+                ViewerDrive.loggedIn(this)
+                        ? "Google conectado" : "Google desconectado",
+                siteAtivo ? "Site local ativo"
+                        : "Site local desligado"};
+        for (String c : chips) {
+            TextView chip = text(c, 13, INK, false);
+            chip.setSingleLine(true);
+            chip.setBackground(round(
+                    Color.rgb(219, 229, 240), 999));
+            chip.setPadding(dp(14), dp(7), dp(14), dp(7));
+            LinearLayout.LayoutParams lp =
+                    new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.rightMargin = dp(8);
+            homeResumoBox.addView(chip, lp);
+        }
     }
 
     private void buildAjustes(LinearLayout page) {
@@ -797,6 +1178,8 @@ public class ViewerActivity extends Activity {
         invite.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { aceitarConvite(); }
         });
+        inviteButtons.add(invite);
+        pintarConvite();
         addSpaced(actions, invite);
         Button familia = pill("Escolher pasta da família",
                 SOFT_PEACH, INK);
@@ -805,6 +1188,8 @@ public class ViewerActivity extends Activity {
                 escolherPastaFamilia();
             }
         });
+        familiaButtons.add(familia);
+        pintarPasta();
         addSpaced(actions, familia);
         Button login = botaoLogin();
         addSpaced(actions, login);
@@ -1362,6 +1747,7 @@ public class ViewerActivity extends Activity {
             status.setText("Entre com Google para ver as gravações "
                     + "da nuvem, ou use as deste aparelho.");
         }
+        atualizarHome();
     }
 
 
@@ -1395,6 +1781,7 @@ public class ViewerActivity extends Activity {
                                             ViewerActivity.this,
                                             campo.getText().toString());
                             toast("Convite aceito: " + cv.casa);
+                            atualizarHome();
                             if (ViewerSaf.temPasta(
                                     ViewerActivity.this))
                                 carregarFamilia();
@@ -1419,6 +1806,7 @@ public class ViewerActivity extends Activity {
                         android.content.DialogInterface d, int w) {
                     ViewerDrive.esquecerConvite(ViewerActivity.this);
                     toast("Convite esquecido.");
+                    atualizarHome();
                 }
             });
         b.show();
@@ -1494,6 +1882,7 @@ public class ViewerActivity extends Activity {
                         android.content.DialogInterface d, int w) {
                     ViewerSaf.esquecerPasta(ViewerActivity.this);
                     toast("Pasta da família esquecida.");
+                    atualizarHome();
                     refreshStatus();
                     if (ViewerDrive.loggedIn(ViewerActivity.this))
                         carregarNuvem();
@@ -1671,6 +2060,7 @@ public class ViewerActivity extends Activity {
         try {
             ViewerSaf.guardarPasta(this, data.getData());
             toast("Pasta da família guardada.");
+            atualizarHome();
             carregarFamilia();
             mostrarAba(1);
         } catch (Exception e) {
@@ -1892,6 +2282,7 @@ public class ViewerActivity extends Activity {
     private void mostrarPresenca(ViewerDrive.Presenca p) {
         if (p == null) {
             presenceLabel.setText("");
+            atualizarHome();
             return;
         }
         if (p.online && !p.localUrl.isEmpty())
@@ -1903,6 +2294,7 @@ public class ViewerActivity extends Activity {
         else
             presenceLabel.setText("Site local desligado no aparelho "
                     + "gravador. Use \"Ativar site local\".");
+        atualizarHome();
     }
 
     private void derivarCanais() {
@@ -1998,6 +2390,7 @@ public class ViewerActivity extends Activity {
         atualizarBotaoDia();
         aplicarTimeline(TimelineMath.ZOOM_LEVELS[2]);
         atualizarRelogio();
+        atualizarHome();
     }
 
     private void renderCanais() {
