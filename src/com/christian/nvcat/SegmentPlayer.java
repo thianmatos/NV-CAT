@@ -159,7 +159,7 @@ public class SegmentPlayer {
                                     .setChannelMask(chMask)
                                     .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                                     .build(),
-                            Math.max(minBuf, rate * channels * 2),
+                            Math.max(minBuf, rate * channels),
                             AudioTrack.MODE_STREAM,
                             AudioManager.AUDIO_SESSION_ID_GENERATE);
                     track.play();
@@ -218,7 +218,7 @@ public class SegmentPlayer {
                         }
                         boolean fed = false;
                         if (idx < samples.size()
-                                && samples.get(idx).ptsUs <= pos + 300000) {
+                                && samples.get(idx).ptsUs <= pos + 80000) {
                             Fmp4.Sample sm = samples.get(idx);
                             int inIdx = dec.dequeueInputBuffer(5000);
                             if (inIdx >= 0) {

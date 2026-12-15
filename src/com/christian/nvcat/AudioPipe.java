@@ -41,7 +41,10 @@ public class AudioPipe {
     private boolean decoderFailed = false;
     private long pcmSamplesFed = 0;
     private long firstPcmNano = 0;
-    private long nextPcmNano = 0; // quando o proximo pacote deveria chegar
+    private long nextPcmNano = 0; // legado
+    private long lastRtpTs = -1;
+    private int lastPayloadSamples = 0;
+    private long silenceFilledSamples = 0;
     public long packets = 0;
     public long aacFrames = 0;
 
@@ -92,7 +95,8 @@ public class AudioPipe {
     }
 
     // Payload RTP de audio (sem cabecalho RTP).
-    public synchronized void process(byte[] data, int offset, int len) {
+    public synchronized void process(byte[] data, int offset, int len) { process(data, offset, len, -1); }
+    public synchronized void process(byte[] data, int offset, int len, long rtpTs) {
         if (len <= 0 || codec == CODEC_NONE) return;
         packets++;
         try {
@@ -110,6 +114,21 @@ public class AudioPipe {
                 // e jitter, nao buraco de amostras. Preencher com
                 // silencio somava atraso permanente a cada stall
                 // (catraca v1.21). Timeline = contagem de amostras.
+                // Buraco CONFIRMADO pelo timestamp RTP (camera
+                // descartou amostras no stall): preenche silencio
+                // exato. Jitter de chegada nao preenche (catraca).
+                if (rtpTs >= 0 && lastRtpTs >= 0 && encoder != null) {
+                    int delta = (int) (rtpTs - lastRtpTs);
+                    int missing = delta - lastPayloadSamples;
+                    if (missing > 0 && missing <= sampleRate * 2) {
+                        encodePcm(new byte[missing * channels * 2]);
+                        silenceFilledSamples += missing;
+                        if (silenceFilledSamples % (sampleRate / 2) < missing)
+                            DiagLog.log("Audio: silencio RTP +" + missing
+                                    + " amostras (total " + silenceFilledSamples + ").");
+                    }
+                }
+                if (rtpTs >= 0) { lastRtpTs = rtpTs; lastPayloadSamples = len; }
                 long agora = System.nanoTime();
                 if (firstPcmNano != 0) {
                     long timelineNano = firstPcmNano

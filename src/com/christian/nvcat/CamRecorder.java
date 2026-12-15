@@ -3205,8 +3205,11 @@ public class CamRecorder {
                             | (data[aoff + 3] & 0xFF);
                     aoff += 4 + extLen * 4;
                 }
-                if (aoff < len && audioPipeF != null)
-                    audioPipeF.process(data, aoff, len - aoff);
+                if (aoff < len && audioPipeF != null) {
+                    long aRtpTs = ((long) (data[4] & 0xFF) << 24) | ((data[5] & 0xFF) << 16)
+                            | ((data[6] & 0xFF) << 8) | (data[7] & 0xFF);
+                    audioPipeF.process(data, aoff, len - aoff, aRtpTs);
+                }
                 continue;
             }
             int cc = data[0] & 0x0F;

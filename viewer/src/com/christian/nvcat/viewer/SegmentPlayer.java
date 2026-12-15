@@ -45,6 +45,7 @@ public class SegmentPlayer {
     private volatile float speed = 1f;
     private volatile long durationUs = 0;
     private volatile long positionUs = 0;
+    private volatile boolean firstFrameShown = false;
     private volatile long seekToUs = -1;
     // v0.27: segmento ainda gravando (.part fMP4): ao alcancar o
     // ultimo fragmento inteiro, relê o arquivo e continua nos
@@ -158,7 +159,7 @@ public class SegmentPlayer {
                                     .setChannelMask(chMask)
                                     .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                                     .build(),
-                            Math.max(minBuf, rate),
+                            Math.max(minBuf, rate * channels),
                             AudioTrack.MODE_STREAM,
                             AudioManager.AUDIO_SESSION_ID_GENERATE);
                     track.play();
@@ -169,7 +170,7 @@ public class SegmentPlayer {
                         long pos = positionUs;
                         // Busca detectada: posicao saltou para tras ou
                         // muito alem da amostra atual.
-                        if (lastPos >= 0 && (pos < lastPos - 500000
+                        if (lastPos >= 0 && (pos < lastPos - 500000 || pos > lastPos + 500000
                                 || (idx < samples.size()
                                         && samples.get(idx).ptsUs > pos + 3000000))) {
                             idx = 0;
@@ -186,7 +187,7 @@ public class SegmentPlayer {
                             } catch (Exception ignored) {}
                         }
                         lastPos = pos;
-                        if (paused || speed != 1f || seekToUs >= 0) {
+                        if (paused || speed != 1f || seekToUs >= 0 || !firstFrameShown) {
                             // Pause+flush de verdade: sem isso o
                             // buffer do AudioTrack continuava
                             // tocando apos pausar e voltava fora
@@ -217,7 +218,7 @@ public class SegmentPlayer {
                         }
                         boolean fed = false;
                         if (idx < samples.size()
-                                && samples.get(idx).ptsUs <= pos + 300000) {
+                                && samples.get(idx).ptsUs <= pos + 80000) {
                             Fmp4.Sample sm = samples.get(idx);
                             int inIdx = dec.dequeueInputBuffer(5000);
                             if (inIdx >= 0) {
@@ -248,9 +249,14 @@ public class SegmentPlayer {
                                     // so parte: o resto e descartado
                                     // (nao bloqueia a sincronia), mas
                                     // agora e contado e logado.
-                                    int written = track.write(pcm, 0,
-                                            pcm.length,
-                                            AudioTrack.WRITE_NON_BLOCKING);
+                                    int written = 0;
+                                    while (written < pcm.length) {
+                                        int w = track.write(pcm, written,
+                                                pcm.length - written,
+                                                AudioTrack.WRITE_BLOCKING);
+                                        if (w <= 0) { written = w; break; }
+                                        written += w;
+                                    }
                                     if (written < 0) {
                                         audioWriteErrors++;
                                         audioDiscardEvents++;
@@ -506,7 +512,7 @@ public class SegmentPlayer {
                     if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
                         outputDone = true;
                     } else {
-                        positionUs = info.presentationTimeUs;
+                        positionUs = info.presentationTimeUs; firstFrameShown = true;
                         // ritmo com rebase anti-rajada (ver Pacing)
                         pacing.onFrame(info.presentationTimeUs);
                     }
@@ -1098,7 +1104,7 @@ public class SegmentPlayer {
                                     + totalFed + " alimentados, "
                                     + totalDecoded + " decodificados)");
                         }
-                        positionUs = outInfo.presentationTimeUs;
+                        positionUs = outInfo.presentationTimeUs; firstFrameShown = true;
                         // ritmo com rebase anti-rajada (ver Pacing);
                         // pre-roll/legado nao passa aqui (release
                         // sem exibir acima), so quadro exibido.
