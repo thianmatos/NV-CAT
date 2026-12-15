@@ -216,13 +216,20 @@ public class ViewerSaf {
         // provedores (Drive) so refrescam a listagem
         // quando notificados / ao sincronizar.
         try {
-            ctx.getContentResolver().notifyChange(tree, null);
+            // NOTIFY_SYNC_TO_NETWORK pede ao provedor (Drive)
+            // sincronizar com a rede em vez de servir cache:
+            // sintoma 15/12 06:16, index+listagem parados nas
+            // 05:03 com uploads ok (mesclados=0, tudo velho).
+            int flags = Build.VERSION.SDK_INT >= 24
+                    ? android.content.ContentResolver
+                            .NOTIFY_SYNC_TO_NETWORK : 0;
+            ctx.getContentResolver().notifyChange(tree, null, flags);
             ctx.getContentResolver().notifyChange(
                     DocumentsContract
                             .buildChildDocumentsUriUsingTree(tree,
                                     DocumentsContract
                                             .getTreeDocumentId(tree)),
-                    null);
+                    null, flags);
         } catch (Exception ignored) {}
         List<Entrada> arquivos = varrer(ctx, tree);
         Resultado r = new Resultado();
@@ -335,6 +342,36 @@ public class ViewerSaf {
                     r.mesclados++;
                 }
             }
+        }
+        // Segunda fonte do indice: API do Drive (codigo do
+        // convite / casa propria). Se o provedor SAF estiver
+        // com cache velho inteiro (index.json incluido), a
+        // API pode trazer o index fresco e a timeline anda;
+        // tocar no segmento revarre a arvore antes do fileId.
+        try {
+            ViewerDrive.Indice viaApi = ViewerDrive.lerIndice(ctx);
+            if (viaApi != null) {
+                int novos = 0; long apiRecente = 0;
+                for (ViewerDrive.Segmento sg : viaApi.segmentos) {
+                    if (sg.inicioMs > apiRecente)
+                        apiRecente = sg.inicioMs;
+                    if (vistos.add(sg.canal + "@"
+                            + (sg.inicioMs / 1000))) {
+                        r.indice.segmentos.add(sg);
+                        r.mesclados++; novos++;
+                    }
+                }
+                if (r.indice.canais.isEmpty())
+                    r.indice.canais.addAll(viaApi.canais);
+                DiagLog.log("Viewer SAF index via API: segmentos="
+                        + viaApi.segmentos.size() + " novos=" + novos
+                        + " maisRecente=" + apiRecente);
+            } else {
+                DiagLog.log("Viewer SAF index via API: sem "
+                        + "resposta (drive.file/login)");
+            }
+        } catch (Exception ex) {
+            DiagLog.log("Viewer SAF index via API: " + ex);
         }
         for (ViewerDrive.Segmento sg : r.indice.segmentos)
             if (sg.inicioMs > r.maisRecenteMs)

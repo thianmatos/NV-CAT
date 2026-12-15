@@ -774,6 +774,20 @@ public class ViewerActivity extends Activity {
             }
         });
         addSpaced(actions, shareLog);
+        Button copyLog = pill("Copiar registro", SOFT_BLUE, INK);
+        copyLog.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                String all = DiagLog.all();
+                android.content.ClipboardManager cm =
+                        (android.content.ClipboardManager)
+                        getSystemService(CLIPBOARD_SERVICE);
+                cm.setPrimaryClip(android.content.ClipData
+                        .newPlainText("NV-CAT Viewer registro", all));
+                toast("Registro copiado (" + all.length()
+                        + " caracteres). Cole na conversa.");
+            }
+        });
+        addSpaced(actions, copyLog);
         page.addView(actions);
         page.addView(text("NV-CAT Viewer · By @thianmatos\n"
                 + "Só assistir: sem ao vivo, sem gravar câmeras. "
