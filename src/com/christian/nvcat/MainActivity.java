@@ -1895,41 +1895,45 @@ public class MainActivity extends Activity {
                                   final String assetName) {
         final Dialog dialog = new Dialog(this);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        // Tela pequena/baixa: janela compacta, caixa de novidades
+        // com altura maxima e rolagem interna, botoes sempre
+        // visiveis embaixo (lista longa nao empurra o instalar
+        // para fora da tela).
+        final boolean compact = !isTv() && (screenHeightDp() < 640
+                || screenWidthDp() < 360);
         FrameLayout outer = new FrameLayout(this);
-        outer.setPadding(dp(18), dp(18), dp(18), dp(18));
+        int outerPad = dp(compact ? 12 : 18);
+        outer.setPadding(outerPad, outerPad, outerPad, outerPad);
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         GradientDrawable cardBg = rounded(Color.WHITE, 28);
         cardBg.setStroke(dp(1), Color.rgb(226, 232, 240));
         card.setBackground(cardBg);
-        card.setPadding(dp(isTv() ? 40 : 26), dp(isTv() ? 22 : 28),
-                dp(isTv() ? 40 : 26), dp(isTv() ? 20 : 24));
+        card.setPadding(dp(isTv() ? 40 : compact ? 20 : 26),
+                dp(isTv() ? 22 : compact ? 18 : 28),
+                dp(isTv() ? 40 : compact ? 20 : 26),
+                dp(isTv() ? 20 : compact ? 16 : 24));
         if (isTv()) card.setElevation(dp(12));
-
-        ScrollView scroll = new ScrollView(this);
-        LinearLayout inner = new LinearLayout(this);
-        inner.setOrientation(LinearLayout.VERTICAL);
-        scroll.addView(inner);
 
         ImageView logo = new ImageView(this);
         logo.setImageResource(R.drawable.splash_black);
         logo.setAdjustViewBounds(true);
         logo.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        int logoW = dp(isTv() ? 56 : 64);
+        int logoW = dp(isTv() ? 56 : compact ? 44 : 64);
         int logoH = Math.round(logoW * 833f / 547f);
         LinearLayout.LayoutParams logoLp =
                 new LinearLayout.LayoutParams(logoW, logoH);
         logoLp.gravity = Gravity.CENTER_HORIZONTAL;
-        inner.addView(logo, logoLp);
+        card.addView(logo, logoLp);
 
         TextView title = new TextView(this);
         title.setText("Nova atualização disponível");
-        title.setTextSize(isTv() ? 26 : 23);
+        title.setTextSize(isTv() ? 26 : compact ? 20 : 23);
         title.setTextColor(Color.rgb(17, 24, 39));
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams titleLp = matchWrap(isTv() ? 10 : 16);
-        inner.addView(title, titleLp);
+        LinearLayout.LayoutParams titleLp = matchWrap(isTv() ? 10 : compact ? 10 : 16);
+        card.addView(title, titleLp);
 
         TextView pill = new TextView(this);
         String sizeText = formatSize(size);
@@ -1942,13 +1946,14 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         pillLp.gravity = Gravity.CENTER_HORIZONTAL;
-        pillLp.topMargin = dp(isTv() ? 8 : 12);
-        inner.addView(pill, pillLp);
+        pillLp.topMargin = dp(isTv() ? 8 : compact ? 8 : 12);
+        card.addView(pill, pillLp);
 
         LinearLayout notes = new LinearLayout(this);
         notes.setOrientation(LinearLayout.VERTICAL);
         notes.setBackground(rounded(Color.rgb(241, 245, 249), 18));
-        notes.setPadding(dp(18), dp(14), dp(18), dp(14));
+        notes.setPadding(dp(compact ? 14 : 18), dp(compact ? 10 : 14),
+                dp(compact ? 14 : 18), dp(compact ? 10 : 14));
         TextView notesTitle = new TextView(this);
         notesTitle.setText("O que há de novo:");
         notesTitle.setTextSize(isTv() ? 17 : 16);
@@ -1963,26 +1968,37 @@ public class MainActivity extends Activity {
             LinearLayout.LayoutParams blp = matchWrap(6);
             notes.addView(b, blp);
         }
-        inner.addView(notes, matchWrap(isTv() ? 14 : 20));
-        card.addView(scroll, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT));
+        // Altura maxima da caixa: o que sobra da tela depois do
+        // cabecalho e dos botoes. Passou disso, rola por dentro.
+        final int notesMaxDp = Math.max(72, Math.min(
+                isTv() ? 320 : 260,
+                screenHeightDp() - (compact ? 292 : 356)));
+        ScrollView notesScroll = new ScrollView(this) {
+            @Override protected void onMeasure(int wSpec, int hSpec) {
+                super.onMeasure(wSpec, MeasureSpec.makeMeasureSpec(
+                        dp(notesMaxDp), MeasureSpec.AT_MOST));
+            }
+        };
+        notesScroll.setScrollbarFadingEnabled(false);
+        notesScroll.addView(notes);
+        card.addView(notesScroll,
+                matchWrap(isTv() ? 14 : compact ? 12 : 20));
 
         LinearLayout buttons = new LinearLayout(this);
         buttons.setOrientation(LinearLayout.HORIZONTAL);
         final Button later = pillButton("Atualizar depois",
                 Color.rgb(237, 242, 247), Color.rgb(17, 24, 39));
-        later.setTextSize(isTv() ? 17 : 15);
+        later.setTextSize(isTv() ? 17 : compact ? 13.5f : 15);
         final Button now = pillButton("Atualizar agora",
                 Color.rgb(17, 17, 17), Color.WHITE);
-        now.setTextSize(isTv() ? 17 : 15);
+        now.setTextSize(isTv() ? 17 : compact ? 13.5f : 15);
         LinearLayout.LayoutParams laterLp = new LinearLayout.LayoutParams(
-                0, dp(isTv() ? 56 : 52), 1f);
+                0, dp(isTv() ? 56 : compact ? 48 : 52), 1f);
         laterLp.rightMargin = dp(10);
         buttons.addView(later, laterLp);
         buttons.addView(now, new LinearLayout.LayoutParams(
-                0, dp(isTv() ? 56 : 52), 1f));
-        card.addView(buttons, matchWrap(isTv() ? 14 : 20));
+                0, dp(isTv() ? 56 : compact ? 48 : 52), 1f));
+        card.addView(buttons, matchWrap(isTv() ? 14 : compact ? 12 : 20));
 
         later.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { dialog.dismiss(); }
