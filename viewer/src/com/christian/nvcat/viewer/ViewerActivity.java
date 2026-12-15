@@ -2806,6 +2806,10 @@ public class ViewerActivity extends Activity {
     private void cacheUpdateAvailable(String version, long size,
                                       String body, String url,
                                       String name) {
+        if (version == null || version.isEmpty()
+                || compareVersions(version, appVersion()) <= 0) {
+            clearCachedUpdate(); return;
+        }
         prefs().edit()
                 .putString("update_avail_version", version)
                 .putLong("update_avail_size", size)
@@ -2826,6 +2830,31 @@ public class ViewerActivity extends Activity {
     private void refreshUpdateBanner() {
         if (updateBanner == null || updateBannerText == null) return;
         String pendVer = prefs().getString("update_pending_version", "");
+        // Cache velho pode guardar a TAG da release (que anda mais
+        // rapido que o app) em vez da versao do arquivo oferecido:
+        // a faixa ficava para sempre apos atualizar. A versao real
+        // e a do nome do asset; corrige/limpa antes de mostrar.
+        String availVer = prefs().getString("update_avail_version", "");
+        String availName = prefs().getString("update_avail_name", "");
+        java.util.regex.Matcher am = java.util.regex.Pattern
+                .compile("(?i)\\.v(\\d+\\.\\d+(?:\\.\\d+)?)\\.apk$")
+                .matcher(availName);
+        if (am.find() && !am.group(1).equals(availVer)) {
+            availVer = am.group(1);
+            prefs().edit().putString("update_avail_version", availVer).apply();
+        }
+        if (!availVer.isEmpty()
+                && compareVersions(availVer, appVersion()) <= 0) {
+            prefs().edit().remove("update_avail_version")
+                    .remove("update_avail_size").remove("update_avail_body")
+                    .remove("update_avail_url").remove("update_avail_name")
+                    .apply();
+        }
+        if (!pendVer.isEmpty()
+                && compareVersions(pendVer, appVersion()) <= 0) {
+            pendingDownloadedApk(); // apaga arquivo e limpa pendente
+            pendVer = "";
+        }
         boolean baixada = !pendVer.isEmpty()
                 && compareVersions(pendVer, appVersion()) > 0
                 && pendingDownloadedApk() != null;
@@ -2844,7 +2873,10 @@ public class ViewerActivity extends Activity {
         if (pendingDownloadedApk() != null) { onLogoUpdateTap(); return; }
         String ver = prefs().getString("update_avail_version", "");
         String url = prefs().getString("update_avail_url", "");
-        if (ver.isEmpty() || url.isEmpty()) { checkForUpdate(true); return; }
+        if (ver.isEmpty() || url.isEmpty()
+                || compareVersions(ver, appVersion()) <= 0) {
+            clearCachedUpdate(); checkForUpdate(true); return;
+        }
         showUpdateDialog(ver, prefs().getLong("update_avail_size", 0),
                 prefs().getString("update_avail_body", ""), url,
                 prefs().getString("update_avail_name", ""));

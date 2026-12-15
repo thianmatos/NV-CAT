@@ -1552,6 +1552,10 @@ public class MainActivity extends Activity {
     private void cacheUpdateAvailable(String version, long size,
                                       String body, String url,
                                       String name) {
+        if (version == null || version.isEmpty()
+                || compareVersions(version, appVersion()) <= 0) {
+            clearCachedUpdate(); return;
+        }
         prefs().edit()
                 .putString("update_avail_version", version)
                 .putLong("update_avail_size", size)
@@ -1572,6 +1576,31 @@ public class MainActivity extends Activity {
     private void refreshUpdateBanner() {
         if (updateBanner == null || updateBannerText == null) return;
         String pendVer = prefs().getString("update_pending_version", "");
+        // Cache velho pode guardar a TAG da release (que anda mais
+        // rapido que o app) em vez da versao do arquivo oferecido:
+        // a faixa ficava para sempre apos atualizar. A versao real
+        // e a do nome do asset; corrige/limpa antes de mostrar.
+        String availVer = prefs().getString("update_avail_version", "");
+        String availName = prefs().getString("update_avail_name", "");
+        java.util.regex.Matcher am = java.util.regex.Pattern
+                .compile("(?i)\\.v(\\d+\\.\\d+(?:\\.\\d+)?)\\.apk$")
+                .matcher(availName);
+        if (am.find() && !am.group(1).equals(availVer)) {
+            availVer = am.group(1);
+            prefs().edit().putString("update_avail_version", availVer).apply();
+        }
+        if (!availVer.isEmpty()
+                && compareVersions(availVer, appVersion()) <= 0) {
+            prefs().edit().remove("update_avail_version")
+                    .remove("update_avail_size").remove("update_avail_body")
+                    .remove("update_avail_url").remove("update_avail_name")
+                    .apply();
+        }
+        if (!pendVer.isEmpty()
+                && compareVersions(pendVer, appVersion()) <= 0) {
+            pendingDownloadedApk(); // apaga arquivo e limpa pendente
+            pendVer = "";
+        }
         boolean baixada = !pendVer.isEmpty()
                 && compareVersions(pendVer, appVersion()) > 0
                 && pendingDownloadedApk() != null;
@@ -1590,7 +1619,10 @@ public class MainActivity extends Activity {
         if (pendingDownloadedApk() != null) { onLogoUpdateTap(); return; }
         String ver = prefs().getString("update_avail_version", "");
         String url = prefs().getString("update_avail_url", "");
-        if (ver.isEmpty() || url.isEmpty()) { checkForUpdate(true); return; }
+        if (ver.isEmpty() || url.isEmpty()
+                || compareVersions(ver, appVersion()) <= 0) {
+            clearCachedUpdate(); checkForUpdate(true); return;
+        }
         showUpdateDialog(ver, prefs().getLong("update_avail_size", 0),
                 prefs().getString("update_avail_body", ""), url,
                 prefs().getString("update_avail_name", ""));
@@ -1775,7 +1807,7 @@ public class MainActivity extends Activity {
         if (manual) toast("Verificando atualização…");
         new Thread(new Runnable() {
             @Override public void run() {
-                String tag = null, body = "", assetUrl = null, assetName = "";
+                String tag = null, body = "", assetUrl = null, assetName = "", assetVersion = "";
                 long assetSize = 0;
                 String error = null;
                 try {
@@ -1797,27 +1829,35 @@ public class MainActivity extends Activity {
                     tag = j.optString("tag_name", "");
                     body = j.optString("body", "");
                     org.json.JSONArray assets = j.optJSONArray("assets");
-                    String bestUrl = null, bestName = "";
+                    String bestUrl = null, bestName = "", bestVer = "";
                     long bestSize = 0;
-                    int bestScore = -1;
                     if (assets != null) {
                         for (int i = 0; i < assets.length(); i++) {
                             org.json.JSONObject a = assets.optJSONObject(i);
                             if (a == null) continue;
                             String name = a.optString("name", "");
-                            if (!name.toLowerCase(Locale.US).endsWith(".apk")) continue;
                             String lower = name.toLowerCase(Locale.US);
-                            // Canal pelo pacote: TV so asset tv, Teste
-                            // so asset teste, oficial exclui os dois.
+                            if (!lower.endsWith(".apk")) continue;
+                            // Canal pelo pacote; Viewer nunca e o
+                            // gravador. A versao comparada e a do
+                            // ARQUIVO (NV-CAT.vX.Y.apk), nao a tag da
+                            // release: a tag anda mais rapido que o
+                            // gravador e a faixa nunca sumia.
                             String pkg = getPackageName();
+                            if (lower.contains("viewer")) continue;
                             boolean isTvAsset = lower.contains("tv");
                             boolean isTesteAsset = lower.contains("teste");
                             if (pkg.endsWith(".tv")) { if (!isTvAsset) continue; }
                             else if (pkg.endsWith(".teste")) { if (!isTesteAsset) continue; }
                             else if (isTvAsset || isTesteAsset) continue;
-                            int score = 2;
-                            if (score > bestScore) {
-                                bestScore = score;
+                            java.util.regex.Matcher m = java.util.regex.Pattern
+                                    .compile("(?i)\\.v(\\d+\\.\\d+(?:\\.\\d+)?)\\.apk$")
+                                    .matcher(name);
+                            if (!m.find()) continue;
+                            String ver = m.group(1);
+                            if (bestVer.isEmpty()
+                                    || compareVersions(ver, bestVer) > 0) {
+                                bestVer = ver;
                                 bestUrl = a.optString("browser_download_url", null);
                                 bestName = name;
                                 bestSize = a.optLong("size", 0);
@@ -1825,13 +1865,15 @@ public class MainActivity extends Activity {
                         }
                     }
                     assetUrl = bestUrl; assetName = bestName; assetSize = bestSize;
+                    assetVersion = bestVer;
                 } catch (Exception e) {
                     error = String.valueOf(e.getMessage());
                 }
                 prefs().edit().putLong("update_last_check",
                         System.currentTimeMillis()).apply();
                 final String fTag = tag, fBody = body, fUrl = assetUrl,
-                        fName = assetName, fError = error;
+                        fName = assetName, fError = error,
+                        fAssetVersion = assetVersion;
                 final long fSize = assetSize;
                 handler.post(new Runnable() {
                     @Override public void run() {
@@ -1843,8 +1885,7 @@ public class MainActivity extends Activity {
                                 toast("Não foi possível verificar a atualização agora.");
                             return;
                         }
-                        String latest = fTag.startsWith("v")
-                                ? fTag.substring(1) : fTag;
+                        String latest = fAssetVersion;
                         DiagLog.log("Atualizacao: instalada=" + appVersion()
                                 + " ultima=" + latest);
                         if (compareVersions(latest, appVersion()) > 0
@@ -1856,7 +1897,8 @@ public class MainActivity extends Activity {
                             // Manual (logo): janela completa.
                             if (manual) showUpdateDialog(latest, fSize,
                                     fBody, fUrl, fName);
-                        } else if (compareVersions(latest, appVersion()) <= 0) {
+                        } else if (!latest.isEmpty()
+                                && compareVersions(latest, appVersion()) <= 0) {
                             clearCachedUpdate();
                             if (manual)
                                 toast("Você já está na versão mais recente");
