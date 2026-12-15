@@ -569,9 +569,57 @@ public class MainActivity extends Activity {
         return out;
     }
 
+    // v1.22: por que o processo anterior morreu (Android 11+).
+    // Responde "o app fechou sozinho" sem depender do registro:
+    // LOW_MEMORY, CRASH, ANR, USER_REQUESTED, SIGNALED etc.
+    private void logMotivoFechamentoAnterior() {
+        if (android.os.Build.VERSION.SDK_INT < 30) return;
+        try {
+            android.app.ActivityManager am = (android.app.ActivityManager)
+                    getSystemService(ACTIVITY_SERVICE);
+            java.util.List<android.app.ApplicationExitInfo> lista =
+                    am.getHistoricalProcessExitReasons(getPackageName(), 0, 3);
+            for (android.app.ApplicationExitInfo info : lista) {
+                DiagLog.log("Fechamento anterior: motivo=" + info.getReason()
+                        + " (" + nomeMotivoSaida(info.getReason()) + ")"
+                        + " status=" + info.getStatus()
+                        + " importancia=" + info.getImportance()
+                        + " rss=" + (info.getRss() / 1024) + "KB"
+                        + " pss=" + (info.getPss() / 1024) + "KB"
+                        + " quando=" + new java.text.SimpleDateFormat(
+                                "dd/MM HH:mm:ss", java.util.Locale.US)
+                                .format(new java.util.Date(info.getTimestamp()))
+                        + " desc=" + info.getDescription());
+            }
+        } catch (Exception e) {
+            DiagLog.log("Fechamento anterior: nao consegui ler (" + e + ")");
+        }
+    }
+
+    private static String nomeMotivoSaida(int r) {
+        switch (r) {
+            case android.app.ApplicationExitInfo.REASON_EXIT_SELF: return "saiu sozinho";
+            case android.app.ApplicationExitInfo.REASON_SIGNALED: return "morto por sinal";
+            case android.app.ApplicationExitInfo.REASON_LOW_MEMORY: return "FALTA DE MEMORIA";
+            case android.app.ApplicationExitInfo.REASON_CRASH: return "CRASH";
+            case android.app.ApplicationExitInfo.REASON_CRASH_NATIVE: return "CRASH nativo";
+            case android.app.ApplicationExitInfo.REASON_ANR: return "ANR (travou)";
+            case android.app.ApplicationExitInfo.REASON_INITIALIZATION_FAILURE: return "falha ao iniciar";
+            case android.app.ApplicationExitInfo.REASON_PERMISSION_CHANGE: return "permissao mudou";
+            case android.app.ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE: return "uso excessivo de recurso";
+            case android.app.ApplicationExitInfo.REASON_USER_REQUESTED: return "usuario fechou";
+            case android.app.ApplicationExitInfo.REASON_USER_STOPPED: return "usuario forcou parada";
+            case android.app.ApplicationExitInfo.REASON_DEPENDENCY_DIED: return "dependencia morreu";
+            case android.app.ApplicationExitInfo.REASON_OTHER: return "outro";
+            default: return "codigo " + r;
+        }
+    }
+
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
+        DiagLog.init(this);
         MemProfile.init(this);
+        logMotivoFechamentoAnterior();
         // Som de fotografia pre-carregado (load assincrono).
         try {
             shutterSound = new MediaActionSound();
@@ -4081,7 +4129,10 @@ public class MainActivity extends Activity {
         legacyToggle.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 boolean turnOn = !chLegacy(ch);
-                prefs().edit().putBoolean("ch" + ch + "_legacy", turnOn).commit();
+                // Camera antiga e conversao andam juntas: quem
+                // nao manda quadro-chave fica preto na gravacao.
+                prefs().edit().putBoolean("ch" + ch + "_legacy", turnOn)
+                        .putBoolean("ch" + ch + "_convert", turnOn).commit();
                 DiagLog.log("Camera antiga (sem quadro-chave) canal "
                         + (ch + 1) + " " + (turnOn ? "LIGADA" : "DESLIGADA")
                         + " em Editar.");
@@ -4093,9 +4144,42 @@ public class MainActivity extends Activity {
         });
         box.addView(legacyToggle, matchWrap(10));
         box.addView(text("Ligue só para câmera antiga que não manda "
-                + "quadro-chave (tela verde na reprodução). O app "
+                + "quadro-chave (tela verde/preta na gravação). Liga "
+                + "junto a conversão da gravação. O app "
                 + "também detecta sozinho; as outras câmeras não "
                 + "são afetadas.", 12, muted(), false), matchWrap(10));
+
+        // v1.22: converter gravacao da camera antiga (tela preta
+        // no site/gravacao, ao vivo normal).
+        Button convertToggle = pillButton(
+                prefs().getBoolean("ch" + ch + "_convert", false)
+                ? "Converter gravação (tela preta): LIGADA (toque para desligar)"
+                : "Converter gravação (tela preta): desligada (toque para ligar)",
+                softPeach(), fg());
+        convertToggle.setTextSize(13 * tvTextScale());
+        convertToggle.setGravity(Gravity.CENTER);
+        convertToggle.setMaxLines(2);
+        convertToggle.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                boolean turnOn = !prefs().getBoolean(
+                        "ch" + ch + "_convert", false);
+                prefs().edit().putBoolean("ch" + ch + "_convert", turnOn)
+                        .commit();
+                DiagLog.log("Converter gravacao canal " + (ch + 1) + " "
+                        + (turnOn ? "LIGADA" : "DESLIGADA") + " em Editar.");
+                toast(turnOn
+                        ? "Conversão ligada: gravação desta câmera será convertida ao fechar cada segmento."
+                        : "Conversão desligada neste canal.");
+                showScreen(4);
+            }
+        });
+        box.addView(convertToggle, matchWrap(10));
+        box.addView(text("Ligue se esta câmera aparece normal no ao "
+                + "vivo, mas a gravação fica preta no site/app "
+                + "(câmera antiga sem quadro-chave). Cada segmento é "
+                + "convertido com quadro-chave antes de subir. Usa "
+                + "mais processamento só neste canal.", 12, muted(),
+                false), matchWrap(10));
 
         if (!chMac(ch).isEmpty()) {
             Button unbind = oneLine(pillButton("Desvincular MAC registrado", softPink(), fg()), 14);

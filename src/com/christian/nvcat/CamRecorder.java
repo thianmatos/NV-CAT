@@ -3798,6 +3798,52 @@ public class CamRecorder {
                     done.getAbsolutePath())) done.delete();
             return null;
         }
+        // v1.22: conversao da camera antiga (tela preta) em thread
+        // propria, antes de enfileirar/publicar; loop de quadros
+        // nunca espera a conversao.
+        boolean convert = false;
+        try {
+            convert = session.appContext != null && session.appContext
+                    .getSharedPreferences("nvcat", Context.MODE_PRIVATE)
+                    .getBoolean("ch" + session.channel + "_convert", false);
+        } catch (Exception ignored) {}
+        if (convert) {
+            final File toConvert = done;
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    File converted = SegmentConverter.convert(toConvert);
+                    if (converted != null) {
+                        File bak = new File(toConvert.getParentFile(),
+                                toConvert.getName() + ".orig");
+                        if (toConvert.renameTo(bak)
+                                && converted.renameTo(toConvert)) {
+                            // .orig fica p/ aquecer a conversao do
+                            // proximo segmento; apaga os mais velhos.
+                            try {
+                                File[] sib = toConvert.getParentFile()
+                                        .listFiles();
+                                if (sib != null) for (File f : sib)
+                                    if (f.getName().endsWith(".mp4.orig")
+                                            && !f.getName().equals(
+                                                    bak.getName()))
+                                        f.delete();
+                            } catch (Exception ignored) {}
+                            log(session, "Segmento convertido (quadro-chave): "
+                                    + toConvert.getName());
+                        } else {
+                            bak.renameTo(toConvert);
+                            converted.delete();
+                        }
+                    }
+                    finishClosedSegment(toConvert, session);
+                }
+            }, "nvcat-convert-" + (session.channel + 1)).start();
+            return done;
+        }
+        return finishClosedSegment(done, session);
+    }
+
+    private static File finishClosedSegment(File done, final Session session) {
         // v1.04-teste: Google Drive -- segmento fechado entra na
         // fila persistente de upload (DriveStorage). No modo Drive
         // ele fica no interno aguardando subir (copia local nao e
