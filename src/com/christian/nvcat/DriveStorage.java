@@ -1219,6 +1219,80 @@ public final class DriveStorage {
         return true;
     }
 
+    // Compartilhamento pos-reconstrucao (campo 15/12/2026 07:28):
+    // a reconstrucao do index trouxe de volta ~2200 segmentos,
+    // mas eles nao tinham permissao individual p/ o convidado
+    // (o retroativo de 500 ja estava marcado feito ANTES da
+    // reconstrucao), entao tocar num segmento mesclado dava
+    // HTTP 404 no Viewer. Correcao: apos reconstruir (automatica
+    // ou botao manual), enfileirar reader p/ TODOS os segmentos
+    // do index ainda nao compartilhados com cada convidado.
+    // Marcador por segmento+convidado = drive-share-perms.tsv
+    // (ja aplicado) + a propria fila (pendente): repetir a
+    // chamada nao duplica. Mais recentes primeiro (sao os que
+    // a familia toca), ritmo do trabalhador ~250 ms/permissao.
+    // Retorna quantas permissoes foram enfileiradas.
+    private static int enfileirarCompartilharIndex(Context ctx,
+                                                   String motivo) {
+        java.util.List<String> guests = convidadosLocais(ctx);
+        if (guests.isEmpty()) {
+            // Reinstalacao: lista local vazia mas convite mora no
+            // Drive. Sincroniza uma vez a partir da pasta.
+            try { listarConvidados(ctx); } catch (Exception e) {
+                DiagLog.log("Familia: sincronizar convidados p/ "
+                        + "compartilhar index falhou: " + safe(e));
+            }
+            guests = convidadosLocais(ctx);
+        }
+        if (guests.isEmpty()) {
+            DiagLog.log("Familia: compartilhar index (" + motivo
+                    + "): nenhum convidado ativo.");
+            return 0;
+        }
+        java.util.List<Tracked> items;
+        synchronized (INDEX_LOCK) { items = readTracking(ctx); }
+        // mais recentes primeiro
+        Collections.sort(items, new Comparator<Tracked>() {
+            @Override public int compare(Tracked a, Tracked b) {
+                return Long.compare(b.startMs, a.startMs);
+            }
+        });
+        int n = 0, jaFila = 0, jaComp = 0;
+        synchronized (SHARE_LOCK) {
+            java.util.List<String[]> q = lerTsv(shareQueueFile(ctx));
+            java.util.Set<String> naFila =
+                    new java.util.HashSet<String>();
+            for (String[] r : q)
+                if ("S".equals(r[0]))
+                    naFila.add(r[1] + "\t" + r[2].toLowerCase());
+            java.util.Set<String> compartilhados =
+                    new java.util.HashSet<String>();
+            for (String[] r : lerTsv(sharePermsFile(ctx)))
+                compartilhados.add(r[0] + "\t" + r[1].toLowerCase());
+            for (Tracked t : items) {
+                if (t.fileId == null || t.fileId.isEmpty()) continue;
+                for (String email : guests) {
+                    String chave = t.fileId + "\t" + email;
+                    if (compartilhados.contains(chave)) { jaComp++; continue; }
+                    if (naFila.contains(chave)) { jaFila++; continue; }
+                    q.add(new String[]{"S", t.fileId, email,
+                            "", "0", "0"});
+                    naFila.add(chave);
+                    n++;
+                }
+            }
+            if (n > 0) escreverTsv(shareQueueFile(ctx), q);
+        }
+        DiagLog.log("Familia: compartilhar index (" + motivo + "): "
+                + n + " permissao(oes) enfileirada(s) p/ "
+                + guests.size() + " convidado(s), " + jaFila
+                + " ja na fila, " + jaComp + " ja compartilhada(s), "
+                + "index=" + items.size() + " segmento(s); ritmo "
+                + "~250 ms/permissao.");
+        if (n > 0) kickShareWorker(ctx);
+        return n;
+    }
+
     public static String convidarFamilia(Context ctx, String email)
             throws Exception {
         String e = email == null ? "" : email.trim().toLowerCase();
@@ -1241,6 +1315,9 @@ public final class DriveStorage {
         }
         salvarConvidadoLocal(ctx, e, true);
         retroativoConvidado(ctx, e);
+        // Alem dos 500 recentes: todo o index (segmentos antigos
+        // reconstruidos tambem precisam de permissao individual).
+        enfileirarCompartilharIndex(ctx, "convite novo");
         DiagLog.log("Familia: convite enviado para " + e
                 + " (reader na pasta NV-CAT + segmentos).");
         return codigoConvite(ctx);
@@ -2238,13 +2315,17 @@ public final class DriveStorage {
         int total;
         synchronized (INDEX_LOCK) { total = readTracking(ctx).size(); }
         upsertJson(ctx, "index.json", indexJson(ctx).toString());
+        int compartilhando = enfileirarCompartilharIndex(ctx,
+                "reconstrucao manual");
         indexSyncDone = true;
         indexDirty = false;
         lastIndexAt = System.currentTimeMillis();
         String msg = "Index reconstruido: rastreio " + antes
                 + " -> " + total + " segmento(s) (+" + doIndex
                 + " do index remoto, +" + daVarredura
-                + " da varredura de " + varridos.size() + " .mp4).";
+                + " da varredura de " + varridos.size() + " .mp4; "
+                + compartilhando + " permissao(oes) de convidado "
+                + "enfileirada(s)).";
         DiagLog.log("Index: " + msg);
         return msg;
     }
@@ -2265,7 +2346,8 @@ public final class DriveStorage {
             DiagLog.log("Index: mesclei " + doIndex
                     + " segmento(s) do index remoto (local tinha "
                     + antes + ", remoto " + remoto.size() + ").");
-        if (!indexSyncDone) {
+        boolean primeiraSync = !indexSyncDone;
+        if (primeiraSync) {
             try {
                 List<Tracked> varridos = scanDriveSegments(ctx, token);
                 int daVarredura = mergeIntoTracking(ctx, varridos);
@@ -2286,6 +2368,12 @@ public final class DriveStorage {
         }
         int total;
         synchronized (INDEX_LOCK) { total = readTracking(ctx).size(); }
+        if (primeiraSync)
+            // Mesmo se a varredura nao trouxe nada novo (index ja
+            // reconstruido por versao anterior), os segmentos do
+            // index podem estar sem permissao p/ o convidado.
+            enfileirarCompartilharIndex(ctx,
+                    "primeira sincronizacao/reconstrucao automatica");
         if (total < remoto.size())
             // So encolhe por lapide (apagado no teto), duplicado
             // canal+inicio ou teto de 5000 do rastreio -- a

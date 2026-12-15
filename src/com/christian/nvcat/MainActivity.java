@@ -9533,7 +9533,9 @@ public class MainActivity extends Activity {
             panel.addView(text("Se as gravações antigas sumiram da "
                     + "timeline (ex.: reinstalou o app), isto varre "
                     + "a pasta NV-CAT do Drive e reconstrói o "
-                    + "índice. Os vídeos não são apagados.",
+                    + "índice e compartilha os segmentos com os "
+                    + "convidados da família. Os vídeos não são "
+                    + "apagados.",
                     13, muted(), false), matchWrap(4));
         }
 
