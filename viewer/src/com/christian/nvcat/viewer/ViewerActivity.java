@@ -1463,7 +1463,7 @@ public class ViewerActivity extends Activity {
                     null, null, null);
             if (c == null) {
                 DiagLog.log("Viewer SAF Drive: sem raizes");
-                return null;
+                return uriDriveDireta(authority);
             }
             String melhorDoc = null;
             String primeiroDoc = null;
@@ -1490,15 +1490,34 @@ public class ViewerActivity extends Activity {
             DiagLog.log("Viewer SAF Drive: raizes=" + raizes
                     + " compartilhados="
                     + (melhorDoc != null));
-            if (escolhido == null) return null;
+            if (escolhido == null)
+                return uriDriveDireta(authority);
             return DocumentsContract.buildDocumentUri(
                     authority, escolhido);
         } catch (Exception e) {
             DiagLog.log("Viewer SAF Drive raizes: " + e);
-            return null;
+            return uriDriveDireta(authority);
         } finally {
             if (c != null) try { c.close(); } catch (Exception e) {}
         }
+    }
+
+    // Segunda tentativa: URI inicial direta da raiz do Drive
+    // (a consulta de raizes pode ser barrada pela permissao do
+    // provedor). So usa se o app do Drive estiver instalado;
+    // o seletor do sistema ignora URI inicial invalida e abre
+    // normal, entao o pior caso e o comportamento antigo.
+    private Uri uriDriveDireta(String authority) {
+        try {
+            getPackageManager().getPackageInfo(
+                    "com.google.android.apps.docs", 0);
+        } catch (Exception e) {
+            DiagLog.log("Viewer SAF Drive nao instalado");
+            return null;
+        }
+        DiagLog.log("Viewer SAF Drive: URI inicial direta");
+        return DocumentsContract.buildDocumentUri(
+                authority, "acc=1;doc=root");
     }
 
     @Override protected void onActivityResult(int requestCode,
