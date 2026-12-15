@@ -765,6 +765,160 @@ public final class DriveStorage {
         }
     }
 
+
+    // ---------- Convites de familia (15/12/2026) ----------
+    // Um aparelho grava; a familia assiste no NV-CAT Viewer.
+    // Mecanismo: compartilhar (reader) a pasta NV-CAT + index.json
+    // + presence.json com o e-mail Google do convidado via
+    // permissions.create. O escopo drive.file permite compartilhar
+    // arquivos que o app criou (metodo lista drive.file como
+    // escopo aceito). O lado convidado e o gargalo conhecido:
+    // drive.file so enxerga arquivos criados/abertos pelo app para
+    // AQUELE usuario, entao o Viewer tenta sharedWithMe + IDs
+    // diretos do codigo de convite e loga o resultado; se o Google
+    // esconder, o caminho garantido e drive.readonly (restrito,
+    // verificacao + auditoria CASA) -- nao adotado.
+    public static class Convidado {
+        public String email = "", nome = "", permissaoId = "", papel = "";
+    }
+
+    private static String pastaRaizId(Context ctx, String token)
+            throws Exception {
+        return ensureFolder(ctx, token, "NV-CAT", null);
+    }
+
+    private static void compartilharReader(String token, String fileId,
+                                           String email) throws Exception {
+        JSONObject body = new JSONObject();
+        body.put("type", "user");
+        body.put("role", "reader");
+        body.put("emailAddress", email);
+        String msg = "Voce foi convidado para assistir as gravacoes "
+                + "das cameras da familia no NV-CAT Viewer. "
+                + "Instale o NV-CAT Viewer e entre com esta conta Google.";
+        postJson("https://www.googleapis.com/drive/v3/files/" + enc(fileId)
+                + "/permissions?sendNotificationEmail=true&emailMessage="
+                + enc(msg) + "&fields=id,emailAddress,role",
+                body.toString(), token);
+    }
+
+    public static String convidarFamilia(Context ctx, String email)
+            throws Exception {
+        String e = email == null ? "" : email.trim().toLowerCase();
+        if (!e.contains("@") || !e.contains("."))
+            throw new Exception("e-mail invalido");
+        String token = accessToken(ctx);
+        if (token == null || token.isEmpty())
+            throw new Exception("entre com Google primeiro");
+        String pasta = pastaRaizId(ctx, token);
+        compartilharReader(token, pasta, e);
+        for (String nome : new String[]{"index.json", "presence.json"}) {
+            String id = findFileId(ctx, token, pasta, nome);
+            if (!id.isEmpty()) {
+                try { compartilharReader(token, id, e); }
+                catch (Exception ex) {
+                    DiagLog.log("Familia: compartilhar " + nome
+                            + " falhou: " + safe(ex));
+                }
+            }
+        }
+        DiagLog.log("Familia: convite enviado para " + e
+                + " (reader na pasta NV-CAT).");
+        return codigoConvite(ctx);
+    }
+
+    public static java.util.List<Convidado> listarConvidados(Context ctx)
+            throws Exception {
+        java.util.List<Convidado> out = new ArrayList<Convidado>();
+        String token = accessToken(ctx);
+        if (token == null || token.isEmpty()) return out;
+        String pasta = pastaRaizId(ctx, token);
+        JSONObject r = getJson("https://www.googleapis.com/drive/v3/files/"
+                + enc(pasta) + "/permissions?fields=permissions"
+                + "(id,type,role,emailAddress,displayName)&pageSize=100",
+                token);
+        JSONArray ps = r.optJSONArray("permissions");
+        if (ps != null) for (int i = 0; i < ps.length(); i++) {
+            JSONObject o = ps.getJSONObject(i);
+            if (!"user".equals(o.optString("type"))) continue;
+            if ("owner".equals(o.optString("role"))) continue;
+            Convidado c = new Convidado();
+            c.email = o.optString("emailAddress", "");
+            c.nome = o.optString("displayName", "");
+            c.permissaoId = o.optString("id", "");
+            c.papel = o.optString("role", "");
+            if (!c.email.isEmpty()) out.add(c);
+        }
+        return out;
+    }
+
+    public static void revogarConvidado(Context ctx, String email)
+            throws Exception {
+        String token = accessToken(ctx);
+        if (token == null || token.isEmpty())
+            throw new Exception("entre com Google primeiro");
+        String pasta = pastaRaizId(ctx, token);
+        java.util.List<String> alvos = new ArrayList<String>();
+        alvos.add(pasta);
+        for (String nome : new String[]{"index.json", "presence.json"}) {
+            String id = findFileId(ctx, token, pasta, nome);
+            if (!id.isEmpty()) alvos.add(id);
+        }
+        int removidas = 0;
+        for (String fileId : alvos) {
+            JSONObject r = getJson(
+                    "https://www.googleapis.com/drive/v3/files/"
+                    + enc(fileId) + "/permissions?fields=permissions"
+                    + "(id,type,role,emailAddress)&pageSize=100", token);
+            JSONArray ps = r.optJSONArray("permissions");
+            if (ps == null) continue;
+            for (int i = 0; i < ps.length(); i++) {
+                JSONObject o = ps.getJSONObject(i);
+                if (!email.equalsIgnoreCase(
+                        o.optString("emailAddress", ""))) continue;
+                if ("owner".equals(o.optString("role"))) continue;
+                HttpURLConnection c = open(
+                        "https://www.googleapis.com/drive/v3/files/"
+                        + enc(fileId) + "/permissions/"
+                        + enc(o.optString("id", "")));
+                c.setRequestMethod("DELETE");
+                c.setRequestProperty("Authorization", "Bearer " + token);
+                int code = c.getResponseCode();
+                drain(c);
+                if (code >= 200 && code < 300) removidas++;
+            }
+        }
+        DiagLog.log("Familia: convite de " + email + " revogado ("
+                + removidas + " permissao(oes) removida(s)).");
+        if (removidas == 0)
+            throw new Exception("nenhuma permissao encontrada para "
+                    + email);
+    }
+
+    // Codigo de convite: IDs da casa (pasta/index/presence) +
+    // e-mail do dono, em Base64url. Nao e senha: sem o convite
+    // por e-mail (permissao reader) o codigo sozinho nao abre
+    // nada no Drive.
+    public static String codigoConvite(Context ctx) throws Exception {
+        String token = accessToken(ctx);
+        if (token == null || token.isEmpty())
+            throw new Exception("entre com Google primeiro");
+        String pasta = pastaRaizId(ctx, token);
+        JSONObject o = new JSONObject();
+        o.put("v", 1);
+        o.put("pastaId", pasta);
+        o.put("indexId", findFileId(ctx, token, pasta, "index.json"));
+        o.put("presenceId",
+                findFileId(ctx, token, pasta, "presence.json"));
+        o.put("dono", accountEmail(ctx));
+        o.put("casa", "Casa " + Build.MODEL);
+        return "NVCAT1." + android.util.Base64.encodeToString(
+                o.toString().getBytes(UTF8),
+                android.util.Base64.URL_SAFE
+                        | android.util.Base64.NO_WRAP
+                        | android.util.Base64.NO_PADDING);
+    }
+
     // ---------- HTTP/JSON minimos ----------
     private static HttpURLConnection open(String url) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();

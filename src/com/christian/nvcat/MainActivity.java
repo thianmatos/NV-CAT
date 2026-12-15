@@ -9257,6 +9257,207 @@ public class MainActivity extends Activity {
             }
         });
         panel.addView(sendNow, matchWrap(10));
+
+        // Convites de familia (15/12/2026): um aparelho grava,
+        // todos da familia assistem no NV-CAT Viewer.
+        panel.addView(text("Convidar família", 15, fg(), true),
+                matchWrap(16));
+        panel.addView(text("Este aparelho grava; quem você convidar "
+                + "assiste pelo NV-CAT Viewer entrando com a conta "
+                + "Google dele(a). Convidado só assiste: não grava, "
+                + "não apaga, não mexe nas câmeras.",
+                13, muted(), false), matchWrap(4));
+        if (!logged) {
+            panel.addView(text("Entre com Google acima para convidar.",
+                    13, muted(), false), matchWrap(8));
+        } else {
+            final EditText emailFam = field(panel,
+                    "E-mail Google do convidado", "", false);
+            emailFam.setInputType(
+                    android.text.InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
+            // Contorno preto bem visivel (pedido dele 15/12): o campo
+            // claro sumia no cartao.
+            GradientDrawable emailBg = rounded(
+                    isDark() ? Color.rgb(36, 50, 76)
+                            : Color.rgb(240, 246, 252), 16);
+            emailBg.setStroke(dp(2), Color.BLACK);
+            emailFam.setBackground(emailBg);
+            Button invite = oneLine(pillButton("Convidar",
+                    Color.BLACK, Color.WHITE), 14);
+            invite.setTag("familia_convidar");
+            invite.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    final String email = emailFam.getText().toString();
+                    toast("Enviando convite...");
+                    new Thread(new Runnable() {
+                        @Override public void run() {
+                            try {
+                                final String codigo =
+                                        DriveStorage.convidarFamilia(
+                                                MainActivity.this, email);
+                                runOnUiThread(new Runnable() {
+                                    @Override public void run() {
+                                        toast("Convite enviado para "
+                                                + email.trim());
+                                        compartilharCodigoConvite(codigo);
+                                        if (screen == 3) showScreen(3);
+                                    }
+                                });
+                            } catch (final Exception e) {
+                                runOnUiThread(new Runnable() {
+                                    @Override public void run() {
+                                        toast("Convite falhou: "
+                                                + e.getMessage());
+                                    }
+                                });
+                            }
+                        }
+                    }, "familia-convidar").start();
+                }
+            });
+            panel.addView(invite, matchWrap(10));
+            Button codeBtn = oneLine(pillButton(
+                    "Compartilhar código de convite",
+                    neutralSurface(), fg()), 14);
+            codeBtn.setTag("familia_codigo");
+            codeBtn.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    new Thread(new Runnable() {
+                        @Override public void run() {
+                            try {
+                                final String codigo =
+                                        DriveStorage.codigoConvite(
+                                                MainActivity.this);
+                                runOnUiThread(new Runnable() {
+                                    @Override public void run() {
+                                        compartilharCodigoConvite(codigo);
+                                    }
+                                });
+                            } catch (final Exception e) {
+                                runOnUiThread(new Runnable() {
+                                    @Override public void run() {
+                                        toast("Código falhou: "
+                                                + e.getMessage());
+                                    }
+                                });
+                            }
+                        }
+                    }, "familia-codigo").start();
+                }
+            });
+            panel.addView(codeBtn, matchWrap(10));
+            final LinearLayout guestsBox = new LinearLayout(this);
+            guestsBox.setOrientation(LinearLayout.VERTICAL);
+            panel.addView(guestsBox, matchWrap(10));
+            guestsBox.addView(text("Carregando convidados...",
+                    13, muted(), false));
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        final java.util.List<DriveStorage.Convidado> lista =
+                                DriveStorage.listarConvidados(
+                                        MainActivity.this);
+                        runOnUiThread(new Runnable() {
+                            @Override public void run() {
+                                guestsBox.removeAllViews();
+                                if (lista.isEmpty()) {
+                                    guestsBox.addView(text(
+                                            "Nenhum convidado ainda.",
+                                            13, muted(), false));
+                                    return;
+                                }
+                                guestsBox.addView(text("Convidados",
+                                        14, fg(), true));
+                                for (final DriveStorage.Convidado c
+                                        : lista) {
+                                    guestsBox.addView(text(
+                                            (c.nome.isEmpty() ? ""
+                                                    : c.nome + " · ")
+                                            + c.email + " (" + c.papel
+                                            + ")", 13, fg(), false),
+                                            matchWrap(8));
+                                    // Vermelho: acao destrutiva
+                                    // (pedido dele 15/12).
+                                    Button rev = oneLine(pillButton(
+                                            "Revogar " + c.email,
+                                            Color.rgb(198, 40, 40),
+                                            Color.WHITE), 13);
+                                    rev.setOnClickListener(
+                                            new View.OnClickListener() {
+                                        @Override public void onClick(
+                                                View v) {
+                                            toast("Revogando...");
+                                            new Thread(new Runnable() {
+                                                @Override public void run() {
+                                                    try {
+                                                        DriveStorage
+                                                            .revogarConvidado(
+                                                                MainActivity
+                                                                    .this,
+                                                                c.email);
+                                                        runOnUiThread(
+                                                            new Runnable() {
+                                                            @Override
+                                                            public void run() {
+                                                                toast("Convite"
+                                                                    + " revogado: "
+                                                                    + c.email);
+                                                                if (screen
+                                                                    == 3)
+                                                                    showScreen(3);
+                                                            }
+                                                        });
+                                                    } catch (final Exception e) {
+                                                        runOnUiThread(
+                                                            new Runnable() {
+                                                            @Override
+                                                            public void run() {
+                                                                toast("Revogar"
+                                                                    + " falhou: "
+                                                                    + e.getMessage());
+                                                            }
+                                                        });
+                                                    }
+                                                }
+                                            }, "familia-revogar").start();
+                                        }
+                                    });
+                                    guestsBox.addView(rev, matchWrap(6));
+                                }
+                            }
+                        });
+                    } catch (final Exception e) {
+                        runOnUiThread(new Runnable() {
+                            @Override public void run() {
+                                guestsBox.removeAllViews();
+                                guestsBox.addView(text(
+                                        "Não consegui listar convidados: "
+                                        + e.getMessage(),
+                                        13, muted(), false));
+                            }
+                        });
+                    }
+                }
+            }, "familia-lista").start();
+        }
+    }
+
+    private void compartilharCodigoConvite(String codigo) {
+        Intent i = new Intent(Intent.ACTION_SEND);
+        i.setType("text/plain");
+        i.putExtra(Intent.EXTRA_SUBJECT, "Convite NV-CAT Viewer");
+        i.putExtra(Intent.EXTRA_TEXT,
+                "Você foi convidado para assistir as gravações das "
+                + "câmeras da família. Instale o NV-CAT Viewer, "
+                + "entre com a sua conta Google (a que recebeu o "
+                + "convite por e-mail) e cole este código em "
+                + "\"Aceitar convite\":\n\n" + codigo);
+        try {
+            startActivity(Intent.createChooser(i,
+                    "Compartilhar convite NV-CAT"));
+        } catch (Exception e) {
+            toast("Não consegui abrir o compartilhamento.");
+        }
     }
 
     // v1.12-teste: painel do site local nos Ajustes. Fluxo

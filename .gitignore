@@ -5,3 +5,4 @@ build-teste/
 *.jks
 .env
 build-tv/
+viewer/build/

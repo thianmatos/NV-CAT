@@ -19,15 +19,35 @@
 - **Áudio gravado** junto com o vídeo, botão Luz/Áudio no ao vivo e PTZ rápido enquanto segura a seta.
 - **Primeira abertura guiada** — painel de boas-vindas e mini tutorial explicando cada função (dá pra rever em Ajustes). O app abre em **modo claro** na primeira vez; o tema é seu pra trocar depois.
 
+## Dois apps, uma casa: NV-CAT + NV-CAT Viewer
+
+Um complementa o outro — por isso os dois moram nesta mesma página e saem juntos em cada release:
+
+| App | Para quem | O que faz |
+|---|---|---|
+| **NV-CAT** | O aparelho **servidor fixo** da casa (um celular/tablet/TV box antigo serve) | Grava as câmeras 24/7, guarda local e/ou sobe para o seu Google Drive, convida a família |
+| **NV-CAT Viewer** | **Família e usuários** que só querem acompanhar | Assiste às gravações (nuvem ou aparelho), tira foto da gravação, salva trechos e tem galeria. Sem ao vivo, sem gravar câmeras |
+
+### Convidar a família (v1.24)
+
+Um aparelho grava, todos os outros assistem:
+
+1. No aparelho que grava, com o armazenamento em nuvem (Google Drive) ligado, abra **Ajustes → Convidar família**.
+2. Digite o **e-mail Google** da pessoa e toque em **Convidar**. Ela recebe o e-mail de compartilhamento e o app gera um **código de convite** para você mandar por WhatsApp.
+3. A pessoa instala o **NV-CAT Viewer**, entra com a conta Google dela e cola o código em **Aceitar convite**.
+4. Convidado só assiste: não grava, não apaga, não mexe nas câmeras. Para tirar alguém, toque em **Revogar** (vermelho) ao lado do nome na lista de convidados.
+
+Sem querer instalar nada, a família também pode assistir pelo [site companheiro](https://thianmatos.github.io/nvcat-site/).
+
 ## Instalação
 
-Baixe o APK mais recente em [Releases](https://github.com/thianmatos/NV-CAT/releases) e instale no Android (pode ser preciso permitir instalação de fontes desconhecidas). Requer Android 6.0+ e câmeras ONVIF/RTSP na mesma rede Wi-Fi.
+Baixe os APKs mais recentes em [Releases](https://github.com/thianmatos/NV-CAT/releases): **NV-CAT** no aparelho que vai gravar e **NV-CAT Viewer** nos aparelhos de quem vai assistir. Instale no Android (pode ser preciso permitir instalação de fontes desconhecidas). Requer Android 6.0+ e câmeras ONVIF/RTSP na mesma rede Wi-Fi.
 
 **Dica:** reserve o IP de cada câmera no roteador (DHCP reservation) e use uma senha única por câmera — a identidade por MAC fica ainda mais forte.
 
 ## Compilar
 
-Java puro, sem Gradle: `build.sh` usa `aapt2`/`javac`/`d8`/`apksigner` de um SDK Android local. Defina `KS` (caminho do seu keystore) e `KS_PASS` antes de rodar.
+Java puro, sem Gradle: `build.sh` (gravador) e `viewer/build.sh` (Viewer, código em `viewer/`) usam `aapt2`/`javac`/`d8`/`apksigner` de um SDK Android local. Defina `KS` (caminho do seu keystore) e `KS_PASS` antes de rodar.
 
 ---
 

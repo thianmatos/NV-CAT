@@ -1,0 +1,2092 @@
+package com.christian.nvcat.viewer;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.app.DatePickerDialog;
+import android.content.Intent;
+import android.content.pm.ActivityInfo;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Color;
+import android.graphics.SurfaceTexture;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+import android.media.ThumbnailUtils;
+import android.net.Uri;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.MediaStore;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.Surface;
+import android.view.TextureView;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.GridLayout;
+import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Calendar;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.Date;
+import java.util.List;
+import java.util.Locale;
+import java.util.TimeZone;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+// NV-CAT Viewer v0.1 (prototipo, 15/12/2026): so assistir
+// gravacoes -- mesmo sistema do site companheiro (login Google,
+// presence.json/index.json do Drive, timeline, reproducao com
+// avanco automatico, ativar site local) + foto da gravacao,
+// trecho e galeria reaproveitados do NV-CAT. SEM ao vivo e SEM
+// gravar cameras. Modo "neste aparelho" le os segmentos que o
+// NV-CAT ja publicou em Download/Gravacoes NV-CAT (util enquanto
+// o cliente OAuth do pacote viewer nao existe).
+public class ViewerActivity extends Activity {
+
+    private static final int BG = Color.rgb(217, 230, 242);
+    private static final int CARD = Color.WHITE;
+    private static final int INK = Color.rgb(23, 32, 48);
+    private static final int MUTED = Color.rgb(96, 112, 134);
+    private static final int SOFT_BLUE = Color.rgb(187, 213, 238);
+    private static final int SOFT_PEACH = Color.rgb(252, 222, 190);
+    private static final int BLUE = Color.rgb(37, 99, 235);
+    // Paleta do painel PTZ do NV-CAT (referencia do Christian,
+    // 15/12/2026): cartao cinza, azul principal, pilulas claras.
+    // Azul e pilula clara sao os mesmos valores do MainActivity
+    // original (ptzPad/fotoGirarRow); cinza amostrado da imagem.
+    private static final int PTZ_GRAY = Color.rgb(112, 113, 117);
+    private static final int PTZ_BLUE = Color.rgb(106, 154, 205);
+    private static final int PTZ_LIGHT = Color.rgb(232, 236, 242);
+
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private TextView status, clockLabel, presenceLabel;
+    private LinearLayout channelRow, root;
+    private TimelineView timeline;
+    private TextureView texture;
+    private Surface surface;
+    private SegmentPlayer player;
+    private Button playBtn, clipBtn;
+
+    private final List<ViewerDrive.Segmento> segmentos =
+            new ArrayList<ViewerDrive.Segmento>();
+    private final List<ViewerDrive.Canal> canais =
+            new ArrayList<ViewerDrive.Canal>();
+    private int canalAtual = 1;
+    private long diaAtualMs; // inicio do dia (fuso do aparelho)
+    private ViewerDrive.Segmento atual;
+    private long playheadMs;
+    private float velocidade = 1f;
+    private boolean tocando;
+    private long trechoInicioMs = -1;
+    private int carregandoSeq;
+    private boolean modoNuvem;
+
+    // v0.4: tela cheia da reproducao (pedido do Christian no
+    // tablet, 15/12): paisagem imersiva, painel flutuante em
+    // pilula preta estilo barra de abas (Foto, Gravar/Salvar
+    // trecho, Play/Pause, Minimizar). Entrar/sair reconstroi a
+    // tela como no NV-CAT original, salvando segmento, posicao
+    // e pausa para retomar exatamente onde estava.
+    private boolean telaCheia;
+    private int orientacaoAntes =
+            ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
+    private boolean rebuildPendente;
+    private ViewerDrive.Segmento retomarSeg;
+    private long retomarOffsetMs;
+    private boolean retomarPausado;
+    private boolean pausarAoIniciar;
+    private LinearLayout fsPanel;
+    private TextView fsStatusBox;
+    private TextView fsClockBox;
+    private final Runnable esconderPainelFs = new Runnable() {
+        @Override public void run() {
+            // Gravando trecho: painel fica, para o Salvar trecho
+            // estar sempre a mao.
+            if (!telaCheia || trechoInicioMs >= 0) return;
+            if (fsPanel != null) fsPanel.setVisibility(View.GONE);
+            if (fsStatusBox != null)
+                fsStatusBox.setVisibility(View.GONE);
+            if (fsClockBox != null)
+                fsClockBox.setVisibility(View.GONE);
+        }
+    };
+
+    private int dp(float v) {
+        return (int) TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_DIP, v,
+                getResources().getDisplayMetrics());
+    }
+
+    private GradientDrawable round(int color, float radiusDp) {
+        GradientDrawable g = new GradientDrawable();
+        g.setColor(color);
+        g.setCornerRadius(dp(radiusDp));
+        return g;
+    }
+
+    private TextView text(String s, float sp, int color, boolean bold) {
+        TextView t = new TextView(this);
+        t.setText(s);
+        t.setTextSize(sp);
+        t.setTextColor(color);
+        if (bold) t.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        return t;
+    }
+
+    private Button pill(String label, int bg, int fg) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setTextSize(14);
+        b.setTextColor(fg);
+        b.setAllCaps(false);
+        b.setBackground(round(bg, 24));
+        b.setPadding(dp(16), dp(8), dp(16), dp(8));
+        b.setMinHeight(dp(44));
+        return b;
+    }
+
+    private LinearLayout row() {
+        LinearLayout l = new LinearLayout(this);
+        l.setOrientation(LinearLayout.HORIZONTAL);
+        l.setGravity(Gravity.CENTER_VERTICAL);
+        return l;
+    }
+
+    private void addSpaced(LinearLayout parent, View v) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(dp(4), dp(4), dp(4), dp(4));
+        parent.addView(v, lp);
+    }
+
+    private HorizontalScrollView hscroll(View inner) {
+        HorizontalScrollView hs = new HorizontalScrollView(this);
+        hs.setHorizontalScrollBarEnabled(false);
+        hs.addView(inner);
+        return hs;
+    }
+
+    @Override protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        DiagLog.init(this);
+        MemProfile.init(this);
+        diaAtualMs = inicioDoDia(System.currentTimeMillis());
+        playheadMs = System.currentTimeMillis();
+        buildUi();
+        handleIntent(getIntent());
+        refreshStatus();
+        if (ViewerDrive.loggedIn(this)) carregarNuvem();
+        else carregarLocal();
+    }
+
+    @Override public void onConfigurationChanged(
+            android.content.res.Configuration nova) {
+        super.onConfigurationChanged(nova);
+        rebuildPendente = false;
+        reconstruir();
+    }
+
+    // Reconstrói a tela (girar, entrar/sair da tela cheia)
+    // mantendo aba, segmentos, canal, dia e -- se estava
+    // reproduzindo -- o mesmo segmento na mesma posicao,
+    // tocando ou pausado como estava.
+    private void reconstruir() {
+        long zoom = timeline != null ? timeline.getWindowDur()
+                : TimelineMath.ZOOM_LEVELS[2];
+        salvarEstadoPlayer();
+        pararPlayer();
+        buildUi();
+        if (!telaCheia) {
+            renderCanais();
+            atualizarBotaoDia();
+            aplicarTimeline(zoom);
+        }
+        atualizarRelogio();
+        refreshStatus();
+        atualizarBotoesReproducao();
+        tentarRetomar();
+    }
+
+    private void salvarEstadoPlayer() {
+        if (atual == null) return;
+        retomarSeg = atual;
+        if (player != null) {
+            retomarOffsetMs = Math.max(0, player.positionMs());
+            retomarPausado = player.isPaused() || !tocando;
+        } else {
+            retomarOffsetMs = Math.max(0,
+                    playheadMs - atual.inicioMs);
+            retomarPausado = true;
+        }
+    }
+
+    private void tentarRetomar() {
+        if (retomarSeg == null || surface == null) return;
+        ViewerDrive.Segmento seg = retomarSeg;
+        long offset = retomarOffsetMs;
+        pausarAoIniciar = retomarPausado;
+        retomarSeg = null;
+        reproduzir(seg, offset);
+    }
+
+    @Override public void onBackPressed() {
+        if (telaCheia) {
+            sairTelaCheia();
+            return;
+        }
+        super.onBackPressed();
+    }
+
+    private boolean isTv() {
+        android.app.UiModeManager uiMode = (android.app.UiModeManager)
+                getSystemService(UI_MODE_SERVICE);
+        return uiMode != null && uiMode.getCurrentModeType()
+                == android.content.res.Configuration
+                        .UI_MODE_TYPE_TELEVISION;
+    }
+
+    private void entrarTelaCheia() {
+        if (telaCheia) return;
+        telaCheia = true;
+        orientacaoAntes = getRequestedOrientation();
+        DiagLog.log("Viewer tela cheia ligada");
+        if (!isTv())
+            setRequestedOrientation(
+                    ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
+        boolean jaPaisagem = getResources().getConfiguration()
+                .orientation == android.content.res.Configuration
+                        .ORIENTATION_LANDSCAPE;
+        if (jaPaisagem || isTv()) {
+            reconstruir();
+        } else {
+            // Espera girar; se nao gerar onConfigurationChanged,
+            // reconstroi mesmo assim.
+            rebuildPendente = true;
+            ui.postDelayed(new Runnable() {
+                @Override public void run() {
+                    if (telaCheia && rebuildPendente) {
+                        rebuildPendente = false;
+                        reconstruir();
+                    }
+                }
+            }, 900);
+        }
+    }
+
+    private void sairTelaCheia() {
+        if (!telaCheia) return;
+        telaCheia = false;
+        DiagLog.log("Viewer tela cheia desligada");
+        ui.removeCallbacks(esconderPainelFs);
+        if (!isTv()) setRequestedOrientation(orientacaoAntes);
+        rebuildPendente = orientacaoAntes
+                == ActivityInfo.SCREEN_ORIENTATION_PORTRAIT;
+        // Volta ja para a aba onde estava; se a rotacao de
+        // volta gerar onConfigurationChanged, ele reconstroi
+        // de novo mantendo posicao/pausa.
+        reconstruir();
+        ui.postDelayed(new Runnable() {
+            @Override public void run() {
+                if (!telaCheia && rebuildPendente) {
+                    rebuildPendente = false;
+                    reconstruir();
+                }
+            }
+        }, 900);
+    }
+
+    private void aplicarImersivo(boolean ligar) {
+        View decor = getWindow().getDecorView();
+        if (ligar) {
+            getWindow().addFlags(android.view.WindowManager
+                    .LayoutParams.FLAG_KEEP_SCREEN_ON);
+            decor.setSystemUiVisibility(
+                    View.SYSTEM_UI_FLAG_FULLSCREEN
+                    | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                    | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                    | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                    | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                    | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
+        } else {
+            getWindow().clearFlags(android.view.WindowManager
+                    .LayoutParams.FLAG_KEEP_SCREEN_ON);
+            decor.setSystemUiVisibility(
+                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
+        }
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        handleIntent(intent);
+    }
+
+    private void handleIntent(Intent intent) {
+        if (intent == null || intent.getData() == null) return;
+        final Uri uri = intent.getData();
+        if (!ViewerDrive.ehRetornoLogin(uri)) return;
+        status.setText("Concluindo login Google...");
+        new Thread(new Runnable() {
+            @Override public void run() {
+                final boolean ok = ViewerDrive.concluirLogin(
+                        ViewerActivity.this, uri);
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        toast(ok ? "Login Google feito."
+                                : "Login nao concluido.");
+                        refreshStatus();
+                        if (ok) carregarNuvem();
+                    }
+                });
+            }
+        }, "viewer-login").start();
+    }
+
+    // ---------- v0.3: abas igual ao NV-CAT original ----------
+    // Home / Gravacoes / Galeria / Ajustes, barra preta em
+    // pilula embaixo (mesmo estilo do original). Paginas sao
+    // construidas uma vez e alternadas por visibilidade: o
+    // player/superficie nao morre ao trocar de aba.
+    private int abaAtual = 1;
+    private LinearLayout[] paginas = new LinearLayout[4];
+    private LinearLayout navBar;
+    private LinearLayout galeriaBox;
+
+    private boolean paisagemLarga() {
+        android.util.DisplayMetrics dm =
+                getResources().getDisplayMetrics();
+        int wDp = (int) (dm.widthPixels / dm.density);
+        int hDp = (int) (dm.heightPixels / dm.density);
+        return wDp >= 720 && wDp > hDp;
+    }
+    private int larguraDp() {
+        android.util.DisplayMetrics dm =
+                getResources().getDisplayMetrics();
+        return (int) (dm.widthPixels / dm.density);
+    }
+
+    private void mostrarAba(int aba) {
+        abaAtual = aba;
+        DiagLog.log("Viewer nav toque -> aba " + aba);
+        for (int i = 0; i < paginas.length; i++)
+            if (paginas[i] != null)
+                paginas[i].setVisibility(
+                        i == aba ? View.VISIBLE : View.GONE);
+        pintarNav();
+        if (aba == 2) abrirGaleria();
+    }
+
+    private void pintarNav() {
+        if (navBar == null) return;
+        String[] labels = {"Home", "Gravações", "Galeria", "Ajustes"};
+        int[] icons = {R.drawable.ic_nav_home,
+                R.drawable.ic_nav_recordings, R.drawable.ic_galeria,
+                R.drawable.ic_nav_settings};
+        int[] iconsSel = {R.drawable.ic_nav_home_selected,
+                R.drawable.ic_nav_recordings_selected,
+                R.drawable.ic_galeria,
+                R.drawable.ic_nav_settings_selected};
+        navBar.removeAllViews();
+        for (int i = 0; i < labels.length; i++) {
+            final int alvo = i;
+            boolean sel = i == abaAtual;
+            LinearLayout item = new LinearLayout(this);
+            item.setOrientation(LinearLayout.VERTICAL);
+            item.setGravity(Gravity.CENTER);
+            item.setFocusable(true);
+            item.setClickable(true);
+            item.setContentDescription(labels[i]
+                    + (sel ? ", selecionado" : ""));
+            item.setPadding(dp(2), dp(4), dp(2), dp(2));
+            item.setBackground(round(sel
+                    ? Color.rgb(28, 42, 62) : Color.TRANSPARENT, 22));
+            ImageView icon = new ImageView(this);
+            icon.setImageResource(sel ? iconsSel[i] : icons[i]);
+            icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            item.addView(icon, new LinearLayout.LayoutParams(
+                    dp(25), dp(25)));
+            TextView label = text(labels[i], 11,
+                    sel ? Color.WHITE : Color.rgb(154, 163, 173), sel);
+            label.setSingleLine(true);
+            label.setGravity(Gravity.CENTER);
+            LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            llp.topMargin = dp(2);
+            item.addView(label, llp);
+            item.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    mostrarAba(alvo);
+                }
+            });
+            navBar.addView(item, new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+        }
+    }
+
+    private LinearLayout pagina() {
+        LinearLayout p = new LinearLayout(this);
+        p.setOrientation(LinearLayout.VERTICAL);
+        return p;
+    }
+
+    private void buildUi() {
+        if (telaCheia) {
+            buildTelaCheia();
+            return;
+        }
+        aplicarImersivo(false);
+        fsPanel = null;
+        fsStatusBox = null;
+        fsClockBox = null;
+        FrameLayout shell = new FrameLayout(this);
+        shell.setBackgroundColor(BG);
+        ScrollView scroll = new ScrollView(this);
+        root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        int pad = larguraDp() >= 720 ? 24 : 16;
+        root.setPadding(dp(pad), dp(16), dp(pad), dp(110));
+        scroll.addView(root);
+        shell.addView(scroll, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // Cabecalho (sempre visivel, igual ao original)
+        LinearLayout head = row();
+        ImageView logo = new ImageView(this);
+        logo.setImageResource(R.mipmap.ic_launcher);
+        head.addView(logo, new LinearLayout.LayoutParams(dp(56), dp(56)));
+        LinearLayout titles = new LinearLayout(this);
+        titles.setOrientation(LinearLayout.VERTICAL);
+        titles.setPadding(dp(12), 0, 0, 0);
+        titles.addView(text("NV-CAT Viewer", 24, INK, true));
+        titles.addView(text("Assistir gravações · By @thianmatos",
+                14, MUTED, false));
+        head.addView(titles);
+        root.addView(head);
+        status = text("", 14, MUTED, false);
+        status.setPadding(0, dp(10), 0, dp(4));
+        root.addView(status);
+        presenceLabel = text("", 13, MUTED, false);
+        root.addView(presenceLabel);
+
+        for (int i = 0; i < paginas.length; i++) {
+            paginas[i] = pagina();
+            root.addView(paginas[i]);
+        }
+
+        buildHome(paginas[0]);
+        buildGravacoes(paginas[1]);
+        galeriaBox = paginas[2];
+        buildAjustes(paginas[3]);
+
+        // Barra de abas: pilula preta flutuante, igual ao original.
+        navBar = new LinearLayout(this);
+        navBar.setOrientation(LinearLayout.HORIZONTAL);
+        navBar.setGravity(Gravity.CENTER);
+        navBar.setPadding(dp(14), dp(8), dp(14), dp(8));
+        navBar.setBackground(round(Color.BLACK, 999));
+        FrameLayout.LayoutParams np = new FrameLayout.LayoutParams(
+                larguraDp() >= 720 ? dp(560)
+                        : ViewGroup.LayoutParams.MATCH_PARENT, dp(74));
+        np.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+        np.leftMargin = dp(18); np.rightMargin = dp(18);
+        np.bottomMargin = dp(16);
+        shell.addView(navBar, np);
+        setContentView(shell);
+        mostrarAba(abaAtual);
+    }
+
+    private void buildHome(LinearLayout page) {
+        page.addView(text("Sua casa, de onde você estiver", 20, INK, true));
+        page.addView(text("Um aparelho grava, a família assiste. "
+                + "Entre com Google ou aceite um convite para ver "
+                + "as gravações da nuvem, ou veja as gravações "
+                + "deste aparelho.", 14, MUTED, false));
+        LinearLayout actions = larguraDp() >= 600
+                ? row() : pagina();
+        Button login = pill("Entrar com Google", Color.BLACK, Color.WHITE);
+        login.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { loginClick(); }
+        });
+        addSpaced(actions, login);
+        Button invite = pill("Aceitar convite", SOFT_PEACH, INK);
+        invite.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { aceitarConvite(); }
+        });
+        addSpaced(actions, invite);
+        Button local = pill("Neste aparelho", SOFT_BLUE, INK);
+        local.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                carregarLocal();
+                mostrarAba(1);
+            }
+        });
+        addSpaced(actions, local);
+        Button ver = pill("Ver gravações", SOFT_BLUE, INK);
+        ver.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { mostrarAba(1); }
+        });
+        addSpaced(actions, ver);
+        page.addView(larguraDp() >= 600 ? hscroll(actions) : actions);
+    }
+
+    private void buildAjustes(LinearLayout page) {
+        page.addView(text("Ajustes", 20, INK, true));
+        LinearLayout actions = pagina();
+        Button refresh = pill("Atualizar gravações", SOFT_BLUE, INK);
+        refresh.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (ViewerDrive.loggedIn(ViewerActivity.this))
+                    carregarNuvem();
+                else carregarLocal();
+                mostrarAba(1);
+            }
+        });
+        addSpaced(actions, refresh);
+        Button siteLocal = pill("Ativar site local", SOFT_PEACH, INK);
+        siteLocal.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { ativarSiteLocal(); }
+        });
+        addSpaced(actions, siteLocal);
+        Button invite = pill("Aceitar convite", SOFT_PEACH, INK);
+        invite.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { aceitarConvite(); }
+        });
+        addSpaced(actions, invite);
+        Button login = pill("Entrar com Google", Color.BLACK, Color.WHITE);
+        login.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { loginClick(); }
+        });
+        addSpaced(actions, login);
+        page.addView(actions);
+        page.addView(text("NV-CAT Viewer · By @thianmatos\n"
+                + "Só assistir: sem ao vivo, sem gravar câmeras. "
+                + "As gravações ficam no seu aparelho ou no seu "
+                + "Google Drive.", 13, MUTED, false));
+    }
+
+    private void buildGravacoes(LinearLayout page) {
+        // Tablet paisagem: video a esquerda, painel a direita.
+        // Retrato/celular: empilha. Nada corta: fileiras rolam.
+        boolean lado = paisagemLarga();
+        LinearLayout split = new LinearLayout(this);
+        split.setOrientation(lado ? LinearLayout.HORIZONTAL
+                : LinearLayout.VERTICAL);
+        LinearLayout esquerda = pagina();
+        LinearLayout direita = pagina();
+        if (lado) {
+            split.addView(esquerda, new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.6f));
+            LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            rp.leftMargin = dp(16);
+            split.addView(direita, rp);
+        } else {
+            split.addView(esquerda);
+            split.addView(direita);
+        }
+        page.addView(split);
+
+        // Video 16:9 pela largura real da coluna.
+        FrameLayout videoBox = new FrameLayout(this);
+        videoBox.setBackground(round(Color.BLACK, 16));
+        texture = new TextureView(this);
+        texture.setSurfaceTextureListener(
+                new TextureView.SurfaceTextureListener() {
+                    @Override public void onSurfaceTextureAvailable(
+                            SurfaceTexture st, int w, int h) {
+                        surface = new Surface(st);
+                        tentarRetomar();
+                    }
+                    @Override public void onSurfaceTextureSizeChanged(
+                            SurfaceTexture st, int w, int h) {}
+                    @Override public boolean onSurfaceTextureDestroyed(
+                            SurfaceTexture st) {
+                        surface = null;
+                        return true;
+                    }
+                    @Override public void onSurfaceTextureUpdated(
+                            SurfaceTexture st) {}
+                });
+        texture.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { togglePlay(); }
+        });
+        videoBox.addView(texture, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(220));
+        vlp.setMargins(0, dp(12), 0, dp(8));
+        esquerda.addView(videoBox, vlp);
+        Button fsBtn = new Button(this);
+        fsBtn.setBackground(round(Color.argb(150, 0, 0, 0), 999));
+        fsBtn.setContentDescription("Tela cheia");
+        Drawable fsIcon = getResources().getDrawable(
+                R.drawable.ic_fullscreen).mutate();
+        fsIcon.setTint(Color.WHITE);
+        fsBtn.setCompoundDrawablesWithIntrinsicBounds(
+                null, fsIcon, null, null);
+        fsBtn.setPadding(dp(12), dp(12), dp(12), dp(12));
+        fsBtn.setMinWidth(dp(48));
+        fsBtn.setMinHeight(dp(48));
+        fsBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                entrarTelaCheia();
+            }
+        });
+        FrameLayout.LayoutParams fsLp = new FrameLayout.LayoutParams(
+                dp(48), dp(48), Gravity.TOP | Gravity.RIGHT);
+        fsLp.setMargins(0, dp(10), dp(10), 0);
+        videoBox.addView(fsBtn, fsLp);
+        videoBox.addOnLayoutChangeListener(
+                new View.OnLayoutChangeListener() {
+                    @Override public void onLayoutChange(View v,
+                            int l, int t, int r, int b,
+                            int ol, int ot, int orr, int ob) {
+                        int w = r - l;
+                        if (w > 0 && v.getHeight() != w * 9 / 16) {
+                            ViewGroup.LayoutParams lp =
+                                    v.getLayoutParams();
+                            lp.height = w * 9 / 16;
+                            v.setLayoutParams(lp);
+                        }
+                    }
+                });
+
+        // Controles sob o video
+        LinearLayout controls = row();
+        playBtn = pill("▶ Reproduzir", Color.BLACK, Color.WHITE);
+        playBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { togglePlay(); }
+        });
+        addSpaced(controls, playBtn);
+        clockLabel = text("--:--:--", 18, INK, true);
+        addSpaced(controls, clockLabel);
+        final float[] speeds = {0.5f, 1f, 2f, 4f};
+        for (final float s : speeds) {
+            Button sb = pill((s == 1f ? "1x" : s + "x")
+                    .replace(".0x", "x").replace(".", ","),
+                    SOFT_BLUE, INK);
+            sb.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    velocidade = s;
+                    if (player != null) player.setSpeed(s);
+                    toast("Velocidade " + s + "x");
+                }
+            });
+            addSpaced(controls, sb);
+        }
+        esquerda.addView(hscroll(controls));
+
+        LinearLayout tools = row();
+        Button foto = pill("Foto da gravação", SOFT_PEACH, INK);
+        foto.setCompoundDrawablesWithIntrinsicBounds(
+                R.drawable.ic_camera_foto, 0, 0, 0);
+        foto.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { tirarFoto(); }
+        });
+        addSpaced(tools, foto);
+        clipBtn = pill("Trecho: marcar início", SOFT_PEACH, INK);
+        clipBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { trechoClick(); }
+        });
+        addSpaced(tools, clipBtn);
+        esquerda.addView(hscroll(tools));
+
+        // Painel direito: canais, dia/zoom, timeline
+        channelRow = row();
+        direita.addView(hscroll(channelRow));
+        // Data EM CIMA da timeline, zoom EMBAIXO (pedido do
+        // Christian no tablet): distribuidos por peso na
+        // largura da coluna, sem scroll horizontal.
+        LinearLayout dayRow = row();
+        Button prev = pill("\u2039", SOFT_BLUE, INK);
+        prev.setPadding(dp(4), dp(8), dp(4), dp(8));
+        prev.setContentDescription("Dia anterior");
+        prev.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                trocarDia(diaAtualMs - 86400000L);
+            }
+        });
+        final Button dayBtn = pill("", SOFT_BLUE, INK);
+        dayBtn.setId(1001);
+        dayBtn.setPadding(dp(4), dp(8), dp(4), dp(8));
+        dayBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { escolherDia(); }
+        });
+        Button next = pill("\u203a", SOFT_BLUE, INK);
+        next.setPadding(dp(4), dp(8), dp(4), dp(8));
+        next.setContentDescription("Pr\u00f3ximo dia");
+        next.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                trocarDia(diaAtualMs + 86400000L);
+            }
+        });
+        View[] dataBotoes = {prev, dayBtn, next};
+        float[] dataPesos = {1f, 2f, 1f};
+        for (int i = 0; i < dataBotoes.length; i++) {
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT,
+                    dataPesos[i]);
+            lp.setMargins(dp(4), dp(4), dp(4), dp(4));
+            dayRow.addView(dataBotoes[i], lp);
+        }
+        direita.addView(dayRow);
+        atualizarBotaoDia();
+        direita.addView(text("Toque na timeline para ir ao horário. "
+                + "Arraste para mover.", 13, MUTED, false));
+        LinearLayout tlCard = new LinearLayout(this);
+        tlCard.setOrientation(LinearLayout.VERTICAL);
+        tlCard.setBackground(round(CARD, 16));
+        tlCard.setPadding(dp(8), dp(8), dp(8), dp(8));
+        timeline = new TimelineView(this);
+        timeline.setColors(Color.rgb(226, 238, 250), BLUE,
+                Color.rgb(211, 47, 47), MUTED, Color.rgb(211, 47, 47));
+        timeline.setListener(new TimelineView.Listener() {
+            @Override public void onScrub(long timeMs) {
+                playheadMs = timeMs;
+                atualizarRelogio();
+            }
+            @Override public void onOpen(long timeMs) {
+                buscarHorario(timeMs);
+            }
+            @Override public void onWindowChanged(long ws, long wd) {}
+        });
+        tlCard.addView(timeline, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(110)));
+        TimelineScrollBar bar = new TimelineScrollBar(this);
+        bar.bind(timeline, Color.rgb(203, 220, 238), INK);
+        timeline.setScrollBar(bar);
+        tlCard.addView(bar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(44)));
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        tlp.setMargins(0, dp(8), 0, dp(8));
+        direita.addView(tlCard, tlp);
+        LinearLayout zoomRow = row();
+        final String[] zooms = {"24h", "6h", "1h", "10min"};
+        for (int i = 0; i < zooms.length; i++) {
+            final long dur = TimelineMath.ZOOM_LEVELS[i];
+            Button zb = pill(zooms[i], SOFT_BLUE, INK);
+            zb.setPadding(dp(4), dp(8), dp(4), dp(8));
+            zb.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    aplicarTimeline(dur);
+                }
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            lp.setMargins(dp(4), dp(4), dp(4), dp(4));
+            zoomRow.addView(zb, lp);
+        }
+        direita.addView(zoomRow);
+        direita.addView(text("Puxe a barra para os lados e solte; "
+                + "puxe de novo para continuar movendo a timeline.",
+                13, MUTED, false));
+    }
+
+    // Botao do painel flutuante: icone em cima, rotulo embaixo,
+    // pilula nas cores do painel PTZ do NV-CAT (azul com texto
+    // branco no destaque, pilula clara com texto escuro nos
+    // demais), igual Foto/Girar da referencia.
+    private Button botaoPainelFs(String label, int iconRes,
+                                 int tint, int bg, int fg) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setTextSize(11);
+        b.setAllCaps(false);
+        b.setPadding(dp(4), dp(6), dp(4), dp(4));
+        b.setMinHeight(dp(58));
+        b.setFocusable(true);
+        pintarBotaoFs(b, iconRes, tint, bg, fg);
+        return b;
+    }
+
+    private void pintarBotaoFs(Button b, int iconRes, int tint,
+                               int bg, int fg) {
+        b.setTextColor(fg);
+        b.setBackground(round(bg, 24));
+        Drawable icon = getResources().getDrawable(iconRes).mutate();
+        icon.setTint(tint);
+        icon.setBounds(0, 0, dp(25), dp(25));
+        b.setCompoundDrawables(null, icon, null, null);
+        b.setCompoundDrawablePadding(dp(2));
+    }
+
+    private void mostrarPainelFs() {
+        if (fsPanel != null) fsPanel.setVisibility(View.VISIBLE);
+        if (fsStatusBox != null)
+            fsStatusBox.setVisibility(View.VISIBLE);
+        if (fsClockBox != null)
+            fsClockBox.setVisibility(View.VISIBLE);
+        ui.removeCallbacks(esconderPainelFs);
+        ui.postDelayed(esconderPainelFs, 3500);
+    }
+
+    private void buildTelaCheia() {
+        // Referencias da tela normal nao existem aqui.
+        paginas = new LinearLayout[4];
+        navBar = null;
+        channelRow = null;
+        timeline = null;
+        galeriaBox = null;
+        root = null;
+        aplicarImersivo(true);
+        FrameLayout shell = new FrameLayout(this);
+        shell.setBackgroundColor(Color.BLACK);
+
+        // Video 16:9 centrado ocupando o maximo da tela.
+        android.util.DisplayMetrics dm =
+                getResources().getDisplayMetrics();
+        int vw = dm.widthPixels;
+        int vh = vw * 9 / 16;
+        if (vh > dm.heightPixels) {
+            vh = dm.heightPixels;
+            vw = vh * 16 / 9;
+        }
+        FrameLayout videoBox = new FrameLayout(this);
+        videoBox.setBackgroundColor(Color.BLACK);
+        texture = new TextureView(this);
+        texture.setSurfaceTextureListener(
+                new TextureView.SurfaceTextureListener() {
+                    @Override public void onSurfaceTextureAvailable(
+                            SurfaceTexture st, int w, int h) {
+                        surface = new Surface(st);
+                        tentarRetomar();
+                    }
+                    @Override public void onSurfaceTextureSizeChanged(
+                            SurfaceTexture st, int w, int h) {}
+                    @Override public boolean onSurfaceTextureDestroyed(
+                            SurfaceTexture st) {
+                        surface = null;
+                        return true;
+                    }
+                    @Override public void onSurfaceTextureUpdated(
+                            SurfaceTexture st) {}
+                });
+        texture.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (fsPanel != null && fsPanel.getVisibility()
+                        == View.VISIBLE) {
+                    ui.removeCallbacks(esconderPainelFs);
+                    esconderPainelFs.run();
+                    if (trechoInicioMs >= 0) mostrarPainelFs();
+                } else {
+                    mostrarPainelFs();
+                }
+            }
+        });
+        videoBox.addView(texture, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        shell.addView(videoBox, new FrameLayout.LayoutParams(
+                vw, vh, Gravity.CENTER));
+
+        // Status (canto superior esquerdo) e relogio (direito),
+        // pilulas translucidas que somem junto com o painel.
+        status = text("", 13, Color.WHITE, false);
+        fsStatusBox = status;
+        status.setBackground(round(Color.argb(140, 0, 0, 0), 999));
+        status.setPadding(dp(12), dp(6), dp(12), dp(6));
+        FrameLayout.LayoutParams stLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.LEFT);
+        stLp.setMargins(dp(12), dp(12), dp(12), 0);
+        shell.addView(status, stLp);
+        presenceLabel = text("", 1, Color.TRANSPARENT, false);
+        clockLabel = text("--:--:--", 15, Color.WHITE, true);
+        fsClockBox = clockLabel;
+        clockLabel.setBackground(round(Color.argb(140, 0, 0, 0), 999));
+        clockLabel.setPadding(dp(12), dp(6), dp(12), dp(6));
+        FrameLayout.LayoutParams ckLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.RIGHT);
+        ckLp.setMargins(dp(12), dp(12), dp(12), 0);
+        shell.addView(clockLabel, ckLp);
+
+        // Painel flutuante nas cores do painel PTZ do NV-CAT
+        // (cartao cinza, Foto azul, demais pilulas claras):
+        // Foto / Gravar trecho (vira Salvar trecho) /
+        // Play-Pause / Minimizar.
+        fsPanel = new LinearLayout(this);
+        fsPanel.setOrientation(LinearLayout.HORIZONTAL);
+        fsPanel.setGravity(Gravity.CENTER);
+        fsPanel.setPadding(dp(10), dp(10), dp(10), dp(10));
+        fsPanel.setBackground(round(
+                Color.argb(242, 112, 113, 117), 32));
+        Button foto = botaoPainelFs("Foto",
+                R.drawable.ic_camera_foto, Color.WHITE,
+                PTZ_BLUE, Color.WHITE);
+        foto.setContentDescription("Foto da gravação");
+        foto.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                tirarFoto();
+                mostrarPainelFs();
+            }
+        });
+        clipBtn = botaoPainelFs("Gravar trecho",
+                R.drawable.ic_record, Color.rgb(239, 83, 80),
+                PTZ_LIGHT, INK);
+        clipBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                trechoClick();
+                mostrarPainelFs();
+            }
+        });
+        playBtn = botaoPainelFs("Reproduzir",
+                R.drawable.ic_play, INK, PTZ_LIGHT, INK);
+        playBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                togglePlay();
+                mostrarPainelFs();
+            }
+        });
+        Button minimizar = botaoPainelFs("Minimizar",
+                R.drawable.ic_fullscreen_exit, INK,
+                PTZ_LIGHT, INK);
+        minimizar.setContentDescription(
+                "Minimizar, sair da tela cheia");
+        minimizar.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                sairTelaCheia();
+            }
+        });
+        Button[] botoes = {foto, clipBtn, playBtn, minimizar};
+        for (int i = 0; i < botoes.length; i++) {
+            LinearLayout.LayoutParams blp =
+                    new LinearLayout.LayoutParams(0,
+                            ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) blp.leftMargin = dp(8);
+            fsPanel.addView(botoes[i], blp);
+        }
+        int larguraPainel = Math.min(dp(560),
+                dm.widthPixels - dp(24));
+        FrameLayout.LayoutParams pnLp = new FrameLayout.LayoutParams(
+                larguraPainel, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        pnLp.bottomMargin = dp(16);
+        shell.addView(fsPanel, pnLp);
+        setContentView(shell);
+        atualizarBotoesReproducao();
+        mostrarPainelFs();
+    }
+
+    // Mantem botoes (tela normal e painel tela cheia) em
+    // sincronia com tocando/pausado e com o trecho em curso.
+    private void atualizarBotoesReproducao() {
+        boolean pausado = player != null && player.isPaused();
+        boolean tocandoAgora = tocando && !pausado;
+        if (playBtn != null) {
+            if (telaCheia) {
+                playBtn.setText(tocandoAgora ? "Pausar"
+                        : "Reproduzir");
+                pintarBotaoFs(playBtn,
+                        tocandoAgora ? R.drawable.ic_pause
+                                : R.drawable.ic_play,
+                        INK, PTZ_LIGHT, INK);
+            } else {
+                playBtn.setText(tocandoAgora ? "❚❚ Pausar"
+                        : "▶ Reproduzir");
+            }
+        }
+        if (clipBtn != null) {
+            boolean gravandoTrecho = trechoInicioMs >= 0;
+            if (telaCheia) {
+                clipBtn.setText(gravandoTrecho ? "Salvar trecho"
+                        : "Gravar trecho");
+                // Gravando trecho = estado ativo: pilula azul
+                // com branco, igual ao Foto da referencia PTZ.
+                if (gravandoTrecho)
+                    pintarBotaoFs(clipBtn, R.drawable.ic_floppy,
+                            Color.WHITE, PTZ_BLUE, Color.WHITE);
+                else
+                    pintarBotaoFs(clipBtn, R.drawable.ic_record,
+                            Color.rgb(239, 83, 80), PTZ_LIGHT, INK);
+            } else {
+                clipBtn.setText(gravandoTrecho
+                        ? "Trecho: marcar fim e salvar"
+                        : "Trecho: marcar início");
+            }
+        }
+    }
+
+    private void toast(String s) {
+        Toast.makeText(this, s, Toast.LENGTH_SHORT).show();
+    }
+
+    private void refreshStatus() {
+        if (false) {
+        } else if (ViewerDrive.loggedIn(this)) {
+            status.setText("Conectado ao Google Drive. "
+                    + "Gravações da nuvem (NV-CAT).");
+        } else {
+            status.setText("Entre com Google para ver as gravações "
+                    + "da nuvem, ou use as deste aparelho.");
+        }
+    }
+
+
+    // Convite de familia: colar o codigo NVCAT1. que o dono
+    // mandou; entrar com a conta Google convidada; assistir.
+    private void aceitarConvite() {
+        final EditText campo = new EditText(this);
+        campo.setHint("Cole o código NVCAT1....");
+        campo.setSingleLine(false);
+        ViewerDrive.Convite salvo = ViewerDrive.conviteSalvo(this);
+        String atual = salvo == null ? ""
+                : "\n\nConvite atual: " + salvo.casa
+                        + (salvo.dono.isEmpty() ? ""
+                                : " (" + salvo.dono + ")");
+        AlertDialog.Builder b = new AlertDialog.Builder(this)
+                .setTitle("Aceitar convite da família")
+                .setMessage("O dono da casa convida pelo NV-CAT "
+                        + "gravador (Ajustes > Convidar família) "
+                        + "para o seu e-mail Google e te manda um "
+                        + "código. Cole o código aqui, entre com "
+                        + "essa mesma conta Google e as gravações "
+                        + "da casa aparecem na nuvem." + atual)
+                .setView(campo)
+                .setPositiveButton("Aceitar", new android.content
+                        .DialogInterface.OnClickListener() {
+                    @Override public void onClick(
+                            android.content.DialogInterface d, int w) {
+                        try {
+                            ViewerDrive.Convite cv = ViewerDrive
+                                    .aceitarCodigoConvite(
+                                            ViewerActivity.this,
+                                            campo.getText().toString());
+                            toast("Convite aceito: " + cv.casa);
+                            if (ViewerDrive.loggedIn(
+                                    ViewerActivity.this))
+                                carregarNuvem();
+                            else
+                                status.setText("Convite guardado. "
+                                        + "Agora entre com a conta "
+                                        + "Google convidada.");
+                        } catch (Exception e) {
+                            toast("Código inválido: "
+                                    + e.getMessage());
+                        }
+                    }
+                })
+                .setNegativeButton("Cancelar", null);
+        if (salvo != null)
+            b.setNeutralButton("Esquecer convite", new android.content
+                    .DialogInterface.OnClickListener() {
+                @Override public void onClick(
+                        android.content.DialogInterface d, int w) {
+                    ViewerDrive.esquecerConvite(ViewerActivity.this);
+                    toast("Convite esquecido.");
+                }
+            });
+        b.show();
+    }
+
+    private void loginClick() {
+        if (!ViewerDrive.loginConfigurado()) {
+            new AlertDialog.Builder(this)
+                    .setTitle("Login Google indisponível")
+                    .setMessage("O login com Google está indisponível "
+                            + "nesta versão. Você ainda pode ver as "
+                            + "gravações deste aparelho.")
+                    .setPositiveButton("Entendi", null)
+                    .show();
+            return;
+        }
+        if (ViewerDrive.loggedIn(this)) {
+            ViewerDrive.logout(this);
+            toast("Saiu do Google.");
+            refreshStatus();
+            carregarLocal();
+            return;
+        }
+        if (!ViewerDrive.iniciarLogin(this))
+            toast("Não consegui abrir o login.");
+    }
+
+    // ---------- dados ----------
+    private long inicioDoDia(long ms) {
+        Calendar c = Calendar.getInstance();
+        c.setTimeInMillis(ms);
+        c.set(Calendar.HOUR_OF_DAY, 0);
+        c.set(Calendar.MINUTE, 0);
+        c.set(Calendar.SECOND, 0);
+        c.set(Calendar.MILLISECOND, 0);
+        return c.getTimeInMillis();
+    }
+
+    private void carregarNuvem() {
+        modoNuvem = true;
+        status.setText("Buscando gravações na nuvem...");
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    final ViewerDrive.Indice idx =
+                            ViewerDrive.lerIndice(ViewerActivity.this);
+                    final ViewerDrive.Presenca pres =
+                            ViewerDrive.lerPresenca(ViewerActivity.this);
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            if (idx == null) {
+                                status.setText("Nenhum index.json na "
+                                        + "pasta NV-CAT do Drive ainda.");
+                                return;
+                            }
+                            segmentos.clear();
+                            segmentos.addAll(idx.segmentos);
+                            canais.clear();
+                            canais.addAll(idx.canais);
+                            if (canais.isEmpty()) derivarCanais();
+                            status.setText("Nuvem: " + segmentos.size()
+                                    + " segmento(s)"
+                                    + (idx.fuso.isEmpty() ? ""
+                                            : " · fuso " + idx.fuso));
+                            mostrarPresenca(pres);
+                            prepararSelecao();
+                        }
+                    });
+                } catch (final Exception e) {
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            status.setText("Erro na nuvem: "
+                                    + e.getMessage());
+                        }
+                    });
+                }
+            }
+        }, "viewer-nuvem").start();
+    }
+
+    private void mostrarPresenca(ViewerDrive.Presenca p) {
+        if (p == null) {
+            presenceLabel.setText("");
+            return;
+        }
+        if (p.online && !p.localUrl.isEmpty())
+            presenceLabel.setText("Site local ativo em " + p.localUrl
+                    + (p.aparelho.isEmpty() ? "" : " (" + p.aparelho + ")"));
+        else if (p.needsPassword)
+            presenceLabel.setText("Aparelho gravador sem senha do "
+                    + "site local (criar no NV-CAT > Ajustes).");
+        else
+            presenceLabel.setText("Site local desligado no aparelho "
+                    + "gravador. Use \"Ativar site local\".");
+    }
+
+    private void derivarCanais() {
+        java.util.Set<Integer> seen = new java.util.TreeSet<Integer>();
+        for (ViewerDrive.Segmento s : segmentos) seen.add(s.canal);
+        for (Integer c : seen) {
+            ViewerDrive.Canal canal = new ViewerDrive.Canal();
+            canal.canal = c;
+            canais.add(canal);
+        }
+    }
+
+    // Modo aparelho: segmentos publicados pelo NV-CAT em
+    // Download/Gravacoes NV-CAT/canalNN_.../<dia>/segmentos/*.mp4
+    private void carregarLocal() {
+        modoNuvem = false;
+        status.setText("Lendo gravações deste aparelho...");
+        new Thread(new Runnable() {
+            @Override public void run() {
+                final List<ViewerDrive.Segmento> out =
+                        new ArrayList<ViewerDrive.Segmento>();
+                Pattern canalPat = Pattern.compile("canal0*(\\d+)");
+                SimpleDateFormat fmt = new SimpleDateFormat(
+                        "yyyy-MM-dd_HH-mm-ss", Locale.US);
+                for (PublicStorage.Entry e :
+                        PublicStorage.querySegments(
+                                ViewerActivity.this)) {
+                    ViewerDrive.Segmento s = new ViewerDrive.Segmento();
+                    Matcher m = canalPat.matcher(e.relPath);
+                    s.canal = m.find() ? Integer.parseInt(m.group(1)) : 1;
+                    String base = e.name.replace(".mp4", "")
+                            .replace(".part", "");
+                    try {
+                        s.inicioMs = fmt.parse(base).getTime();
+                    } catch (Exception ex) {
+                        s.inicioMs = e.modifiedMs - 60000;
+                    }
+                    s.fimMs = s.inicioMs + 60000;
+                    s.duracaoMs = 60000;
+                    s.bytes = e.size;
+                    s.nome = e.name;
+                    s.uriLocal = e.uri;
+                    s.arquivoLocal = e.file();
+                    out.add(s);
+                }
+                Collections.sort(out,
+                        new Comparator<ViewerDrive.Segmento>() {
+                            @Override public int compare(
+                                    ViewerDrive.Segmento a,
+                                    ViewerDrive.Segmento b) {
+                                return Long.compare(a.inicioMs,
+                                        b.inicioMs);
+                            }
+                        });
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        segmentos.clear();
+                        segmentos.addAll(out);
+                        canais.clear();
+                        derivarCanais();
+                        status.setText(out.isEmpty()
+                                ? "Nenhum segmento do NV-CAT neste "
+                                        + "aparelho (Download/Gravações "
+                                        + "NV-CAT)."
+                                : "Neste aparelho: " + out.size()
+                                        + " segmento(s).");
+                        presenceLabel.setText("");
+                        prepararSelecao();
+                    }
+                });
+            }
+        }, "viewer-local").start();
+    }
+
+    private void prepararSelecao() {
+        if (!canais.isEmpty()) {
+            boolean existe = false;
+            for (ViewerDrive.Canal c : canais)
+                if (c.canal == canalAtual) existe = true;
+            if (!existe) canalAtual = canais.get(0).canal;
+        }
+        if (!segmentos.isEmpty()) {
+            ViewerDrive.Segmento ultimo = null;
+            for (ViewerDrive.Segmento s : segmentos)
+                if (s.canal == canalAtual) ultimo = s;
+            if (ultimo != null) {
+                diaAtualMs = inicioDoDia(ultimo.inicioMs);
+                playheadMs = ultimo.inicioMs;
+            }
+        }
+        renderCanais();
+        atualizarBotaoDia();
+        aplicarTimeline(TimelineMath.ZOOM_LEVELS[2]);
+        atualizarRelogio();
+    }
+
+    private void renderCanais() {
+        if (channelRow == null) return;
+        channelRow.removeAllViews();
+        for (final ViewerDrive.Canal c : canais) {
+            boolean ativo = c.canal == canalAtual;
+            Button b = pill("Canal " + c.canal
+                    + (c.nome.isEmpty() ? "" : " · " + c.nome),
+                    ativo ? Color.BLACK : SOFT_BLUE,
+                    ativo ? Color.WHITE : INK);
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    canalAtual = c.canal;
+                    pararPlayer();
+                    ViewerDrive.Segmento ultimo = null;
+                    for (ViewerDrive.Segmento s : segmentosDoDia())
+                        ultimo = s;
+                    if (ultimo != null) playheadMs = ultimo.inicioMs;
+                    renderCanais();
+                    aplicarTimeline(timeline.getWindowDur());
+                    atualizarRelogio();
+                }
+            });
+            addSpaced(channelRow, b);
+        }
+    }
+
+    private List<ViewerDrive.Segmento> segmentosDoDia() {
+        List<ViewerDrive.Segmento> out =
+                new ArrayList<ViewerDrive.Segmento>();
+        long fim = diaAtualMs + 86400000L;
+        for (ViewerDrive.Segmento s : segmentos)
+            if (s.canal == canalAtual && s.fimMs > diaAtualMs
+                    && s.inicioMs < fim) out.add(s);
+        return out;
+    }
+
+    private void aplicarTimeline(long windowDur) {
+        if (timeline == null) return;
+        List<TimelineMath.Band> bands =
+                new ArrayList<TimelineMath.Band>();
+        for (ViewerDrive.Segmento s : segmentosDoDia())
+            bands.add(new TimelineMath.Band(s.inicioMs, s.fimMs, false));
+        long ws = playheadMs - windowDur / 2;
+        timeline.setData(diaAtualMs, bands, ws, windowDur, playheadMs);
+    }
+
+    private void atualizarBotaoDia() {
+        if (root == null) return;
+        Button b = (Button) root.findViewById(1001);
+        if (b != null) b.setText(new SimpleDateFormat(
+                "dd/MM/yyyy", Locale.US).format(new Date(diaAtualMs)));
+    }
+
+    private void trocarDia(long diaMs) {
+        diaAtualMs = inicioDoDia(diaMs);
+        pararPlayer();
+        List<ViewerDrive.Segmento> doDia = segmentosDoDia();
+        playheadMs = doDia.isEmpty() ? diaAtualMs
+                : doDia.get(doDia.size() - 1).inicioMs;
+        atualizarBotaoDia();
+        aplicarTimeline(timeline.getWindowDur());
+        atualizarRelogio();
+        if (doDia.isEmpty())
+            toast("Nenhuma gravação neste dia para esta câmera.");
+    }
+
+    private void escolherDia() {
+        Calendar c = Calendar.getInstance();
+        c.setTimeInMillis(diaAtualMs);
+        new DatePickerDialog(this,
+                new DatePickerDialog.OnDateSetListener() {
+                    @Override public void onDateSet(
+                            android.widget.DatePicker v,
+                            int ano, int mes, int dia) {
+                        Calendar n = Calendar.getInstance();
+                        n.set(ano, mes, dia, 0, 0, 0);
+                        n.set(Calendar.MILLISECOND, 0);
+                        trocarDia(n.getTimeInMillis());
+                    }
+                }, c.get(Calendar.YEAR), c.get(Calendar.MONTH),
+                c.get(Calendar.DAY_OF_MONTH)).show();
+    }
+
+    private void atualizarRelogio() {
+        if (clockLabel == null) return;
+        clockLabel.setText(new SimpleDateFormat("HH:mm:ss", Locale.US)
+                .format(new Date(playheadMs)));
+    }
+
+    // ---------- reproducao ----------
+    private void togglePlay() {
+        if (player != null && player.isPlaying()) {
+            player.pause();
+            tocando = false;
+            atualizarBotoesReproducao();
+            return;
+        }
+        if (player != null && player.isPaused()) {
+            player.resume();
+            tocando = true;
+            atualizarBotoesReproducao();
+            if (atual != null) acompanharPlayhead(atual);
+            return;
+        }
+        buscarHorario(playheadMs);
+    }
+
+    private void pararPlayer() {
+        carregandoSeq++;
+        if (player != null) {
+            player.release();
+            player = null;
+        }
+        atual = null;
+        tocando = false;
+        atualizarBotoesReproducao();
+    }
+
+    private void buscarHorario(long epochMs) {
+        ViewerDrive.Segmento alvo = null;
+        for (ViewerDrive.Segmento s : segmentos) {
+            if (s.canal != canalAtual) continue;
+            if (epochMs >= s.inicioMs && epochMs < s.fimMs) {
+                alvo = s;
+                break;
+            }
+            if (s.inicioMs > epochMs) { alvo = s; break; }
+        }
+        if (alvo == null) {
+            toast("Sem gravação neste horário.");
+            return;
+        }
+        long offset = Math.max(0, epochMs - alvo.inicioMs);
+        if (offset >= alvo.duracaoMs) offset = 0;
+        reproduzir(alvo, offset);
+    }
+
+    private void reproduzir(final ViewerDrive.Segmento seg,
+                            final long offsetMs) {
+        final int seq = ++carregandoSeq;
+        atual = seg;
+        playheadMs = seg.inicioMs + offsetMs;
+        if (timeline != null) timeline.setPlayhead(playheadMs);
+        atualizarRelogio();
+        status.setText("Carregando Canal " + seg.canal + " · "
+                + new SimpleDateFormat("dd/MM HH:mm:ss", Locale.US)
+                        .format(new Date(seg.inicioMs)) + "...");
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    File arquivo = seg.arquivoLocal;
+                    if (modoNuvem || arquivo == null
+                            || !arquivo.isFile()) {
+                        if (!seg.fileId.isEmpty())
+                            arquivo = ViewerDrive.baixarSegmento(
+                                    ViewerActivity.this, seg);
+                    }
+                    final File pronto = arquivo;
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            if (seq != carregandoSeq) return;
+                            iniciarPlayer(seg, pronto, offsetMs);
+                        }
+                    });
+                } catch (final Exception e) {
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            status.setText("Erro ao baixar segmento: "
+                                    + e.getMessage());
+                        }
+                    });
+                }
+            }
+        }, "viewer-download").start();
+    }
+
+    private void iniciarPlayer(final ViewerDrive.Segmento seg,
+                               File arquivo, long offsetMs) {
+        if (surface == null) {
+            toast("Aguarde a tela de vídeo preparar.");
+            return;
+        }
+        if (player != null) player.release();
+        SegmentPlayer.Listener listener = new SegmentPlayer.Listener() {
+            @Override public void onPrepared(long dur, int w, int h) {
+                status.setText("Canal " + seg.canal + " · "
+                        + new SimpleDateFormat("dd/MM HH:mm", Locale.US)
+                                .format(new Date(seg.inicioMs)));
+            }
+            @Override public void onPreparing(boolean preparing) {
+                if (preparing)
+                    status.setText("Preparando imagem...");
+            }
+            @Override public void onError(String friendly) {
+                status.setText(friendly);
+            }
+            @Override public void onCompletion() {
+                // Avanco automatico para o proximo segmento.
+                ViewerDrive.Segmento prox = null;
+                boolean depois = false;
+                for (ViewerDrive.Segmento s : segmentos) {
+                    if (s == seg) { depois = true; continue; }
+                    if (depois && s.canal == seg.canal) {
+                        prox = s;
+                        break;
+                    }
+                }
+                if (prox != null) reproduzir(prox, 0);
+                else {
+                    tocando = false;
+                    atualizarBotoesReproducao();
+                    status.setText("Fim das gravações deste canal.");
+                }
+            }
+        };
+        player = (arquivo != null && arquivo.isFile())
+                ? new SegmentPlayer(arquivo, surface, listener)
+                : new SegmentPlayer(this, seg.arquivoLocal,
+                        seg.uriLocal, surface, listener);
+        player.setSpeed(velocidade);
+        if (offsetMs > 0) player.seekToMs(offsetMs);
+        player.start();
+        if (pausarAoIniciar) {
+            pausarAoIniciar = false;
+            player.pause();
+            tocando = false;
+        } else {
+            tocando = true;
+        }
+        atualizarBotoesReproducao();
+        acompanharPlayhead(seg);
+    }
+
+    private int acompanharSeq;
+    private void acompanharPlayhead(final ViewerDrive.Segmento seg) {
+        final int seq = ++acompanharSeq;
+        ui.postDelayed(new Runnable() {
+            @Override public void run() {
+                if (seq != acompanharSeq) return;
+                if (player == null || atual != seg) return;
+                playheadMs = seg.inicioMs + player.positionMs();
+                if (timeline != null)
+                    timeline.setPlayhead(playheadMs);
+                atualizarRelogio();
+                if (tocando) {
+                    acompanharSeq--;
+                    acompanharPlayhead(seg);
+                }
+            }
+        }, 500);
+    }
+
+    @Override protected void onDestroy() {
+        pararPlayer();
+        super.onDestroy();
+    }
+
+    // ---------- foto / trecho / galeria ----------
+    private android.media.MediaActionSound shutter;
+
+    private void somFoto() {
+        try {
+            if (shutter == null) {
+                shutter = new android.media.MediaActionSound();
+                shutter.load(
+                        android.media.MediaActionSound.SHUTTER_CLICK);
+            }
+            shutter.play(
+                    android.media.MediaActionSound.SHUTTER_CLICK);
+        } catch (Exception ignored) {}
+    }
+
+    // Overlay polaroid imprimindo (minimo 1,8s, igual ao NV-CAT),
+    // depois vira icone da galeria clicavel.
+    private void mostrarPolaroid(final Runnable aoTocar) {
+        final FrameLayout overlay = new FrameLayout(this);
+        overlay.setBackgroundColor(Color.argb(90, 0, 0, 0));
+        final PolaroidView polaroid = new PolaroidView(this);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                dp(190), dp(212), Gravity.CENTER);
+        overlay.addView(polaroid, lp);
+        addContentView(overlay, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        polaroid.startPrinting();
+        overlay.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                polaroid.stopPrinting();
+                ((ViewGroup) overlay.getParent()).removeView(overlay);
+                if (aoTocar != null) aoTocar.run();
+            }
+        });
+        ui.postDelayed(new Runnable() {
+            @Override public void run() {
+                if (overlay.getParent() == null) return;
+                polaroid.stopPrinting();
+                overlay.removeAllViews();
+                ImageView icon = new ImageView(ViewerActivity.this);
+                icon.setImageResource(R.drawable.ic_galeria);
+                overlay.addView(icon, new FrameLayout.LayoutParams(
+                        dp(72), dp(72), Gravity.CENTER));
+                ui.postDelayed(new Runnable() {
+                    @Override public void run() {
+                        if (overlay.getParent() != null)
+                            ((ViewGroup) overlay.getParent())
+                                    .removeView(overlay);
+                    }
+                }, 1400);
+            }
+        }, 1900);
+    }
+
+    private void abrirGaleriaAposSalvar() {
+        if (telaCheia) {
+            abaAtual = 2;
+            sairTelaCheia();
+        } else {
+            mostrarAba(2);
+        }
+    }
+
+    private void tirarFoto() {
+        if (atual == null) {
+            toast("Reproduza uma gravação primeiro.");
+            return;
+        }
+        Bitmap bmp = texture.getBitmap();
+        if (bmp == null) {
+            toast("Sem imagem para fotografar ainda.");
+            return;
+        }
+        somFoto();
+        mostrarPolaroid(new Runnable() {
+            @Override public void run() {
+                abrirGaleriaAposSalvar();
+            }
+        });
+        final Bitmap foto = Watermark.applyToPhoto(bmp, this);
+        final long quando = playheadMs;
+        final int canal = canalAtual;
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    String nome = "foto_canal" + canal + "_"
+                            + new SimpleDateFormat(
+                                    "yyyy-MM-dd_HH-mm-ss", Locale.US)
+                                    .format(new Date(quando)) + ".jpg";
+                    File tmp = new File(getCacheDir(), nome);
+                    FileOutputStream os = new FileOutputStream(tmp);
+                    foto.compress(Bitmap.CompressFormat.JPEG, 92, os);
+                    os.close();
+                    final PublicStorage.GalleryItem item =
+                            PublicStorage.publishToGallery(
+                                    ViewerActivity.this, tmp, false);
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            toast(item != null
+                                    ? "Foto salva na Galeria NV-CAT."
+                                    : "Não consegui salvar a foto.");
+                        }
+                    });
+                } catch (final Exception e) {
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            toast("Erro na foto: " + e.getMessage());
+                        }
+                    });
+                }
+            }
+        }, "viewer-foto").start();
+    }
+
+    private void trechoClick() {
+        if (trechoInicioMs < 0) {
+            trechoInicioMs = playheadMs;
+            atualizarBotoesReproducao();
+            toast("Início do trecho em " + new SimpleDateFormat(
+                    "HH:mm:ss", Locale.US)
+                    .format(new Date(trechoInicioMs))
+                    + ". Avance e marque o fim.");
+            return;
+        }
+        long inicio = trechoInicioMs;
+        long fim = playheadMs;
+        trechoInicioMs = -1;
+        atualizarBotoesReproducao();
+        if (fim <= inicio) {
+            toast("O fim precisa ser depois do início.");
+            return;
+        }
+        exportarTrecho(inicio, fim);
+    }
+
+    private byte[] lerBytesSegmento(ViewerDrive.Segmento s)
+            throws Exception {
+        File f = s.arquivoLocal;
+        if ((f == null || !f.isFile()) && !s.fileId.isEmpty())
+            f = ViewerDrive.baixarSegmento(this, s);
+        InputStream in;
+        if (f != null && f.isFile())
+            in = new java.io.FileInputStream(f);
+        else if (s.uriLocal != null)
+            in = getContentResolver().openInputStream(s.uriLocal);
+        else return null;
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        byte[] buf = new byte[65536];
+        int n;
+        while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+        in.close();
+        return bos.toByteArray();
+    }
+
+    // Trecho: junta os segmentos do intervalo com Fmp4.Writer
+    // (mesmo sistema do NV-CAT), marca d'agua so-logo e publica
+    // em Movies/NV-CAT (galeria).
+    private void exportarTrecho(final long inicioMs, final long fimMs) {
+        status.setText("Gerando trecho...");
+        mostrarPolaroid(new Runnable() {
+            @Override public void run() {
+                abrirGaleriaAposSalvar();
+            }
+        });
+        final int canal = canalAtual;
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    List<ViewerDrive.Segmento> segs =
+                            new ArrayList<ViewerDrive.Segmento>();
+                    for (ViewerDrive.Segmento s : segmentos)
+                        if (s.canal == canal && s.fimMs > inicioMs
+                                && s.inicioMs < fimMs) segs.add(s);
+                    if (segs.isEmpty())
+                        throw new Exception("sem segmentos no trecho");
+                    String nome = "trecho_canal" + canal + "_"
+                            + new SimpleDateFormat(
+                                    "yyyy-MM-dd_HH-mm-ss", Locale.US)
+                                    .format(new Date(inicioMs))
+                            + "_a_" + new SimpleDateFormat(
+                                    "HH-mm-ss", Locale.US)
+                                    .format(new Date(fimMs)) + ".mp4";
+                    File staging = new File(getCacheDir(), nome);
+                    Fmp4.Writer writer = null;
+                    long outPtsUs = 0;
+                    long firstClock = -1;
+                    boolean started = false;
+                    for (ViewerDrive.Segmento seg : segs) {
+                        byte[] data = lerBytesSegmento(seg);
+                        Fmp4.Info info = data == null ? null
+                                : Fmp4.parse(data);
+                        if (info == null || !info.playable()) continue;
+                        Fmp4.fixBrokenTiming(info);
+                        if (writer == null) {
+                            HevcConfig cfg =
+                                    HevcConfig.configFromAnnexB(
+                                            info.csd, info.hevc);
+                            if (!cfg.complete(info.hevc))
+                                throw new Exception(
+                                        "config do vídeo incompleta");
+                            writer = info.audioRate > 0
+                                    ? new Fmp4.Writer(staging,
+                                            info.hevc, cfg.vps, cfg.sps,
+                                            cfg.pps, info.width,
+                                            info.height, info.audioRate,
+                                            info.audioChannels,
+                                            info.audioAsc)
+                                    : new Fmp4.Writer(staging,
+                                            info.hevc, cfg.vps, cfg.sps,
+                                            cfg.pps, info.width,
+                                            info.height);
+                        }
+                        int first = 0;
+                        if (!started) {
+                            first = -1;
+                            for (int i = 0;
+                                    i < info.samples.size(); i++) {
+                                Fmp4.Sample sm = info.samples.get(i);
+                                long clock = seg.inicioMs
+                                        + sm.ptsUs / 1000;
+                                if (sm.key && clock <= inicioMs)
+                                    first = i;
+                                if (clock > inicioMs) break;
+                            }
+                            if (first < 0) {
+                                for (int i = 0;
+                                        i < info.samples.size(); i++) {
+                                    Fmp4.Sample sm =
+                                            info.samples.get(i);
+                                    if (sm.key && seg.inicioMs
+                                            + sm.ptsUs / 1000
+                                            >= inicioMs) {
+                                        first = i;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (first < 0) continue;
+                        }
+                        int ai = 0;
+                        for (int i = first;
+                                i < info.samples.size(); i++) {
+                            Fmp4.Sample sm = info.samples.get(i);
+                            long clock = seg.inicioMs + sm.ptsUs / 1000;
+                            if (clock > fimMs) break;
+                            byte[] frame = Fmp4.sampleToAnnexB(
+                                    data, sm, info.hevc);
+                            if (frame.length == 0) continue;
+                            if (firstClock < 0) firstClock = clock;
+                            writer.writeSample(frame, outPtsUs, sm.key);
+                            started = true;
+                            if (writer.hasAudio()) {
+                                while (ai < info.audioSamples.size()) {
+                                    Fmp4.Sample as =
+                                            info.audioSamples.get(ai);
+                                    long aClock = seg.inicioMs
+                                            + as.ptsUs / 1000;
+                                    if (aClock > clock) break;
+                                    ai++;
+                                    if (aClock < firstClock
+                                            || aClock > fimMs) continue;
+                                    byte[] aac = new byte[as.size];
+                                    System.arraycopy(data, as.offset,
+                                            aac, 0, as.size);
+                                    writer.writeAudioSample(aac,
+                                            (aClock - firstClock) * 1000
+                                                    + (as.ptsUs % 1000));
+                                }
+                            }
+                            long durUs = 66666;
+                            if (i + 1 < info.samples.size()) {
+                                long d = info.samples.get(i + 1).ptsUs
+                                        - sm.ptsUs;
+                                if (d >= 20000 && d <= 200000)
+                                    durUs = d;
+                            }
+                            outPtsUs += durUs;
+                        }
+                    }
+                    if (writer == null || !started)
+                        throw new Exception("trecho vazio");
+                    writer.close();
+                    File marcado = new File(getCacheDir(),
+                            "marcado_" + nome);
+                    File publicar = staging;
+                    try {
+                        if (Watermark.transcodeClip(staging, marcado,
+                                ViewerActivity.this)
+                                && marcado.isFile()
+                                && marcado.length() > 1024) {
+                            marcado.renameTo(new File(getCacheDir(),
+                                    nome + ".tmp"));
+                            new File(getCacheDir(), nome + ".tmp")
+                                    .renameTo(staging);
+                            publicar = staging;
+                        }
+                    } catch (Exception ignored) {}
+                    final PublicStorage.GalleryItem item =
+                            PublicStorage.publishToGallery(
+                                    ViewerActivity.this, publicar, true);
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            status.setText(item != null
+                                    ? "Trecho salvo na Galeria NV-CAT."
+                                    : "Não consegui salvar o trecho.");
+                            toast(item != null
+                                    ? "Trecho salvo na galeria."
+                                    : "Falha ao salvar trecho.");
+                        }
+                    });
+                } catch (final Exception e) {
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            status.setText("Erro no trecho: "
+                                    + e.getMessage());
+                        }
+                    });
+                }
+            }
+        }, "viewer-trecho").start();
+    }
+
+    private void abrirGaleria() {
+        status.setText("Abrindo galeria...");
+        new Thread(new Runnable() {
+            @Override public void run() {
+                List<PublicStorage.GalleryItem> tmp;
+                try {
+                    tmp = PublicStorage.queryGallery(
+                            ViewerActivity.this);
+                } catch (Exception e) {
+                    tmp = new java.util.ArrayList<
+                            PublicStorage.GalleryItem>();
+                }
+                final List<PublicStorage.GalleryItem> itens = tmp;
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        mostrarGaleria(itens);
+                    }
+                });
+            }
+        }, "viewer-galeria").start();
+    }
+
+    private void mostrarGaleria(
+            final List<PublicStorage.GalleryItem> itens) {
+        refreshStatus();
+        if (galeriaBox == null) return;
+        galeriaBox.removeAllViews();
+        LinearLayout box = galeriaBox;
+        LinearLayout head = row();
+        ImageView icon = new ImageView(this);
+        icon.setImageResource(R.drawable.ic_galeria);
+        head.addView(icon, new LinearLayout.LayoutParams(dp(40), dp(40)));
+        head.addView(text("  Galeria NV-CAT", 22, INK, true));
+        box.addView(head);
+        box.addView(text(itens.size() + " item(ns) · toque abre, "
+                + "segurar apaga", 13, MUTED, false));
+        // Colunas pela largura: celular 3, tablet 5-6, TV mais.
+        int cols = Math.max(3, larguraDp() / 140);
+        GridLayout grid = new GridLayout(this);
+        grid.setColumnCount(cols);
+        int cellW = Math.max(dp(96),
+                (dp(larguraDp()) - dp(64)) / cols);
+        for (final PublicStorage.GalleryItem item : itens) {
+            LinearLayout cell = new LinearLayout(this);
+            cell.setOrientation(LinearLayout.VERTICAL);
+            cell.setBackground(round(CARD, 12));
+            cell.setPadding(dp(6), dp(6), dp(6), dp(6));
+            final ImageView thumb = new ImageView(this);
+            thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            thumb.setBackgroundColor(Color.BLACK);
+            cell.addView(thumb, new LinearLayout.LayoutParams(
+                    cellW - dp(20), (cellW - dp(20)) * 7 / 10));
+            TextView nome = text((item.video ? "▶ " : "") + item.name,
+                    11, INK, false);
+            nome.setMaxLines(2);
+            cell.addView(nome);
+            GridLayout.LayoutParams glp = new GridLayout.LayoutParams();
+            glp.setMargins(dp(4), dp(4), dp(4), dp(4));
+            grid.addView(cell, glp);
+            carregarThumb(item, thumb);
+            cell.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    abrirItemGaleria(item);
+                }
+            });
+            cell.setOnLongClickListener(
+                    new View.OnLongClickListener() {
+                        @Override public boolean onLongClick(View v) {
+                            new AlertDialog.Builder(
+                                    ViewerActivity.this)
+                                    .setTitle("Apagar da galeria?")
+                                    .setMessage(item.name)
+                                    .setPositiveButton("Apagar",
+                                            new android.content.DialogInterface.OnClickListener() {
+                                                @Override public void onClick(android.content.DialogInterface d, int w) {
+                                                    PublicStorage.deleteGalleryItem(ViewerActivity.this, item);
+                                                    abrirGaleria();
+                                                }
+                                            })
+                                    .setNegativeButton("Cancelar", null)
+                                    .show();
+                            return true;
+                        }
+                    });
+        }
+        box.addView(grid);
+        if (itens.isEmpty())
+            box.addView(text("Nada ainda. Tire uma foto ou salve "
+                    + "um trecho na aba Gravações.", 14, MUTED, false));
+    }
+
+    private void carregarThumb(
+            final PublicStorage.GalleryItem item,
+            final ImageView thumb) {
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    Bitmap bmp = null;
+                    if (item.video) {
+                        bmp = ThumbnailUtils.createVideoThumbnail(
+                                item.filePath,
+                                MediaStore.Video.Thumbnails.MINI_KIND);
+                        if (bmp == null && item.uri != null) {
+                            android.media.MediaMetadataRetriever mmr =
+                                    new android.media
+                                            .MediaMetadataRetriever();
+                            mmr.setDataSource(ViewerActivity.this,
+                                    item.uri);
+                            bmp = mmr.getFrameAtTime(0);
+                            mmr.release();
+                        }
+                    } else if (item.uri != null) {
+                        InputStream in = getContentResolver()
+                                .openInputStream(item.uri);
+                        bmp = BitmapFactory.decodeStream(in);
+                        if (in != null) in.close();
+                    }
+                    final Bitmap pronto = bmp;
+                    if (pronto != null) ui.post(new Runnable() {
+                        @Override public void run() {
+                            thumb.setImageBitmap(pronto);
+                        }
+                    });
+                } catch (Exception ignored) {}
+            }
+        }, "viewer-thumb").start();
+    }
+
+    private void abrirItemGaleria(PublicStorage.GalleryItem item) {
+        Intent i = new Intent(Intent.ACTION_VIEW);
+        i.setDataAndType(item.uri,
+                item.video ? "video/mp4" : "image/jpeg");
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        try {
+            startActivity(i);
+        } catch (Exception e) {
+            toast("Nenhum app para abrir este item.");
+        }
+    }
+
+    // ---------- site local ----------
+    private void ativarSiteLocal() {
+        if (!ViewerDrive.loggedIn(this)) {
+            toast("Entre com Google primeiro (a ativação passa "
+                    + "pelo Drive, igual ao site).");
+            return;
+        }
+        status.setText("Pedindo ativação do site local...");
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    boolean ok = ViewerDrive.pedirSiteLocal(
+                            ViewerActivity.this);
+                    if (!ok) throw new Exception(
+                            "não consegui gravar o pedido no Drive");
+                    for (int i = 0; i < 12; i++) {
+                        Thread.sleep(5000);
+                        final ViewerDrive.Presenca p =
+                                ViewerDrive.lerPresenca(
+                                        ViewerActivity.this);
+                        if (p != null && p.online
+                                && !p.localUrl.isEmpty()) {
+                            ui.post(new Runnable() {
+                                @Override public void run() {
+                                    mostrarPresenca(p);
+                                    status.setText(
+                                            "Site local ativo: "
+                                                    + p.localUrl);
+                                    new AlertDialog.Builder(
+                                            ViewerActivity.this)
+                                            .setTitle("Site local ativo")
+                                            .setMessage(p.localUrl
+                                                    + "\n\nAbrir no "
+                                                    + "navegador? "
+                                                    + "A senha é a do "
+                                                    + "NV-CAT do aparelho "
+                                                    + "gravador.")
+                                            .setPositiveButton("Abrir",
+                                                    new android.content.DialogInterface.OnClickListener() {
+                                                        @Override public void onClick(android.content.DialogInterface d, int w) {
+                                                            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(p.localUrl)));
+                                                        }
+                                                    })
+                                            .setNegativeButton(
+                                                    "Depois", null)
+                                            .show();
+                                }
+                            });
+                            return;
+                        }
+                        if (p != null && p.needsPassword) {
+                            ui.post(new Runnable() {
+                                @Override public void run() {
+                                    mostrarPresenca(p);
+                                    status.setText("Falta criar a "
+                                            + "senha do site local no "
+                                            + "NV-CAT gravador.");
+                                }
+                            });
+                            return;
+                        }
+                    }
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            status.setText("Pedido enviado, mas o "
+                                    + "aparelho gravador não respondeu "
+                                    + "em 1 min. Ele está ligado e com "
+                                    + "Drive conectado?");
+                        }
+                    });
+                } catch (final Exception e) {
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            status.setText("Erro ao ativar site local: "
+                                    + e.getMessage());
+                        }
+                    });
+                }
+            }
+        }, "viewer-site-local").start();
+    }
+}

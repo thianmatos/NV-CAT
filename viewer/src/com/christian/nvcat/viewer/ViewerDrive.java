@@ -1,0 +1,581 @@
+package com.christian.nvcat.viewer;
+
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.net.Uri;
+import android.util.Base64;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.List;
+
+// Camada Google Drive do NV-CAT Viewer: mesmo sistema do site
+// companheiro. Login OAuth PKCE (escopo drive.file), le
+// presence.json/index.json da pasta NV-CAT do Drive do usuario,
+// baixa segmentos para cache e escreve request-local.json para
+// ativar o site local do aparelho gravador.
+//
+// Cliente OAuth tipo iOS criado 15/12/2026 no projeto Google
+// Cloud "nv-cat" (355967520448), bundle
+// com.christian.nvcat.viewer. Nenhum segredo e embutido
+// (cliente iOS + PKCE, igual ao NV-CAT).
+public class ViewerDrive {
+
+    public static final String CLIENT_ID =
+            "355967520448-qke1rp4kug2mv904f08464nitpb858eb.apps.googleusercontent.com";
+
+    private static final String SCOPE =
+            "https://www.googleapis.com/auth/drive.file";
+    private static final String API = "https://www.googleapis.com/drive/v3";
+    private static final String UPLOAD =
+            "https://www.googleapis.com/upload/drive/v3";
+
+    public static boolean loginConfigurado() {
+        return CLIENT_ID != null && !CLIENT_ID.isEmpty();
+    }
+
+    public static class Segmento {
+        public int canal;
+        public long inicioMs, fimMs, duracaoMs, bytes;
+        public String fileId = "", codec = "", nome = "";
+        public Uri uriLocal;      // modo aparelho (MediaStore)
+        public File arquivoLocal; // cache baixado / arquivo direto
+    }
+
+    public static class Canal {
+        public int canal;
+        public String nome = "";
+    }
+
+    public static class Indice {
+        public String fuso = "";
+        public final List<Canal> canais = new ArrayList<Canal>();
+        public final List<Segmento> segmentos = new ArrayList<Segmento>();
+    }
+
+    public static class Presenca {
+        public boolean online, needsPassword, remoteEnabled;
+        public String localUrl = "", aparelho = "", timezone = "";
+        public long expiresAtMs, updatedAtMs;
+        public final List<Canal> canais = new ArrayList<Canal>();
+    }
+
+    private static SharedPreferences prefs(Context ctx) {
+        return ctx.getSharedPreferences("nvcat_viewer", Context.MODE_PRIVATE);
+    }
+
+    public static boolean loggedIn(Context ctx) {
+        return !prefs(ctx).getString("refresh_token", "").isEmpty()
+                || !prefs(ctx).getString("access_token", "").isEmpty();
+    }
+
+    public static void logout(Context ctx) {
+        prefs(ctx).edit().clear().apply();
+    }
+
+    private static String redirectUri() {
+        String id = CLIENT_ID;
+        int dot = id.indexOf('.');
+        String core = dot > 0 ? id.substring(0, dot) : id;
+        // client iOS: <numero>-<hash>.apps.googleusercontent.com
+        String semSufixo = id.replace(".apps.googleusercontent.com", "");
+        return "com.googleusercontent.apps." + semSufixo
+                + ":/oauth2redirect";
+    }
+
+    private static String enc(String s) throws Exception {
+        return URLEncoder.encode(s, "UTF-8");
+    }
+
+    private static String b64url(byte[] b) {
+        return Base64.encodeToString(b,
+                Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
+    }
+
+    // Abre o navegador para o login Google (PKCE).
+    public static boolean iniciarLogin(Context ctx) {
+        if (!loginConfigurado()) return false;
+        try {
+            byte[] raw = new byte[32];
+            new SecureRandom().nextBytes(raw);
+            String verifier = b64url(raw);
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            String challenge = b64url(md.digest(
+                    verifier.getBytes(StandardCharsets.US_ASCII)));
+            byte[] rawState = new byte[16];
+            new SecureRandom().nextBytes(rawState);
+            String state = b64url(rawState);
+            prefs(ctx).edit()
+                    .putString("pkce_verifier", verifier)
+                    .putString("oauth_state", state).apply();
+            String url = "https://accounts.google.com/o/oauth2/v2/auth"
+                    + "?client_id=" + enc(CLIENT_ID)
+                    + "&redirect_uri=" + enc(redirectUri())
+                    + "&response_type=code"
+                    + "&scope=" + enc(SCOPE)
+                    + "&code_challenge=" + enc(challenge)
+                    + "&code_challenge_method=S256"
+                    + "&state=" + enc(state)
+                    + "&access_type=offline&prompt=consent";
+            Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(i);
+            return true;
+        } catch (Exception e) {
+            DiagLog.log("Viewer login: " + e);
+            return false;
+        }
+    }
+
+    public static boolean ehRetornoLogin(Uri uri) {
+        return uri != null && "/oauth2redirect".equals(uri.getPath());
+    }
+
+    // Troca o code por tokens. Rodar fora da UI thread.
+    public static boolean concluirLogin(Context ctx, Uri uri) {
+        try {
+            String code = uri.getQueryParameter("code");
+            String state = uri.getQueryParameter("state");
+            String expected = prefs(ctx).getString("oauth_state", "");
+            if (code == null || code.isEmpty()
+                    || !expected.equals(state)) return false;
+            String body = "code=" + enc(code)
+                    + "&client_id=" + enc(CLIENT_ID)
+                    + "&redirect_uri=" + enc(redirectUri())
+                    + "&grant_type=authorization_code"
+                    + "&code_verifier=" + enc(
+                            prefs(ctx).getString("pkce_verifier", ""));
+            JSONObject tok = postForm("https://oauth2.googleapis.com/token",
+                    body);
+            if (tok == null) return false;
+            SharedPreferences.Editor e = prefs(ctx).edit();
+            e.putString("access_token", tok.optString("access_token", ""));
+            e.putLong("access_expires_at", System.currentTimeMillis()
+                    + tok.optLong("expires_in", 3600) * 1000L);
+            String refresh = tok.optString("refresh_token", "");
+            if (!refresh.isEmpty()) e.putString("refresh_token", refresh);
+            e.remove("pkce_verifier").remove("oauth_state").apply();
+            return loggedIn(ctx);
+        } catch (Exception e) {
+            DiagLog.log("Viewer concluir login: " + e);
+            return false;
+        }
+    }
+
+    private static String accessToken(Context ctx) throws Exception {
+        SharedPreferences p = prefs(ctx);
+        String token = p.getString("access_token", "");
+        long exp = p.getLong("access_expires_at", 0);
+        if (!token.isEmpty()
+                && System.currentTimeMillis() < exp - 60000) return token;
+        String refresh = p.getString("refresh_token", "");
+        if (refresh.isEmpty()) return token;
+        String body = "client_id=" + enc(CLIENT_ID)
+                + "&refresh_token=" + enc(refresh)
+                + "&grant_type=refresh_token";
+        JSONObject tok = postForm("https://oauth2.googleapis.com/token",
+                body);
+        if (tok == null) return token;
+        token = tok.optString("access_token", token);
+        p.edit().putString("access_token", token)
+                .putLong("access_expires_at", System.currentTimeMillis()
+                        + tok.optLong("expires_in", 3600) * 1000L)
+                .apply();
+        return token;
+    }
+
+    // ---------- HTTP ----------
+    private static HttpURLConnection open(String url, String token)
+            throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(url)
+                .openConnection();
+        c.setConnectTimeout(15000);
+        c.setReadTimeout(60000);
+        if (token != null && !token.isEmpty())
+            c.setRequestProperty("Authorization", "Bearer " + token);
+        return c;
+    }
+
+    private static String readAll(InputStream in) throws Exception {
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        byte[] buf = new byte[65536];
+        int n;
+        while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+        in.close();
+        return new String(bos.toByteArray(), StandardCharsets.UTF_8);
+    }
+
+    private static JSONObject postForm(String url, String body)
+            throws Exception {
+        HttpURLConnection c = open(url, null);
+        c.setRequestMethod("POST");
+        c.setDoOutput(true);
+        c.setRequestProperty("Content-Type",
+                "application/x-www-form-urlencoded");
+        OutputStream out = c.getOutputStream();
+        out.write(body.getBytes(StandardCharsets.UTF_8));
+        out.close();
+        int code = c.getResponseCode();
+        InputStream in = code >= 200 && code < 300
+                ? c.getInputStream() : c.getErrorStream();
+        String txt = in == null ? "" : readAll(in);
+        if (code < 200 || code >= 300) {
+            DiagLog.log("Viewer token HTTP " + code);
+            return null;
+        }
+        return new JSONObject(txt);
+    }
+
+    private static JSONObject getJson(String url, String token)
+            throws Exception {
+        HttpURLConnection c = open(url, token);
+        int code = c.getResponseCode();
+        if (code < 200 || code >= 300) {
+            DiagLog.log("Viewer GET HTTP " + code + " " + url);
+            return null;
+        }
+        return new JSONObject(readAll(c.getInputStream()));
+    }
+
+    private static String downloadText(String token, String fileId)
+            throws Exception {
+        HttpURLConnection c = open(API + "/files/" + enc(fileId)
+                + "?alt=media", token);
+        int code = c.getResponseCode();
+        if (code < 200 || code >= 300) return null;
+        return readAll(c.getInputStream());
+    }
+
+    // Pasta NV-CAT (criada pelo app gravador; escopo drive.file do
+    // mesmo projeto enxerga, igual ao site).
+    private static String pastaNvCat(String token) throws Exception {
+        String q = "name='NV-CAT' and mimeType="
+                + "'application/vnd.google-apps.folder' and trashed=false";
+        JSONObject r = getJson(API + "/files?q=" + enc(q)
+                + "&fields=files(id,name)&pageSize=10", token);
+        if (r == null) return "";
+        JSONArray files = r.optJSONArray("files");
+        if (files == null || files.length() == 0) return "";
+        return files.getJSONObject(0).optString("id", "");
+    }
+
+    private static String acharArquivo(String token, String pastaId,
+                                       String nome) throws Exception {
+        String q = "name='" + nome + "' and trashed=false"
+                + (pastaId.isEmpty() ? "" : " and '" + pastaId
+                        + "' in parents");
+        JSONObject r = getJson(API + "/files?q=" + enc(q)
+                + "&fields=files(id,name,modifiedTime)&pageSize=10"
+                + "&orderBy=modifiedTime desc", token);
+        if (r == null) return "";
+        JSONArray files = r.optJSONArray("files");
+        if (files == null || files.length() == 0) return "";
+        return files.getJSONObject(0).optString("id", "");
+    }
+
+    private static String lerJsonNome(Context ctx, String nome)
+            throws Exception {
+        String token = accessToken(ctx);
+        if (token == null || token.isEmpty()) return null;
+        // 1) Casa propria (pasta criada pelo gravador nesta conta).
+        String pasta = pastaNvCat(token);
+        if (!pasta.isEmpty()) {
+            String id = acharArquivo(token, pasta, nome);
+            if (!id.isEmpty()) {
+                String txt = downloadText(token, id);
+                if (txt != null) return txt;
+            }
+        }
+        // 2) Convite: IDs diretos do codigo.
+        Convite cv = conviteSalvo(ctx);
+        if (cv != null) {
+            String direto = "index.json".equals(nome)
+                    ? cv.indexId : cv.presenceId;
+            if (!direto.isEmpty()) {
+                String txt = downloadText(token, direto);
+                DiagLog.log("Viewer convite " + nome + " direto: "
+                        + (txt == null ? "falhou (drive.file pode "
+                                + "esconder arquivo de outra conta)"
+                                : "ok"));
+                if (txt != null) return txt;
+            }
+            if (!cv.pastaId.isEmpty()) {
+                String id = acharArquivo(token, cv.pastaId, nome);
+                if (!id.isEmpty()) {
+                    String txt = downloadText(token, id);
+                    if (txt != null) return txt;
+                }
+            }
+        }
+        // 3) Convite sem codigo: procurar pasta compartilhada.
+        for (String compartilhada : pastasCompartilhadas(token)) {
+            String id = acharArquivo(token, compartilhada, nome);
+            if (!id.isEmpty()) {
+                String txt = downloadText(token, id);
+                DiagLog.log("Viewer compartilhada " + nome + ": "
+                        + (txt == null ? "falhou" : "ok"));
+                if (txt != null) return txt;
+            }
+        }
+        return null;
+    }
+
+
+    // ---------- Convite de familia (15/12/2026) ----------
+    // O dono convida pelo NV-CAT gravador (permissao reader na
+    // pasta NV-CAT + index/presence) e manda um codigo NVCAT1.
+    // com os IDs da casa. Aqui: guardar o codigo, procurar a casa
+    // compartilhada (sharedWithMe) e tentar ler pelos IDs diretos.
+    // Limite conhecido do escopo drive.file: ele so enxerga
+    // arquivos criados/abertos pelo app para ESTE usuario; pasta
+    // compartilhada por outra conta pode vir invisivel (404/vazio)
+    // mesmo com permissao reader. Por isso cada tentativa loga
+    // HTTP/quantidade no DiagLog: o teste de campo com duas contas
+    // decide se basta isso ou se um dia vale pedir drive.readonly
+    // (escopo restrito: verificacao + auditoria CASA do Google).
+    public static class Convite {
+        public String pastaId = "", indexId = "", presenceId = "";
+        public String dono = "", casa = "";
+    }
+
+    public static Convite aceitarCodigoConvite(Context ctx, String codigo)
+            throws Exception {
+        String c = codigo == null ? "" : codigo.trim();
+        int pos = c.indexOf("NVCAT1.");
+        if (pos < 0) throw new Exception("codigo sem NVCAT1.");
+        c = c.substring(pos + 7).split("\\s")[0];
+        byte[] raw = Base64.decode(c, Base64.URL_SAFE);
+        JSONObject o = new JSONObject(
+                new String(raw, StandardCharsets.UTF_8));
+        Convite cv = new Convite();
+        cv.pastaId = o.optString("pastaId", "");
+        cv.indexId = o.optString("indexId", "");
+        cv.presenceId = o.optString("presenceId", "");
+        cv.dono = o.optString("dono", "");
+        cv.casa = o.optString("casa", "");
+        if (cv.pastaId.isEmpty() && cv.indexId.isEmpty())
+            throw new Exception("codigo sem IDs da casa");
+        prefs(ctx).edit()
+                .putString("convite_pasta", cv.pastaId)
+                .putString("convite_index", cv.indexId)
+                .putString("convite_presence", cv.presenceId)
+                .putString("convite_dono", cv.dono)
+                .putString("convite_casa", cv.casa)
+                .apply();
+        DiagLog.log("Viewer convite aceito: casa=" + cv.casa
+                + " dono=" + cv.dono);
+        return cv;
+    }
+
+    public static Convite conviteSalvo(Context ctx) {
+        Convite cv = new Convite();
+        cv.pastaId = prefs(ctx).getString("convite_pasta", "");
+        cv.indexId = prefs(ctx).getString("convite_index", "");
+        cv.presenceId = prefs(ctx).getString("convite_presence", "");
+        cv.dono = prefs(ctx).getString("convite_dono", "");
+        cv.casa = prefs(ctx).getString("convite_casa", "");
+        return (cv.pastaId.isEmpty() && cv.indexId.isEmpty()) ? null : cv;
+    }
+
+    public static void esquecerConvite(Context ctx) {
+        prefs(ctx).edit()
+                .remove("convite_pasta").remove("convite_index")
+                .remove("convite_presence").remove("convite_dono")
+                .remove("convite_casa").apply();
+    }
+
+    // Pastas NV-CAT compartilhadas com esta conta (convites).
+    private static List<String> pastasCompartilhadas(String token)
+            throws Exception {
+        List<String> out = new ArrayList<String>();
+        String q = "sharedWithMe=true and name='NV-CAT' and mimeType="
+                + "'application/vnd.google-apps.folder' and trashed=false";
+        JSONObject r = getJson(API + "/files?q=" + enc(q)
+                + "&fields=files(id,name,owners(emailAddress),"
+                + "sharingUser(emailAddress))&pageSize=20", token);
+        JSONArray files = r == null ? null : r.optJSONArray("files");
+        DiagLog.log("Viewer sharedWithMe pastas NV-CAT: "
+                + (files == null ? "sem resposta" : files.length()));
+        if (files != null) for (int i = 0; i < files.length(); i++)
+            out.add(files.getJSONObject(i).optString("id", ""));
+        return out;
+    }
+
+    // ---------- Leitura do indice/presenca ----------
+    public static Indice lerIndice(Context ctx) throws Exception {
+        String txt = lerJsonNome(ctx, "index.json");
+        if (txt == null) return null;
+        JSONObject o = new JSONObject(txt);
+        Indice idx = new Indice();
+        idx.fuso = o.optString("fuso", o.optString("timezone", ""));
+        JSONArray canais = o.optJSONArray("canais");
+        if (canais == null) canais = o.optJSONArray("channels");
+        if (canais != null) for (int i = 0; i < canais.length(); i++) {
+            JSONObject c = canais.getJSONObject(i);
+            Canal canal = new Canal();
+            canal.canal = c.optInt("canal", c.optInt("channel", 0));
+            canal.nome = c.optString("nome", c.optString("name", ""));
+            if (canal.canal > 0) idx.canais.add(canal);
+        }
+        JSONArray segs = o.optJSONArray("segmentos");
+        if (segs == null) segs = o.optJSONArray("segments");
+        if (segs != null) for (int i = 0; i < segs.length(); i++) {
+            JSONObject s = segs.getJSONObject(i);
+            Segmento seg = new Segmento();
+            seg.canal = s.optInt("canal", s.optInt("channel", 0));
+            seg.inicioMs = s.optLong("inicioEpochMs", 0);
+            seg.fimMs = s.optLong("fimEpochMs", 0);
+            seg.duracaoMs = s.optLong("duracaoMs",
+                    seg.fimMs - seg.inicioMs);
+            seg.fileId = s.optString("fileId", "");
+            seg.bytes = s.optLong("bytes", 0);
+            seg.codec = s.optString("codec", "");
+            seg.nome = s.optString("nome", s.optString("name", ""));
+            if (seg.canal > 0 && seg.inicioMs > 0
+                    && seg.fimMs > seg.inicioMs
+                    && !seg.fileId.isEmpty())
+                idx.segmentos.add(seg);
+        }
+        Collections.sort(idx.segmentos, new Comparator<Segmento>() {
+            @Override public int compare(Segmento a, Segmento b) {
+                return Long.compare(a.inicioMs, b.inicioMs);
+            }
+        });
+        return idx;
+    }
+
+    public static Presenca lerPresenca(Context ctx) throws Exception {
+        String txt = lerJsonNome(ctx, "presence.json");
+        if (txt == null) return null;
+        JSONObject o = new JSONObject(txt);
+        Presenca p = new Presenca();
+        p.online = o.optBoolean("online", false);
+        p.needsPassword = o.optBoolean("needsPassword", false);
+        p.remoteEnabled = o.optBoolean("remoteActivationEnabled", false);
+        p.localUrl = o.optString("localUrl", "");
+        p.aparelho = o.optString("aparelho", "");
+        p.timezone = o.optString("timezone", "");
+        p.expiresAtMs = o.optLong("expiresAtEpochMs", 0);
+        p.updatedAtMs = o.optLong("updatedAtEpochMs", 0);
+        JSONArray canais = o.optJSONArray("channels");
+        if (canais == null) canais = o.optJSONArray("canais");
+        if (canais != null) for (int i = 0; i < canais.length(); i++) {
+            JSONObject c = canais.getJSONObject(i);
+            Canal canal = new Canal();
+            canal.canal = c.optInt("canal", c.optInt("channel", 0));
+            canal.nome = c.optString("nome", c.optString("name", ""));
+            if (canal.canal > 0) p.canais.add(canal);
+        }
+        return p;
+    }
+
+    // Baixa um segmento para o cache (reusa se ja baixado).
+    public static File baixarSegmento(Context ctx, Segmento seg)
+            throws Exception {
+        File dir = new File(ctx.getCacheDir(), "segmentos");
+        if (!dir.exists()) dir.mkdirs();
+        String nome = "canal" + seg.canal + "_" + seg.inicioMs + ".mp4";
+        File out = new File(dir, nome);
+        if (out.isFile() && out.length() > 1024
+                && (seg.bytes <= 0 || out.length() == seg.bytes))
+            return out;
+        String token = accessToken(ctx);
+        HttpURLConnection c = open(API + "/files/" + enc(seg.fileId)
+                + "?alt=media", token);
+        int code = c.getResponseCode();
+        if (code < 200 || code >= 300)
+            throw new Exception("baixar segmento HTTP " + code);
+        File tmp = new File(dir, nome + ".part");
+        InputStream in = c.getInputStream();
+        OutputStream os = new FileOutputStream(tmp);
+        byte[] buf = new byte[65536];
+        int n;
+        while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+        os.close();
+        in.close();
+        if (out.exists()) out.delete();
+        tmp.renameTo(out);
+        // Cache enxuto: mantem os 12 segmentos mais recentes.
+        File[] todos = dir.listFiles();
+        if (todos != null && todos.length > 12) {
+            java.util.Arrays.sort(todos, new Comparator<File>() {
+                @Override public int compare(File a, File b) {
+                    return Long.compare(a.lastModified(),
+                            b.lastModified());
+                }
+            });
+            for (int i = 0; i < todos.length - 12; i++)
+                if (!todos[i].equals(out)) todos[i].delete();
+        }
+        return out;
+    }
+
+    // Pede ativacao do site local (mesmo request-local.json do site).
+    public static boolean pedirSiteLocal(Context ctx) throws Exception {
+        String token = accessToken(ctx);
+        if (token == null || token.isEmpty()) return false;
+        String pasta = pastaNvCat(token);
+        if (pasta.isEmpty()) return false;
+        JSONObject req = new JSONObject();
+        req.put("requestedAtEpochMs", System.currentTimeMillis());
+        byte[] raw = new byte[12];
+        new SecureRandom().nextBytes(raw);
+        req.put("nonce", b64url(raw));
+        String json = req.toString();
+        String id = acharArquivo(token, pasta, "request-local.json");
+        if (id.isEmpty()) {
+            JSONObject meta = new JSONObject();
+            meta.put("name", "request-local.json");
+            meta.put("mimeType", "application/json");
+            JSONArray parents = new JSONArray();
+            parents.put(pasta);
+            meta.put("parents", parents);
+            HttpURLConnection c = open(API + "/files?fields=id", token);
+            c.setRequestMethod("POST");
+            c.setDoOutput(true);
+            c.setRequestProperty("Content-Type", "application/json");
+            OutputStream os = c.getOutputStream();
+            os.write(meta.toString().getBytes(StandardCharsets.UTF_8));
+            os.close();
+            int code = c.getResponseCode();
+            if (code < 200 || code >= 300) return false;
+            JSONObject created = new JSONObject(
+                    readAll(c.getInputStream()));
+            id = created.optString("id", "");
+            if (id.isEmpty()) return false;
+        }
+        HttpURLConnection c = open(UPLOAD + "/files/" + enc(id)
+                + "?uploadType=media", token);
+        try {
+            c.setRequestMethod("PATCH");
+        } catch (Exception e) {
+            c = open(UPLOAD + "/files/" + enc(id)
+                    + "?uploadType=media", token);
+            c.setRequestMethod("POST");
+            c.setRequestProperty("X-HTTP-Method-Override", "PATCH");
+        }
+        c.setDoOutput(true);
+        c.setRequestProperty("Content-Type", "application/json");
+        OutputStream os = c.getOutputStream();
+        os.write(json.getBytes(StandardCharsets.UTF_8));
+        os.close();
+        int code = c.getResponseCode();
+        return code >= 200 && code < 300;
+    }
+}
