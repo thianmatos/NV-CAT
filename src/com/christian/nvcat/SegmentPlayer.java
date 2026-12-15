@@ -231,6 +231,16 @@ public class SegmentPlayer {
                     ? audioChain.get(j) : null;
         }
     }
+    private int audioChainFirst() {
+        synchronized (audioChain) { return audioChainBase; }
+    }
+    // Entrada podada na emenda (idx atrasado ou busca apos poda)
+    // devolve null: nunca dereferenciar direto (NPE matava o
+    // audio na virada). PTS ausente = futuro infinito.
+    private long audioPtsAt(int i) {
+        AudioEntry e = audioEntryAt(i);
+        return e == null ? Long.MAX_VALUE : e.sm.ptsUs;
+    }
     private void appendAudio(Fmp4.Info info, byte[] data, long offsetUs) {
         if (info.audioSamples == null || info.audioSamples.isEmpty())
             return;
@@ -366,21 +376,23 @@ public class SegmentPlayer {
                     long lastPos = -1;
                     while (!stopFlag) {
                         long pos = clockPositionUs();
+                        if (idx < audioChainFirst())
+                            idx = audioChainFirst();
                         long leadUs = Math.max(40000, Math.min(460000,
                                 latencyEstUs + 40000));
                         // Busca detectada: posicao saltou para tras ou
                         // muito alem da amostra atual.
                         if (lastPos >= 0 && (pos < lastPos - 500000 || pos > lastPos + 500000
                                 || (idx < audioChainSize()
-                                        && audioEntryAt(idx).sm.ptsUs > pos + 3000000))) {
+                                        && audioPtsAt(idx) > pos + 3000000))) {
                             // Amostra mais perto de pos+latencia:
                             // ela so fica audivel ~latencia depois
                             // de escrita, ou seja, em sincronia.
                             long target = pos + latencyEstUs;
-                            idx = 0;
+                            idx = audioChainFirst();
                             while (idx + 1 < audioChainSize()
-                                    && Math.abs(audioEntryAt(idx + 1).sm.ptsUs - target)
-                                            <= Math.abs(audioEntryAt(idx).sm.ptsUs - target))
+                                    && Math.abs(audioPtsAt(idx + 1) - target)
+                                            <= Math.abs(audioPtsAt(idx) - target))
                                 idx++;
                             epochBasePtsUs = -1;
                             lastWrittenPtsUs = -1;
@@ -427,10 +439,10 @@ public class SegmentPlayer {
                             // velocidade para "alcancar").
                             audioMuted = false;
                             long target = pos + latencyEstUs;
-                            idx = 0;
+                            idx = audioChainFirst();
                             while (idx + 1 < audioChainSize()
-                                    && Math.abs(audioEntryAt(idx + 1).sm.ptsUs - target)
-                                            <= Math.abs(audioEntryAt(idx).sm.ptsUs - target))
+                                    && Math.abs(audioPtsAt(idx + 1) - target)
+                                            <= Math.abs(audioPtsAt(idx) - target))
                                 idx++;
                             epochBasePtsUs = -1;
                             lastWrittenPtsUs = -1;
@@ -451,12 +463,13 @@ public class SegmentPlayer {
                         // antigos com amostras AAC a mais que a
                         // duracao: fila crescia e pipocava).
                         while (idx < audioChainSize()
-                                && audioEntryAt(idx).sm.ptsUs < pos - 400000) {
+                                && audioPtsAt(idx) < pos - 400000) {
                             idx++; audioDiscardEvents++;
                         }
                         if (idx < audioChainSize()
-                                && audioEntryAt(idx).sm.ptsUs <= pos + leadUs) {
+                                && audioPtsAt(idx) <= pos + leadUs) {
                             AudioEntry ae = audioEntryAt(idx);
+                            if (ae == null) { idx = audioChainFirst(); continue; }
                             Fmp4.Sample sm = ae.sm;
                             int inIdx = dec.dequeueInputBuffer(5000);
                             if (inIdx >= 0) {
@@ -707,7 +720,7 @@ public class SegmentPlayer {
                         }
                         if (!fed && !drained) sleepQuiet(15);
                         if (idx >= audioChainSize() && !playing
-                                && pos > audioEntryAt(audioChainSize() - 1).sm.ptsUs)
+                                && audioChainSize() > audioChainFirst() && pos > audioPtsAt(audioChainSize() - 1))
                             break;
                     }
                 } catch (Exception e) {

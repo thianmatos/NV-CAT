@@ -53,6 +53,20 @@ public class AudioPipe {
     private long nextPcmNano = 0; // legado
     private long lastRtpTs = -1;
     private int lastPayloadSamples = 0;
+    private long lastPacketNano = 0;
+    // Calibracao do relogio RTP de audio: campo 15/12, cameras
+    // normais (payload 512 amostras) avancam o timestamp ~1,19x
+    // mais rapido que as amostras entregues (delta 640/960 por
+    // pacote de 512). Tratar delta-payload como buraco injetava
+    // 11-14s de silencio por minuto, excesso 1,19x de quadros
+    // AAC e anti-drift ~45/min. A teimosa (payload 320) tem
+    // relogio certo (razao ~1,00). Logo o timestamp NAO esta em
+    // unidades de amostra nessas cameras: mede-se a razao
+    // delta/payload em janela e so o que passar dela e buraco.
+    private double rtpClockRatio = 1.0;
+    private long calibDeltaSum = 0;
+    private long calibPayloadSum = 0;
+    private boolean calibDone = false;
     private long silenceFilledSamples = 0;
     private long silenceEvents = 0;
     // Anti-drift simetrico: correcoes aplicadas e, p/ o lado
@@ -144,13 +158,54 @@ public class AudioPipe {
                 // Buraco CONFIRMADO pelo timestamp RTP (camera
                 // descartou amostras no stall): preenche silencio
                 // exato. Jitter de chegada nao preenche (catraca).
+                // Mas o relogio RTP dessas cameras anda ~1,19x
+                // mais rapido que as amostras (ver calibracao
+                // acima): o esperado por pacote e
+                // payload*razao, nao payload. E so preenche
+                // buraco grande (>64ms alem do esperado) e
+                // corroborado pela parede: se os pacotes estao
+                // chegando no ritmo normal, salto de timestamp
+                // e relogio da camera, nao amostra descartada.
                 int missing = 0;
                 if (rtpTs >= 0 && lastRtpTs >= 0 && encoder != null) {
                     int delta = (int) (rtpTs - lastRtpTs);
-                    int m = delta - lastPayloadSamples;
-                    if (m > 0 && m <= sampleRate * 2) missing = m;
+                    if (delta > 0 && delta <= lastPayloadSamples * 4) {
+                        calibDeltaSum += delta;
+                        calibPayloadSum += lastPayloadSamples;
+                        if (calibPayloadSum >= sampleRate * 5L) {
+                            double r = (double) calibDeltaSum
+                                    / calibPayloadSum;
+                            if (r < 0.5) r = 0.5;
+                            if (r > 2.0) r = 2.0;
+                            double nova = calibDone
+                                    ? (rtpClockRatio + r) / 2.0 : r;
+                            if (!calibDone
+                                    || Math.abs(nova - rtpClockRatio) > 0.02)
+                                DiagLog.log("Audio: relogio RTP calibrado"
+                                        + " razao=" + String.format(
+                                                java.util.Locale.US,
+                                                "%.3f", nova)
+                                        + " (timestamp por amostra).");
+                            rtpClockRatio = nova;
+                            calibDone = true;
+                            calibDeltaSum = 0;
+                            calibPayloadSum = 0;
+                        }
+                    }
+                    int m = (int) Math.round(delta
+                            - lastPayloadSamples * rtpClockRatio);
+                    if (m > 1024 && m <= sampleRate * 2
+                            && lastPacketNano != 0) {
+                        long chegadaAmostras = (agora - lastPacketNano)
+                                * sampleRate / 1000000000L;
+                        long teto = chegadaAmostras - lastPayloadSamples
+                                + sampleRate / 4L;
+                        if (teto > 1024)
+                            missing = (int) Math.min(m, teto);
+                    }
                 }
                 if (rtpTs >= 0) { lastRtpTs = rtpTs; lastPayloadSamples = len; }
+                lastPacketNano = agora;
                 // Ancora da timeline de amostras: chegada do
                 // PRIMEIRO pacote menos a duracao dele (e do
                 // silencio que o precede). Antes ancorava na
