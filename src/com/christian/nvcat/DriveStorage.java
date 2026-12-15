@@ -962,7 +962,8 @@ public final class DriveStorage {
             try {
                 java.util.List<Convidado> atuais = listarConvidados(ctx);
                 for (Convidado c : atuais)
-                    retroativoConvidado(ctx, c.email);
+                    if (!retroativoConvidado(ctx, c.email))
+                        convidadosSincronizados = false;
                 if (!atuais.isEmpty())
                     DiagLog.log("Familia: " + atuais.size()
                             + " convidado(s) sincronizado(s) da pasta; "
@@ -1081,33 +1082,139 @@ public final class DriveStorage {
             }
         }
     }
-    // Ao convidar: compartilha retroativamente os segmentos
-    // recentes do index (limite) + index/presence.
-    private static void retroativoConvidado(Context ctx, String email) {
+    // Ao convidar/bootstrap: compartilha retroativamente os
+    // segmentos recentes (limite) + index/presence.
+    // Correcao 15/12/2026: o bootstrap rodava antes do rastreio
+    // local estar disponivel e enfileirava 0 mesmo com o
+    // index.json cheio no Drive. Agora a fonte e a mescla do
+    // rastreio local com o index.json baixado do Drive; se as
+    // duas vierem vazias, NAO marca feito e agenda nova
+    // tentativa. Marcador por convidado evita repetir infinito.
+    private static String retroativoKey(String email) {
+        return "familia_retroativo_" + email.trim().toLowerCase();
+    }
+    private static volatile boolean retroativoRetryAgendado = false;
+    private static void agendarRetryRetroativo(final Context ctx) {
+        synchronized (DriveStorage.class) {
+            if (retroativoRetryAgendado) return;
+            retroativoRetryAgendado = true;
+        }
+        Thread t = new Thread(new Runnable() {
+            @Override public void run() {
+                try { Thread.sleep(60000); }
+                catch (InterruptedException e) { return; }
+                synchronized (DriveStorage.class) {
+                    retroativoRetryAgendado = false;
+                    convidadosSincronizados = false;
+                }
+                kickShareWorker(ctx);
+            }
+        }, "nvcat-familia-retroativo-retry");
+        t.setDaemon(true);
+        t.start();
+    }
+    // fileIds recentes: rastreio local + index.json do Drive,
+    // ordenados por inicio (mais recentes por ultimo).
+    private static java.util.List<String> fileIdsRecentes(Context ctx) {
+        java.util.Map<String, Long> porId =
+                new java.util.LinkedHashMap<String, Long>();
+        synchronized (INDEX_LOCK) {
+            for (Tracked t : readTracking(ctx))
+                if (t.fileId != null && !t.fileId.isEmpty())
+                    porId.put(t.fileId, t.startMs);
+        }
+        int doRastreio = porId.size();
+        try {
+            String token = accessToken(ctx);
+            if (token != null && !token.isEmpty()) {
+                String pasta = pastaRaizId(ctx, token);
+                String id = findFileId(ctx, token, pasta, "index.json");
+                String body = id.isEmpty() ? null
+                        : downloadText(token, id);
+                if (body != null && !body.trim().isEmpty()) {
+                    JSONArray segs = new JSONObject(body)
+                            .optJSONArray("segmentos");
+                    if (segs != null)
+                        for (int i = 0; i < segs.length(); i++) {
+                            JSONObject o = segs.optJSONObject(i);
+                            if (o == null) continue;
+                            String fid = o.optString("fileId", "");
+                            if (!fid.isEmpty() && !porId.containsKey(fid))
+                                porId.put(fid,
+                                        o.optLong("inicioEpochMs", 0));
+                        }
+                }
+            }
+        } catch (Exception e) {
+            DiagLog.log("Familia: ler index.json do Drive p/ "
+                    + "retroativo falhou: " + safe(e));
+        }
+        java.util.List<java.util.Map.Entry<String, Long>> lista =
+                new ArrayList<java.util.Map.Entry<String, Long>>(
+                        porId.entrySet());
+        Collections.sort(lista,
+                new Comparator<java.util.Map.Entry<String, Long>>() {
+                    @Override public int compare(
+                            java.util.Map.Entry<String, Long> a,
+                            java.util.Map.Entry<String, Long> b) {
+                        return Long.compare(a.getValue(), b.getValue());
+                    }
+                });
+        java.util.List<String> out = new ArrayList<String>();
+        for (java.util.Map.Entry<String, Long> e : lista)
+            out.add(e.getKey());
+        DiagLog.log("Familia: retroativo fonte: rastreio local="
+                + doRastreio + " total com index.json do Drive="
+                + out.size() + ".");
+        return out;
+    }
+    private static boolean retroativoConvidado(Context ctx,
+                                               String email) {
+        String e = email.trim().toLowerCase();
+        if (prefs(ctx).getLong(retroativoKey(e), 0) > 0) {
+            DiagLog.log("Familia: retroativo ja feito p/ convidado; "
+                    + "segmentos novos entram ao subir.");
+            return true;
+        }
+        java.util.List<String> todos = fileIdsRecentes(ctx);
+        if (todos.isEmpty()) {
+            DiagLog.log("Familia: retroativo aguardando index "
+                    + "(rastreio e index.json vazios); nova "
+                    + "tentativa em ~1 min.");
+            agendarRetryRetroativo(ctx);
+            return false;
+        }
+        int inicio = Math.max(0, todos.size() - RETROATIVO_MAX);
+        int n = 0, jaFila = 0, jaComp = 0;
         synchronized (SHARE_LOCK) {
             java.util.List<String[]> q = lerTsv(shareQueueFile(ctx));
-            java.util.List<Tracked> tracked;
-            synchronized (INDEX_LOCK) { tracked = readTracking(ctx); }
-            int inicio = Math.max(0, tracked.size() - RETROATIVO_MAX);
-            int n = 0;
-            for (int i = inicio; i < tracked.size(); i++) {
-                String fid = tracked.get(i).fileId;
-                if (fid == null || fid.isEmpty()) continue;
-                if (jaCompartilhado(ctx, fid, email)) continue;
-                boolean naFila = false;
-                for (String[] p : q)
-                    if ("S".equals(p[0]) && p[1].equals(fid)
-                            && p[2].equalsIgnoreCase(email)) naFila = true;
-                if (naFila) continue;
-                q.add(new String[]{"S", fid, email, "", "0", "0"});
+            java.util.Set<String> naFila =
+                    new java.util.HashSet<String>();
+            for (String[] p : q)
+                if ("S".equals(p[0])
+                        && p[2].equalsIgnoreCase(e)) naFila.add(p[1]);
+            java.util.Set<String> compartilhados =
+                    new java.util.HashSet<String>();
+            for (String[] p : lerTsv(sharePermsFile(ctx)))
+                if (p[1].equalsIgnoreCase(e)) compartilhados.add(p[0]);
+            for (int i = inicio; i < todos.size(); i++) {
+                String fid = todos.get(i);
+                if (compartilhados.contains(fid)) { jaComp++; continue; }
+                if (naFila.contains(fid)) { jaFila++; continue; }
+                q.add(new String[]{"S", fid, e, "", "0", "0"});
                 n++;
             }
             escreverTsv(shareQueueFile(ctx), q);
-            DiagLog.log("Familia: retroativo p/ " + email + ": " + n
-                    + " segmento(s) recente(s) na fila de "
-                    + "compartilhamento (limite " + RETROATIVO_MAX + ").");
         }
+        prefs(ctx).edit().putLong(retroativoKey(e),
+                System.currentTimeMillis()).apply();
+        DiagLog.log("Familia: retroativo: " + n
+                + " segmento(s) recente(s) enfileirado(s), "
+                + jaFila + " ja na fila, " + jaComp
+                + " ja compartilhado(s) (limite " + RETROATIVO_MAX
+                + " de " + todos.size() + " no index).");
         kickShareWorker(ctx);
+        return true;
     }
 
     public static String convidarFamilia(Context ctx, String email)
@@ -1203,6 +1310,7 @@ public final class DriveStorage {
             }
         }
         salvarConvidadoLocal(ctx, email, false);
+        prefs(ctx).edit().remove(retroativoKey(email)).apply();
         synchronized (SHARE_LOCK) {
             java.util.List<String[]> q = lerTsv(shareQueueFile(ctx));
             java.util.List<String[]> keep = new ArrayList<String[]>();

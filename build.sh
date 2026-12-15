@@ -30,10 +30,10 @@ BT="$HOME/workspace/android-build/sdk-manual/build-tools/android-14"
 AJAR="$HOME/workspace/android-build/sdk-manual/platforms/android-34/android.jar"
 APP="$HOME/workspace/android-build/nv-cat"
 OUT="$APP/build"
-APK="$HOME/workspace/your_files/NV-CAT v1.30.apk"
-# Falha alto se o manifesto oficial nao for o da v1.30.
-for esperado in 'package="com.christian.nvcat"' 'android:versionCode="130"' \
-    'android:versionName="1.30"' 'android:label="NV-CAT"' \
+APK="$HOME/workspace/your_files/NV-CAT v1.31.apk"
+# Falha alto se o manifesto oficial nao for o da v1.31.
+for esperado in 'package="com.christian.nvcat"' 'android:versionCode="131"' \
+    'android:versionName="1.31"' 'android:label="NV-CAT"' \
     'android:minSdkVersion="23"' 'android:targetSdkVersion="34"' \
     'android.permission.FOREGROUND_SERVICE_SPECIAL_USE' \
     'android:foregroundServiceType="specialUse"' \
