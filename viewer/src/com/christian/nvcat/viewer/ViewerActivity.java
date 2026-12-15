@@ -883,7 +883,7 @@ public class ViewerActivity extends Activity {
         LinearLayout fam = homeCard(page);
         fam.addView(text("Conexões e Família", 17, INK, true));
         LinearLayout famRow = new LinearLayout(this);
-        famRow.setOrientation(w >= 360
+        famRow.setOrientation(w >= 600
                 ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
         LinearLayout invite = homeAcaoFamilia(
                 R.drawable.ic_person_add, "Aceitar convite",
@@ -911,13 +911,13 @@ public class ViewerActivity extends Activity {
                 escolherPastaFamilia();
             }
         });
-        if (w >= 360) {
+        if (w >= 600) {
             LinearLayout.LayoutParams a = new LinearLayout.LayoutParams(
-                    0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
             a.topMargin = dp(14); a.rightMargin = dp(6);
             famRow.addView(invite, a);
             LinearLayout.LayoutParams b = new LinearLayout.LayoutParams(
-                    0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
             b.topMargin = dp(14); b.leftMargin = dp(6);
             famRow.addView(familia, b);
         } else {
@@ -992,16 +992,24 @@ public class ViewerActivity extends Activity {
                                          String subtitulo) {
         LinearLayout box = row();
         box.setBackground(round(SOFT_PEACH, 20));
-        box.setPadding(dp(16), dp(16), dp(16), dp(16));
+        box.setPadding(dp(14), dp(14), dp(14), dp(14));
+        box.setMinimumHeight(dp(76));
         box.setClickable(true);
         box.setFocusable(true);
         box.setContentDescription(titulo);
         box.addView(homeIcon(iconRes, 26));
         LinearLayout col = pagina();
         col.setPadding(dp(12), 0, 0, 0);
-        col.addView(text(titulo, 16, INK, true));
-        if (subtitulo != null)
-            col.addView(text(subtitulo, 13, MUTED, false));
+        TextView tit = text(titulo, 16, INK, true);
+        tit.setMaxLines(2);
+        tit.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        col.addView(tit);
+        if (subtitulo != null) {
+            TextView sub = text(subtitulo, 13, MUTED, false);
+            sub.setMaxLines(2);
+            sub.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            col.addView(sub);
+        }
         box.addView(col, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         return box;
@@ -1045,6 +1053,40 @@ public class ViewerActivity extends Activity {
         }
     }
 
+    // Nome amigavel da pasta escolhida: DISPLAY_NAME real
+    // do provedor; nunca ID cru/encodado na tela.
+    private String nomePastaAmigavel() {
+        try {
+            android.net.Uri tree = ViewerSaf.pastaSalva(this);
+            if (tree == null) return "NV-CAT";
+            String docId = android.provider.DocumentsContract
+                    .getTreeDocumentId(tree);
+            android.net.Uri doc = android.provider.DocumentsContract
+                    .buildDocumentUriUsingTree(tree, docId);
+            android.database.Cursor c = getContentResolver().query(
+                    doc, new String[]{android.provider
+                    .DocumentsContract.Document.COLUMN_DISPLAY_NAME},
+                    null, null, null);
+            if (c != null) {
+                try {
+                    if (c.moveToFirst() && !c.isNull(0)) {
+                        String n = c.getString(0);
+                        if (n != null) {
+                            n = n.trim();
+                            boolean cru = n.isEmpty()
+                                    || n.length() > 32
+                                    || n.contains("=")
+                                    || n.contains(";")
+                                    || n.contains("%");
+                            if (!cru) return n;
+                        }
+                    }
+                } finally { c.close(); }
+            }
+        } catch (Exception ignored) {}
+        return "NV-CAT";
+    }
+
     // Estado da pasta da familia: escolhida = verde com
     // check e nome da pasta, nao como se faltasse escolher.
     private void pintarPasta() {
@@ -1055,19 +1097,7 @@ public class ViewerActivity extends Activity {
         boolean acessivel = !escolhida
                 && ViewerDrive.conviteDetectado(this);
         boolean ok = escolhida || acessivel;
-        String nome = "Pasta compartilhada";
-        if (escolhida) {
-            try {
-                String docId = android.provider.DocumentsContract
-                        .getTreeDocumentId(
-                                ViewerSaf.pastaSalva(this));
-                String dec = android.net.Uri.decode(docId);
-                int barra = dec.lastIndexOf('/');
-                if (barra >= 0 && barra < dec.length() - 1)
-                    nome = dec.substring(barra + 1);
-                else if (!dec.isEmpty()) nome = dec;
-            } catch (Exception ignored) {}
-        }
+        String nome = nomePastaAmigavel();
         if (homeFamiliaBox != null) {
             homeFamiliaBox.setBackground(round(ok
                     ? Color.rgb(200, 230, 205) : SOFT_PEACH, 20));
