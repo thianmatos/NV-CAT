@@ -2144,10 +2144,18 @@ public class ViewerActivity extends Activity {
                         }
                     });
                 } catch (final Exception e) {
+                    DiagLog.log("Viewer reproduzir falhou canal="
+                            + seg.canal + " inicio=" + seg.inicioMs
+                            + " fileId=" + !seg.fileId.isEmpty()
+                            + " erro=" + e.getMessage());
                     ui.post(new Runnable() {
                         @Override public void run() {
-                            status.setText("Erro ao baixar segmento: "
+                            if (seq != carregandoSeq) return;
+                            status.setText("Não consegui tocar "
+                                    + "este segmento: "
                                     + e.getMessage());
+                            toast("Não consegui tocar este "
+                                    + "segmento. Veja o status.");
                         }
                     });
                 }

@@ -96,7 +96,7 @@ public class ViewerDrive {
                 .remove("access_token").remove("refresh_token")
                 .remove("access_expires_at").remove("email")
                 .remove("pkce_verifier").remove("oauth_state")
-                .apply();
+                .remove("email_sem_escopo").apply();
     }
 
     // Le o e-mail da conta (userinfo). Bloqueante: fora da UI.
@@ -105,6 +105,10 @@ public class ViewerDrive {
     public static String buscarEmail(Context ctx) {
         String atual = accountEmail(ctx);
         if (!atual.isEmpty() || !loggedIn(ctx)) return atual;
+        // Login antigo sem escopo openid/email: userinfo da
+        // 401 sempre; nao repetir a cada abertura (log 15/12).
+        if (prefs(ctx).getBoolean("email_sem_escopo", false))
+            return "";
         try {
             String token = accessToken(ctx);
             if (token == null || token.isEmpty()) return "";
@@ -113,6 +117,10 @@ public class ViewerDrive {
                     token);
             String email = me == null ? ""
                     : me.optString("email", "");
+            if (me == null)
+                prefs(ctx).edit()
+                        .putBoolean("email_sem_escopo", true)
+                        .apply();
             if (!email.isEmpty())
                 prefs(ctx).edit().putString("email", email).apply();
             return email;
@@ -203,7 +211,8 @@ public class ViewerDrive {
                     + tok.optLong("expires_in", 3600) * 1000L);
             String refresh = tok.optString("refresh_token", "");
             if (!refresh.isEmpty()) e.putString("refresh_token", refresh);
-            e.remove("pkce_verifier").remove("oauth_state").apply();
+            e.remove("pkce_verifier").remove("oauth_state")
+                    .remove("email_sem_escopo").apply();
             if (loggedIn(ctx)) buscarEmail(ctx);
             return loggedIn(ctx);
         } catch (Exception e) {
@@ -213,10 +222,18 @@ public class ViewerDrive {
     }
 
     private static String accessToken(Context ctx) throws Exception {
+        return accessToken(ctx, false);
+    }
+
+    // forcar=true ignora a validade guardada e renova com o
+    // refresh_token (resposta 401 da API: token revogado/
+    // expirado antes da hora). Sem refresh, devolve o atual.
+    private static String accessToken(Context ctx, boolean forcar)
+            throws Exception {
         SharedPreferences p = prefs(ctx);
         String token = p.getString("access_token", "");
         long exp = p.getLong("access_expires_at", 0);
-        if (!token.isEmpty()
+        if (!forcar && !token.isEmpty()
                 && System.currentTimeMillis() < exp - 60000) return token;
         String refresh = p.getString("refresh_token", "");
         if (refresh.isEmpty()) return token;
@@ -292,8 +309,17 @@ public class ViewerDrive {
         HttpURLConnection c = open(API + "/files/" + enc(fileId)
                 + "?alt=media", token);
         int code = c.getResponseCode();
-        if (code < 200 || code >= 300) return null;
-        return readAll(c.getInputStream());
+        if (code < 200 || code >= 300) {
+            DiagLog.log("Viewer downloadText HTTP " + code);
+            return null;
+        }
+        String txt = readAll(c.getInputStream());
+        if (txt.trim().isEmpty()) {
+            DiagLog.log("Viewer downloadText vazio (arquivo "
+                    + "sendo reescrito?)");
+            return null;
+        }
+        return txt;
     }
 
     // Pasta NV-CAT (criada pelo app gravador; escopo drive.file do
@@ -541,8 +567,31 @@ public class ViewerDrive {
         HttpURLConnection c = open(API + "/files/" + enc(seg.fileId)
                 + "?alt=media", token);
         int code = c.getResponseCode();
-        if (code < 200 || code >= 300)
-            throw new Exception("baixar segmento HTTP " + code);
+        if (code == 401) {
+            // Token velho/revogado: renova e tenta uma vez.
+            DiagLog.log("Viewer baixar segmento 401, "
+                    + "renovando token e tentando de novo");
+            c.disconnect();
+            token = accessToken(ctx, true);
+            c = open(API + "/files/" + enc(seg.fileId)
+                    + "?alt=media", token);
+            code = c.getResponseCode();
+        }
+        DiagLog.log("Viewer baixar segmento fileId HTTP " + code
+                + " canal=" + seg.canal + " inicio=" + seg.inicioMs);
+        if (code < 200 || code >= 300) {
+            String dica = code == 401 || code == 403
+                    ? "sessao Google expirada/sem permissao: "
+                            + "toque em Google conectado e "
+                            + "entre de novo"
+                    : code == 404
+                    ? "segmento ainda nao visivel para esta "
+                            + "conta no Drive (provedor atrasado); "
+                            + "abra o app Drive ou tente em "
+                            + "alguns minutos"
+                    : "Drive respondeu HTTP " + code;
+            throw new Exception(dica);
+        }
         File tmp = new File(dir, nome + ".part");
         InputStream in = c.getInputStream();
         OutputStream os = new FileOutputStream(tmp);
