@@ -328,6 +328,7 @@ public class SegmentPlayer {
                 long syncLastQueuedMs = -1;
                 int lateStreak = 0;
                 long epochStartMs = 0;
+                long lastWrittenPtsUs = -1;
                 float audioRate = 1f;
                 int earlyStreak = 0;
                 try {
@@ -382,6 +383,7 @@ public class SegmentPlayer {
                                             <= Math.abs(audioEntryAt(idx).sm.ptsUs - target))
                                 idx++;
                             epochBasePtsUs = -1;
+                            lastWrittenPtsUs = -1;
                             epochFramesWritten = 0;
                             epochValid = true;
                             epochLatencyUsedUs = latencyEstUs;
@@ -431,6 +433,7 @@ public class SegmentPlayer {
                                             <= Math.abs(audioEntryAt(idx).sm.ptsUs - target))
                                 idx++;
                             epochBasePtsUs = -1;
+                            lastWrittenPtsUs = -1;
                             epochFramesWritten = 0;
                             epochValid = true;
                             epochLatencyUsedUs = latencyEstUs;
@@ -443,6 +446,14 @@ public class SegmentPlayer {
                             } catch (Exception ignored) {}
                         }
                         boolean fed = false;
+                        // Quadro cujo PTS ja passou >400ms: descarta
+                        // em vez de perseguir backlog (segmentos
+                        // antigos com amostras AAC a mais que a
+                        // duracao: fila crescia e pipocava).
+                        while (idx < audioChainSize()
+                                && audioEntryAt(idx).sm.ptsUs < pos - 400000) {
+                            idx++; audioDiscardEvents++;
+                        }
                         if (idx < audioChainSize()
                                 && audioEntryAt(idx).sm.ptsUs <= pos + leadUs) {
                             AudioEntry ae = audioEntryAt(idx);
@@ -495,6 +506,30 @@ public class SegmentPlayer {
                                                         ? lastFedPtsUs : pos);
                                         epochFramesWritten = 0;
                                     }
+                                    // Buraco de PTS no arquivo (duracao
+                                    // longa no trun) vira silencio de
+                                    // verdade: sem isso o PCM tocava
+                                    // colado e tudo depois adiantava.
+                                    if (lastWrittenPtsUs >= 0) {
+                                        long gapUs = info.presentationTimeUs
+                                                - lastWrittenPtsUs
+                                                - 1024000000L / rate;
+                                        if (gapUs > 32000 && gapUs <= 2000000) {
+                                            int silBytes = (int) (gapUs * rate
+                                                    / 1000000L) * 2 * channels;
+                                            byte[] sil = new byte[Math.min(silBytes, 65536)];
+                                            int left = silBytes;
+                                            while (left > 0) {
+                                                int w = track.write(sil, 0,
+                                                        Math.min(left, sil.length),
+                                                        AudioTrack.WRITE_BLOCKING);
+                                                if (w <= 0) break;
+                                                left -= w;
+                                                epochFramesWritten += w / (2 * channels);
+                                            }
+                                        }
+                                    }
+                                    lastWrittenPtsUs = info.presentationTimeUs;
                                     int written = 0;
                                     while (written < pcm.length) {
                                         int w = track.write(pcm, written,

@@ -40,6 +40,15 @@ public class AudioPipe {
     private boolean encoderFailed = false;
     private boolean decoderFailed = false;
     private long pcmSamplesFed = 0;
+    // Acumulador PCM: encoder AAC so recebe quadros exatos de
+    // 1024 amostras. Campo 15/12: segmento 63s tinha 1174
+    // amostras AAC (esperado 984) = encoder emitindo quadro por
+    // pedaco de pacote RTP, nao por 1024 amostras; cada quadro
+    // decodifica 64ms mas o PTS avancava ~53ms, fila do player
+    // crescia e o sync pipocava. Acumular resolve na origem.
+    private byte[] pcmAcc = null;
+    private int pcmAccLen = 0;
+    private boolean firstPacketLogged = false;
     private long firstPcmNano = 0;
     private long nextPcmNano = 0; // legado
     private long lastRtpTs = -1;
@@ -123,6 +132,9 @@ public class AudioPipe {
                     pcm[i * 2] = (byte) (v & 0xFF);
                     pcm[i * 2 + 1] = (byte) ((v >> 8) & 0xFF);
                 }
+                if (!firstPacketLogged) { firstPacketLogged = true;
+                    DiagLog.log("Audio: 1o pacote PCMA payload=" + len
+                            + " amostras rate=" + sampleRate + "Hz."); }
                 if (!muted) playPcm(pcm);
                 long agora = System.nanoTime();
                 // TCP interleaved nao perde pacote: gap de chegada
@@ -329,18 +341,30 @@ public class AudioPipe {
                 DiagLog.log("Audio: codificador AAC " + sampleRate
                         + "Hz x" + channels + " para gravacao.");
             }
+            // Acumula ate 1024 amostras/canal e so entao alimenta
+            // o encoder: quadro AAC = 1024 amostras sempre, PTS
+            // por contagem exata.
+            int frameBytes = 1024 * channels * 2;
+            if (pcmAcc == null) pcmAcc = new byte[frameBytes];
             int off = 0;
             while (off < pcm.length) {
-                int idx = encoder.dequeueInputBuffer(10000);
-                if (idx < 0) { drainEncoder(); continue; }
-                ByteBuffer buf = encoder.getInputBuffer(idx);
-                buf.clear();
-                int n = Math.min(pcm.length - off, buf.remaining());
-                buf.put(pcm, off, n);
-                long ptsUs = pcmSamplesFed * 1000000L / sampleRate;
-                pcmSamplesFed += n / 2 / channels;
-                encoder.queueInputBuffer(idx, 0, n, ptsUs, 0);
+                int n = Math.min(frameBytes - pcmAccLen,
+                        pcm.length - off);
+                System.arraycopy(pcm, off, pcmAcc, pcmAccLen, n);
+                pcmAccLen += n;
                 off += n;
+                if (pcmAccLen < frameBytes) break;
+                int idx = encoder.dequeueInputBuffer(10000);
+                if (idx < 0) { drainEncoder(); idx = encoder.dequeueInputBuffer(10000); }
+                if (idx >= 0) {
+                    ByteBuffer buf = encoder.getInputBuffer(idx);
+                    buf.clear();
+                    buf.put(pcmAcc, 0, frameBytes);
+                    long ptsUs = pcmSamplesFed * 1000000L / sampleRate;
+                    pcmSamplesFed += 1024;
+                    encoder.queueInputBuffer(idx, 0, frameBytes, ptsUs, 0);
+                }
+                pcmAccLen = 0;
                 drainEncoder();
             }
             drainEncoder();
