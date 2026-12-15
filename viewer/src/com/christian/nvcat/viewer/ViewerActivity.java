@@ -2458,7 +2458,7 @@ public class ViewerActivity extends Activity {
             @Override public void onCompletion() {
                 // Avanco automatico para o proximo segmento
                 // (o mesmo que o preload pre-carregou).
-                ViewerDrive.Segmento prox = proximoSegmento(seg);
+                ViewerDrive.Segmento prox = proximoSegmento(atual != null ? atual : seg);
                 if (prox != null) reproduzir(prox, 0);
                 else {
                     tocando = false;
@@ -2472,6 +2472,39 @@ public class ViewerActivity extends Activity {
                 : new SegmentPlayer(this, seg.arquivoLocal,
                         seg.uriLocal, surface, listener);
         player.setSpeed(velocidade);
+        // Emenda gapless: proximo segmento entra no mesmo
+        // decoder; sem arquivo pronto, fallback EOS antigo.
+        player.setNextProvider(new SegmentPlayer.NextProvider() {
+            @Override public SegmentPlayer.Next nextAfter(File cur) {
+                ViewerDrive.Segmento prox = atual == null ? null
+                        : proximoSegmento(atual);
+                if (prox == null) return null;
+                File arq = null;
+                synchronized (arquivoLock) {
+                    if (mesmoSegmento(preloadAlvo, prox))
+                        arq = preloadArquivo;
+                }
+                if (!ViewerDrive.arquivoValido(prox, arq)) {
+                    try { arq = obterArquivo(prox, false); }
+                    catch (Exception e) { return null; }
+                }
+                if (!ViewerDrive.arquivoValido(prox, arq))
+                    return null;
+                prox.arquivoLocal = arq;
+                return new SegmentPlayer.Next(arq, null,
+                        prox.inicioMs, prox);
+            }
+            @Override public void onSpliced(SegmentPlayer.Next nx) {
+                atual = (ViewerDrive.Segmento) nx.tag;
+                playheadMs = atual.inicioMs;
+                status.setText("Canal " + atual.canal + " \u00b7 "
+                        + new SimpleDateFormat("dd/MM HH:mm",
+                                Locale.US).format(
+                                        new Date(atual.inicioMs)));
+                acompanharPlayhead(atual);
+                talvezPrecarregar(atual);
+            }
+        }, seg.inicioMs);
         if (offsetMs > 0) player.seekToMs(offsetMs);
         player.start();
         if (pausarAoIniciar) {

@@ -37,9 +37,40 @@ public class SegmentPlayer {
         void onCompletion();
     }
 
-    private final File file;
+    private volatile File file;
     private final Context ctx;
-    private final Uri uri;
+    private volatile Uri uri;
+    // Emenda gapless: o host entrega o proximo segmento e o
+    // player continua no MESMO decoder/AudioTrack, sem EOS,
+    // sem overlay, sem reabrir. Sem provider (galeria) ou se
+    // qualquer etapa falhar, o caminho antigo (EOS ->
+    // onCompletion -> host recria o player) continua intacto.
+    public static class Next {
+        public File file; public Uri uri;
+        public long startWallMs; public Object tag;
+        public Next(File f, Uri u, long startWallMs, Object tag) {
+            file = f; uri = u; this.startWallMs = startWallMs;
+            this.tag = tag;
+        }
+    }
+    public interface NextProvider {
+        // Chamado em thread de prefetch (pode bloquear/baixar).
+        Next nextAfter(File current);
+        // Chamado na UI quando a emenda aconteceu.
+        void onSpliced(Next next);
+    }
+    private volatile NextProvider nextProvider;
+    private volatile long curStartWallMs = 0;
+    private volatile long ptsOffsetUs = 0;
+    public void setNextProvider(NextProvider p, long startWallMs) {
+        nextProvider = p; curStartWallMs = startWallMs;
+    }
+    private static class PreparedNext {
+        Next next; byte[] data; Fmp4.Info info;
+    }
+    private volatile PreparedNext preparedNext;
+    private volatile boolean prefetching = false;
+    private volatile boolean prefetchDone = false;
     private final Surface surface;
     private final Listener listener;
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -153,7 +184,7 @@ public class SegmentPlayer {
         synchronized (clockLock) { clockBasePtsUs = -1; }
     }
     public long durationMs() { return durationUs / 1000; }
-    public long positionMs() { return positionUs / 1000; }
+    public long positionMs() { return Math.max(0, positionUs - ptsOffsetUs) / 1000; }
     public void seekToMs(long ms) { seekToUs = Math.max(0, ms * 1000); }
     public void setFollowGrow(boolean follow) { followGrow = follow; }
     public void setLegacyCamera(boolean legacy) { legacyManual = legacy; }
@@ -179,11 +210,73 @@ public class SegmentPlayer {
     // posicao do video (positionUs). Pausa/velocidade != 1 silenciam;
     // busca reposiciona. Falha de audio nunca derruba o video.
     private Thread audioThread;
+    // Cadeia de audio da emenda: amostras ja deslocadas pelo
+    // ptsOffset do segmento, cada uma com seu byte[] de origem.
+    private static class AudioEntry {
+        Fmp4.Sample sm; byte[] data;
+        AudioEntry(Fmp4.Sample s, byte[] d) { sm = s; data = d; }
+    }
+    private final java.util.List<AudioEntry> audioChain =
+            new java.util.ArrayList<AudioEntry>();
+    private int audioChainBase = 0; // entradas ja podadas
+    private int audioChainSize() {
+        synchronized (audioChain) {
+            return audioChainBase + audioChain.size();
+        }
+    }
+    private AudioEntry audioEntryAt(int i) {
+        synchronized (audioChain) {
+            int j = i - audioChainBase;
+            return j >= 0 && j < audioChain.size()
+                    ? audioChain.get(j) : null;
+        }
+    }
+    private void appendAudio(Fmp4.Info info, byte[] data, long offsetUs) {
+        if (info.audioSamples == null || info.audioSamples.isEmpty())
+            return;
+        if (audioThread == null) {
+            java.util.List<Fmp4.Sample> shifted =
+                    new java.util.ArrayList<Fmp4.Sample>();
+            for (Fmp4.Sample sm : info.audioSamples) {
+                Fmp4.Sample c = new Fmp4.Sample();
+                c.offset = sm.offset; c.size = sm.size;
+                c.ptsUs = sm.ptsUs + offsetUs; c.key = sm.key;
+                shifted.add(c);
+            }
+            startAudio(shifted, data, info.audioRate,
+                    info.audioChannels, info.audioAsc);
+            return;
+        }
+        synchronized (audioChain) {
+            // Poda segmentos anteriores: sem isso a cadeia
+            // segurava o byte[] de todo segmento emendado
+            // (busca so volta dentro do segmento atual).
+            int podadas = 0;
+            while (podadas < audioChain.size()
+                    && audioChain.get(podadas).sm.ptsUs < offsetUs)
+                podadas++;
+            if (podadas > 0) {
+                audioChain.subList(0, podadas).clear();
+                audioChainBase += podadas;
+            }
+            for (Fmp4.Sample sm : info.audioSamples) {
+                Fmp4.Sample c = new Fmp4.Sample();
+                c.offset = sm.offset; c.size = sm.size;
+                c.ptsUs = sm.ptsUs + offsetUs; c.key = sm.key;
+                audioChain.add(new AudioEntry(c, data));
+            }
+        }
+    }
     private void startAudio(final java.util.List<Fmp4.Sample> samples,
                             final byte[] data, final int rate,
                             final int channels, final byte[] asc) {
         if (samples == null || samples.isEmpty() || rate <= 0) return;
         if (audioThread != null) return;
+        synchronized (audioChain) {
+            audioChain.clear(); audioChainBase = 0;
+            for (Fmp4.Sample sm : samples)
+                audioChain.add(new AudioEntry(sm, data));
+        }
         audioThread = new Thread(new Runnable() {
             @Override public void run() {
                 try { Process.setThreadPriority(
@@ -199,7 +292,7 @@ public class SegmentPlayer {
                 int audioDiscardEvents = 0;
                 int audioWriteErrors = 0;
                 int audioMutes = 0;
-                boolean audioMuted = false;
+                boolean audioMuted = true; // partida sincronizada abaixo
                 // Sincronia A/V: latencia estimada escrita->audivel
                 // (mixer+hardware), medida via AudioTrack
                 // .getTimestamp e usada (a) para pular o audio
@@ -210,7 +303,7 @@ public class SegmentPlayer {
                 // anti-underrun). Comeca em 100ms (tipico) e
                 // converge pela medicao; sem medicao valida fica
                 // no ultimo valor (fallback seguro, sem correcao).
-                long latencyEstUs = 100000;
+                long latencyEstUs = 320000; // partida: latencia real observada ~200-450ms
                 // Epoca = trecho continuo escrito apos um flush.
                 // Mapeia frame do AudioTrack -> PTS para medir o
                 // offset: epochHeadBase e o playbackHead na
@@ -234,10 +327,12 @@ public class SegmentPlayer {
                 long syncLastOffsetUs = 0;
                 long syncLastQueuedMs = -1;
                 int lateStreak = 0;
+                long epochStartMs = 0;
+                float audioRate = 1f;
                 int earlyStreak = 0;
                 try {
                     DiagLog.log("Playback audio: AAC " + rate + "Hz x"
-                            + channels + " amostras=" + samples.size());
+                            + channels + " amostras=" + audioChainSize());
                     MediaFormat fmt = MediaFormat.createAudioFormat(
                             MediaFormat.MIMETYPE_AUDIO_AAC, rate, channels);
                     if (asc != null)
@@ -270,26 +365,28 @@ public class SegmentPlayer {
                     long lastPos = -1;
                     while (!stopFlag) {
                         long pos = clockPositionUs();
-                        long leadUs = Math.max(40000, Math.min(300000,
+                        long leadUs = Math.max(40000, Math.min(460000,
                                 latencyEstUs + 40000));
                         // Busca detectada: posicao saltou para tras ou
                         // muito alem da amostra atual.
                         if (lastPos >= 0 && (pos < lastPos - 500000 || pos > lastPos + 500000
-                                || (idx < samples.size()
-                                        && samples.get(idx).ptsUs > pos + 3000000))) {
+                                || (idx < audioChainSize()
+                                        && audioEntryAt(idx).sm.ptsUs > pos + 3000000))) {
                             // Amostra mais perto de pos+latencia:
                             // ela so fica audivel ~latencia depois
                             // de escrita, ou seja, em sincronia.
                             long target = pos + latencyEstUs;
                             idx = 0;
-                            while (idx + 1 < samples.size()
-                                    && Math.abs(samples.get(idx + 1).ptsUs - target)
-                                            <= Math.abs(samples.get(idx).ptsUs - target))
+                            while (idx + 1 < audioChainSize()
+                                    && Math.abs(audioEntryAt(idx + 1).sm.ptsUs - target)
+                                            <= Math.abs(audioEntryAt(idx).sm.ptsUs - target))
                                 idx++;
                             epochBasePtsUs = -1;
                             epochFramesWritten = 0;
                             epochValid = true;
                             epochLatencyUsedUs = latencyEstUs;
+                            epochStartMs = System.currentTimeMillis();
+                            audioRate = 1f;
                             lateStreak = 0;
                             earlyStreak = 0;
                             try { dec.flush(); } catch (Exception ignored) {}
@@ -329,14 +426,15 @@ public class SegmentPlayer {
                             audioMuted = false;
                             long target = pos + latencyEstUs;
                             idx = 0;
-                            while (idx + 1 < samples.size()
-                                    && Math.abs(samples.get(idx + 1).ptsUs - target)
-                                            <= Math.abs(samples.get(idx).ptsUs - target))
+                            while (idx + 1 < audioChainSize()
+                                    && Math.abs(audioEntryAt(idx + 1).sm.ptsUs - target)
+                                            <= Math.abs(audioEntryAt(idx).sm.ptsUs - target))
                                 idx++;
                             epochBasePtsUs = -1;
                             epochFramesWritten = 0;
                             epochValid = true;
                             epochLatencyUsedUs = latencyEstUs;
+                            epochStartMs = System.currentTimeMillis();
                             lateStreak = 0;
                             earlyStreak = 0;
                             try { dec.flush(); } catch (Exception ignored) {}
@@ -345,14 +443,15 @@ public class SegmentPlayer {
                             } catch (Exception ignored) {}
                         }
                         boolean fed = false;
-                        if (idx < samples.size()
-                                && samples.get(idx).ptsUs <= pos + leadUs) {
-                            Fmp4.Sample sm = samples.get(idx);
+                        if (idx < audioChainSize()
+                                && audioEntryAt(idx).sm.ptsUs <= pos + leadUs) {
+                            AudioEntry ae = audioEntryAt(idx);
+                            Fmp4.Sample sm = ae.sm;
                             int inIdx = dec.dequeueInputBuffer(5000);
                             if (inIdx >= 0) {
                                 ByteBuffer buf = dec.getInputBuffer(inIdx);
                                 buf.clear();
-                                buf.put(data, sm.offset,
+                                buf.put(ae.data, sm.offset,
                                         Math.min(sm.size, buf.remaining()));
                                 dec.queueInputBuffer(inIdx, 0,
                                         Math.min(sm.size, buf.capacity()),
@@ -501,7 +600,7 @@ public class SegmentPlayer {
                                 // offset residual; aproxima metade
                                 // do caminho por medicao (sem
                                 // realimentar o proprio ajuste).
-                                long candidate = Math.max(0, Math.min(260000,
+                                long candidate = Math.max(0, Math.min(520000,
                                         epochLatencyUsedUs + offsetUs));
                                 latencyEstUs += (candidate - latencyEstUs) / 2;
                                 if (syncMeasures % 5 == 1
@@ -520,74 +619,43 @@ public class SegmentPlayer {
                                             + "ms fila=" + syncLastQueuedMs
                                             + "ms lead=" + (leadUs / 1000)
                                             + "ms");
-                                // Correcao so com offset grande e
-                                // sustentado (2 medicoes): aumentar
-                                // o lead nao acelera o que ja esta
-                                // na fila -- audio atrasado exige
-                                // flush+pular para pos+latencia;
-                                // adiantado, pausar a track pelo
-                                // adianto (fila preservada).
-                                if (offsetUs > 150000) {
+                                // Pipoco vinha do flush repetido:
+                                // offset inicial (partida/dejitter)
+                                // so ensina a latencia, sem corrigir
+                                // nos primeiros 6s da epoca. Depois,
+                                // limiar maior (300ms, 3 medicoes) e
+                                // correcao suave por velocidade da
+                                // track (sem flush audivel).
+                                boolean grace = epochStartMs > 0
+                                        && nowMs - epochStartMs < 6000;
+                                if (grace || Math.abs(offsetUs) <= 300000) {
+                                    lateStreak = 0;
+                                    earlyStreak = 0;
+                                } else if (offsetUs > 300000) {
                                     lateStreak++;
                                     earlyStreak = 0;
-                                } else if (offsetUs < -150000) {
+                                } else {
                                     earlyStreak++;
                                     lateStreak = 0;
-                                } else {
-                                    lateStreak = 0;
-                                    earlyStreak = 0;
                                 }
-                                if (lateStreak >= 2) {
-                                    lateStreak = 0;
-                                    syncCorrections++;
-                                    long target = clockPositionUs()
-                                            + latencyEstUs;
-                                    idx = 0;
-                                    while (idx + 1 < samples.size()
-                                            && Math.abs(samples.get(idx + 1).ptsUs - target)
-                                                    <= Math.abs(samples.get(idx).ptsUs - target))
-                                        idx++;
-                                    epochBasePtsUs = -1;
-                                    epochFramesWritten = 0;
-                                    epochValid = true;
-                                    epochLatencyUsedUs = latencyEstUs;
-                                    try { dec.flush(); }
-                                    catch (Exception ignored) {}
+                                float wantRate = 1f;
+                                if (lateStreak >= 3) wantRate = 1.04f;
+                                else if (earlyStreak >= 3) wantRate = 0.96f;
+                                else if (audioRate != 1f
+                                        && Math.abs(offsetUs) > 120000)
+                                    wantRate = audioRate;
+                                if (wantRate != audioRate) {
+                                    audioRate = wantRate;
+                                    if (wantRate != 1f) syncCorrections++;
                                     try {
-                                        track.pause(); track.flush();
-                                        track.play();
+                                        track.setPlaybackParams(track
+                                                .getPlaybackParams()
+                                                .setSpeed(wantRate));
                                     } catch (Exception ignored) {}
                                     DiagLog.log("Playback audio sync "
-                                            + "correcao (atrasado "
-                                            + (offsetUs / 1000)
-                                            + "ms): flush e pulo para "
-                                            + (target / 1000) + "ms");
-                                } else if (earlyStreak >= 2) {
-                                    earlyStreak = 0;
-                                    syncCorrections++;
-                                    long delayMs = Math.min(400,
-                                            -offsetUs / 1000);
-                                    // A pausa artificial nao e
-                                    // latencia de hardware: desconta
-                                    // da epoca para a estimativa da
-                                    // proxima nao herdar o atraso.
-                                    epochLatencyUsedUs -= delayMs * 1000;
-                                    try { track.pause(); }
-                                    catch (Exception ignored) {}
-                                    sleepQuiet(delayMs);
-                                    if (!paused && speed == 1f
-                                            && seekToUs < 0 && clockValid()) {
-                                        try { track.play(); }
-                                        catch (Exception ignored) {}
-                                    } else {
-                                        audioMuted = true;
-                                        audioMutes++;
-                                    }
-                                    DiagLog.log("Playback audio sync "
-                                            + "correcao (adiantado "
-                                            + (-offsetUs / 1000)
-                                            + "ms): track pausada "
-                                            + delayMs + "ms");
+                                            + "correcao suave velocidade="
+                                            + wantRate + " offset="
+                                            + (offsetUs / 1000) + "ms");
                                 }
                             } else {
                                 syncInvalid++;
@@ -603,8 +671,8 @@ public class SegmentPlayer {
                             }
                         }
                         if (!fed && !drained) sleepQuiet(15);
-                        if (idx >= samples.size() && !playing
-                                && pos > samples.get(samples.size() - 1).ptsUs)
+                        if (idx >= audioChainSize() && !playing
+                                && pos > audioEntryAt(audioChainSize() - 1).sm.ptsUs)
                             break;
                     }
                 } catch (Exception e) {
@@ -1085,6 +1153,23 @@ public class SegmentPlayer {
         });
     }
 
+    private byte[] readNextBytes(Next nx) throws Exception {
+        if (nx.file != null && nx.file.canRead())
+            return Fmp4.readAll(nx.file);
+        if (nx.uri != null && ctx != null) {
+            InputStream in = ctx.getContentResolver()
+                    .openInputStream(nx.uri);
+            if (in == null) return null;
+            try {
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                byte[] buf = new byte[65536]; int n;
+                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                return out.toByteArray();
+            } finally { in.close(); }
+        }
+        return null;
+    }
+
     private void runFmp4(byte[] dataIn, Fmp4.Info infoIn) {
         byte[] data = dataIn;
         Fmp4.Info info = infoIn;
@@ -1099,7 +1184,7 @@ public class SegmentPlayer {
         MediaCodec codec = null;
         final Pacing pacing = new Pacing();
         try {
-            dejitterSamples(info);
+            dejitterSamples(info, file.getName());
             durationUs = info.durationUs;
             final int w = info.width, h = info.height;
             DiagLog.log("Playback " + file.getName() + ": " + info.detail());
@@ -1235,9 +1320,9 @@ public class SegmentPlayer {
                             index = info.samples.size() - 1;
                         long prerollSpanUs = preroll.isEmpty() ? 0
                                 : target - preroll.get(0).ptsUs;
-                        renderFromUs = target;
+                        renderFromUs = target + ptsOffsetUs;
                         if (!legacy && noIdr && prerollSpanUs < PREROLL_US)
-                            renderFromUs = target
+                            renderFromUs = target + ptsOffsetUs
                                     + (PREROLL_US - prerollSpanUs);
                         if (legacy) {
                             // Meta: ~20s de quadros DECODIFICADOS
@@ -1306,7 +1391,7 @@ public class SegmentPlayer {
                                 preroll.add(new PreFrame(f, sm.ptsUs));
                         }
                         index = targetIdx;
-                        renderFromUs = target;
+                        renderFromUs = target + ptsOffsetUs;
                         silentFed = 0;
                         silentDecoded = 0;
                         preparing = true;
@@ -1325,7 +1410,7 @@ public class SegmentPlayer {
                     codec.flush();
                     inputDone = false;
                     pacing.reset();
-                    positionUs = Math.max(0, target);
+                    positionUs = Math.max(0, target) + ptsOffsetUs;
                     lastOutputMs = System.currentTimeMillis();
                 }
                 if (preparing && System.currentTimeMillis()
@@ -1403,6 +1488,54 @@ public class SegmentPlayer {
                         }
                     }
                 }
+                // Emenda gapless: faltando ~15s, pre-carrega e
+                // parseia o proximo em thread separada (o host
+                // pode baixar aqui); a virada so troca data/info
+                // e segue alimentando o mesmo codec.
+                if (nextProvider != null && !followGrow && !inputDone
+                        && !prefetchDone && !prefetching
+                        && index >= info.samples.size() - 225) {
+                    prefetching = true;
+                    final Fmp4.Info curInfo = info;
+                    final File curFile = file;
+                    Thread pf = new Thread(new Runnable() {
+                        @Override public void run() {
+                            try {
+                                Next nx = nextProvider.nextAfter(curFile);
+                                if (nx == null || nx.file == null) return;
+                                byte[] d = readNextBytes(nx);
+                                if (d == null) return;
+                                Fmp4.Info ni = Fmp4.parse(d);
+                                if (!ni.playable()) return;
+                                Fmp4.fixBrokenTiming(ni);
+                                dejitterSamples(ni, nx.file.getName());
+                                if (!ni.hevc) normalizeIndexTiming(ni);
+                                if (ni.hevc != curInfo.hevc
+                                        || ni.width != curInfo.width
+                                        || ni.height != curInfo.height) {
+                                    DiagLog.log("Playback emenda recusada: "
+                                            + "formato difere ("
+                                            + ni.width + "x" + ni.height
+                                            + " hevc=" + ni.hevc + ")");
+                                    return;
+                                }
+                                PreparedNext pn = new PreparedNext();
+                                pn.next = nx; pn.data = d; pn.info = ni;
+                                preparedNext = pn;
+                                DiagLog.log("Playback emenda pronta: "
+                                        + nx.file.getName());
+                            } catch (Exception e) {
+                                DiagLog.log("Playback emenda prefetch "
+                                        + "falhou (fallback EOS): " + e);
+                            } finally {
+                                prefetching = false;
+                                prefetchDone = true;
+                            }
+                        }
+                    }, "nvcat-splice-prefetch");
+                    pf.setPriority(Thread.MIN_PRIORITY + 1);
+                    pf.start();
+                }
                 // Feed-ahead igual ao caminho extractor (ver la):
                 // decoder trabalha durante o sleep de ritmo.
                 for (int fed = 0; fed < 4 && !inputDone
@@ -1415,6 +1548,72 @@ public class SegmentPlayer {
                     if (inIdx >= 0) {
                         if (index >= info.samples.size()
                                 && prerollIdx >= preroll.size()) {
+                            PreparedNext pn = preparedNext;
+                            if (pn != null && !stopFlag) {
+                                // EMENDA: mesmo codec, sem EOS.
+                                long prevDur = info.durationUs;
+                                long gapUs = 0;
+                                if (pn.next.startWallMs > 0
+                                        && curStartWallMs > 0) {
+                                    gapUs = (pn.next.startWallMs
+                                            - curStartWallMs) * 1000
+                                            - prevDur;
+                                    if (gapUs < 0) gapUs = 0;
+                                    if (gapUs > 2000000)
+                                        gapUs = 2000000;
+                                }
+                                ptsOffsetUs += prevDur + gapUs;
+                                data = pn.data;
+                                info = pn.info;
+                                file = pn.next.file;
+                                uri = pn.next.uri;
+                                curStartWallMs = pn.next.startWallMs;
+                                durationUs = info.durationUs;
+                                index = 0;
+                                preparedNext = null;
+                                prefetchDone = false;
+                                cfg = HevcConfig.configFromAnnexB(
+                                        info.csd, info.hevc);
+                                idrPts = Fmp4.trueKeyframePts(data, info);
+                                noIdr = !info.hevc && idrPts.isEmpty();
+                                legacy = !info.hevc
+                                        && (legacyManual || noIdr);
+                                if (legacy) legacyNeedConfig = true;
+                                appendAudio(info, data, ptsOffsetUs);
+                                DiagLog.log("Playback emenda gapless -> "
+                                        + file.getName() + " offset="
+                                        + (ptsOffsetUs / 1000000)
+                                        + "s gap=" + (gapUs / 1000)
+                                        + "ms (mesmo decoder)");
+                                final Next nx = pn.next;
+                                ui.post(new Runnable() {
+                                    @Override public void run() {
+                                        if (nextProvider != null)
+                                            nextProvider.onSpliced(nx);
+                                    }
+                                });
+                                // ja alimenta o 1o quadro do novo
+                                // segmento neste mesmo buffer
+                                Fmp4.Sample first =
+                                        info.samples.get(0);
+                                byte[] ff = Fmp4.sampleToAnnexB(
+                                        data, first, info.hevc);
+                                if (first.key || legacy)
+                                    ff = cfg.keyFrameWithConfig(
+                                            ff, info.hevc);
+                                ByteBuffer fb =
+                                        codec.getInputBuffer(inIdx);
+                                fb.clear(); fb.put(ff);
+                                totalFed++;
+                                codec.queueInputBuffer(inIdx, 0,
+                                        ff.length,
+                                        first.ptsUs + ptsOffsetUs,
+                                        first.key ? MediaCodec
+                                                .BUFFER_FLAG_KEY_FRAME
+                                                : 0);
+                                index = 1;
+                                break;
+                            }
                             codec.queueInputBuffer(inIdx, 0, 0, 0,
                                     MediaCodec.BUFFER_FLAG_END_OF_STREAM);
                             inputDone = true;
@@ -1433,7 +1632,7 @@ public class SegmentPlayer {
                             buf.clear();
                             buf.put(pfBytes);
                             codec.queueInputBuffer(inIdx, 0,
-                                    pfBytes.length, pf.ptsUs, 0);
+                                    pfBytes.length, pf.ptsUs + ptsOffsetUs, 0);
                         } else {
                             Fmp4.Sample sm = info.samples.get(index);
                             byte[] frame = Fmp4.sampleToAnnexB(data, sm, info.hevc);
@@ -1449,7 +1648,7 @@ public class SegmentPlayer {
                             buf.put(frame);
                             totalFed++;
                             codec.queueInputBuffer(inIdx, 0, frame.length,
-                                    sm.ptsUs, sm.key
+                                    sm.ptsUs + ptsOffsetUs, sm.key
                                             ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0);
                             index++;
                         }
@@ -1488,7 +1687,8 @@ public class SegmentPlayer {
                             renderFromUs = Long.MIN_VALUE;
                             postPreparing(false);
                             DiagLog.log("Playback imagem preparada em "
-                                    + (outInfo.presentationTimeUs
+                                    + ((outInfo.presentationTimeUs
+                                            - ptsOffsetUs)
                                             / 1000000) + "s (silencio: "
                                     + silentFed + " alimentados, "
                                     + silentDecoded + " decodificados; total "
@@ -1546,7 +1746,7 @@ public class SegmentPlayer {
     // suavizado -- reancora no PTS original, congelamento
     // fiel. Segmento novo do gravador ja nasce dejitterizado
     // (delta RTP); aqui o erro e ~0 e nada muda.
-    private void dejitterSamples(Fmp4.Info info) {
+    private void dejitterSamples(Fmp4.Info info, String name) {
         int n = info.samples.size();
         if (n < 30 || info.durationUs <= 0) return;
         long nominal = info.durationUs / n;
@@ -1577,7 +1777,7 @@ public class SegmentPlayer {
             prevSmooth = smooth;
         }
         info.durationUs = prevSmooth + nominal;
-        DiagLog.log("Playback dejitter PTS " + file.getName()
+        DiagLog.log("Playback dejitter PTS " + name
                 + ": nominal=" + (nominal / 1000) + "ms anomalias "
                 + anomaliasAntes + "->" + anomaliasDepois + "/" + n
                 + " offsetMax=" + (maxOffsetUs / 1000) + "ms");

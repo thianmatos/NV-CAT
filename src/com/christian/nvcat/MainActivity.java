@@ -81,6 +81,7 @@ public class MainActivity extends Activity {
     private int editChannel = -1;
     private int liveChannel = -1;
     private String playbackPath = "";
+    private long playbackSegStartMs = 0;
     private final List<LiveView> activePlayers = new ArrayList<LiveView>();
     private final List<Integer> liveOnlyChannels = new ArrayList<Integer>();
     private TextView statusLine;
@@ -6791,7 +6792,7 @@ public class MainActivity extends Activity {
             @Override public void run() {
                 if (screen != 6 || token != pbTickerToken) return;
                 if (segmentPlayer != null && !pbScrubbing) {
-                    long headMs = segStart + segmentPlayer.positionMs();
+                    long headMs = (playbackSegStartMs > 0 ? playbackSegStartMs : segStart) + segmentPlayer.positionMs();
                     widget.setPlayhead(headMs);
                     clock.setText(clockLabel(headMs));
                 }
@@ -6939,6 +6940,37 @@ public class MainActivity extends Activity {
                         pubEntry == null ? null : pubEntry.uri,
                         holder.getSurface(), listener);
                 segmentPlayer.setSpeed(playbackSpeed);
+                playbackSegStartMs = segStart;
+                // Emenda gapless no mesmo decoder; fallback EOS.
+                segmentPlayer.setNextProvider(
+                        new SegmentPlayer.NextProvider() {
+                    @Override public SegmentPlayer.Next nextAfter(
+                            File cur) {
+                        int idx = -1;
+                        for (int i = 0; i < playbackList.size(); i++)
+                            if (playbackList.get(i).getAbsolutePath()
+                                    .equals(playbackPath)) idx = i;
+                        if (idx < 0 || idx + 1 >= playbackList.size())
+                            return null;
+                        File nf = playbackList.get(idx + 1);
+                        PublicStorage.Entry pe = PublicStorage
+                                .findByPath(MainActivity.this,
+                                        nf.getAbsolutePath());
+                        if (pe == null && !nf.canRead()) return null;
+                        return new SegmentPlayer.Next(nf,
+                                pe == null ? null : pe.uri,
+                                recModified(nf), nf);
+                    }
+                    @Override public void onSpliced(
+                            SegmentPlayer.Next nx) {
+                        playbackPath = nx.file.getAbsolutePath();
+                        playbackSegStartMs = nx.startWallMs;
+                        for (int i = 0; i < playbackList.size(); i++)
+                            if (playbackList.get(i).getAbsolutePath()
+                                    .equals(playbackPath))
+                                playbackIndex = i;
+                    }
+                }, segStart);
                 segmentPlayer.setFollowGrow(liveSeg);
                 segmentPlayer.setLegacyCamera(playbackChannel >= 0
                         && chLegacy(playbackChannel));
