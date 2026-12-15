@@ -317,14 +317,20 @@ public class CamRecorder {
                 String currentIp = ip;
                 int failCount = 0;
                 while (!session.stopFlag) {
+                    boolean recordFailed = false;
+                    long streamedFrames = 0;
                     if (currentIp == null || currentIp.trim().isEmpty()) {
                         log(session, "IP do canal vazio \u2014 indo direto para a varredura...");
                     } else {
+                        long framesBefore = session.framesReceived;
                         try {
                             record(session, ctx, name, currentIp, user, pass, stream,
                                     session.baseDir);
                             failCount = 0;
                         } catch (Exception e) {
+                            recordFailed = true;
+                            streamedFrames = session.framesReceived
+                                    - framesBefore;
                             if (!session.stopFlag) {
                                 log(session, "Conex\u00e3o caiu: " + e.getMessage());
                                 session.status = "erro: " + e.getMessage();
@@ -348,7 +354,20 @@ public class CamRecorder {
                             ctx.getSharedPreferences("nvcat", Context.MODE_PRIVATE).edit()
                                     .putString("cam_ch" + channel + "_ip", found).apply();
                         }
-                        failCount = 0;
+                        // Camera confirmada (MAC + DESCRIBE 200 na
+                        // descoberta) depois de uma sessao que
+                        // transmitiu de verdade: reconecta JA, sem a
+                        // espera fixa de 5s que so aumentava o buraco
+                        // (campo 15/12). Sessao que caiu logo no
+                        // comeco mantem o backoff: camera que aceita
+                        // DESCRIBE mas nao sustenta PLAY nao pode
+                        // virar loop de reconexao martelando.
+                        if (!recordFailed || streamedFrames >= 150) {
+                            failCount = 0;
+                            log(session, "C\u00e2mera confirmada; "
+                                    + "reconectando j\u00e1, sem espera.");
+                            continue;
+                        }
                     }
                     int waitSec = Math.min(60, 5 * (1 << Math.min(failCount, 3)));
                     log(session, "Proxima tentativa em " + waitSec + "s...");
@@ -3067,6 +3086,13 @@ public class CamRecorder {
 
         Fmp4.Writer muxer = null;
         long segmentStart = 0;
+        // Ultimo quadro ESCRITO no segmento aberto: se a conexao
+        // cair, a parede do parcial termina aqui, nao no timeout
+        // (8s depois) -- senao a validacao compararia duracao do
+        // arquivo com parede inflada e "repararia" esticando o
+        // video. So o fechamento parcial usa; rotacao normal nao.
+        long segmentLastFrameMs = 0;
+        long segmentLastFrameNano = 0;
         long segmentPtsBase = 0;
         long segmentWallNano = 0;
         // Dejitter de video (ver samplePts abaixo): estado do
@@ -3099,6 +3125,15 @@ public class CamRecorder {
         // Zero aqui + zero IDR verdadeiro no arquivo fechado de
         // ~60s = confirmacao forte (ver maybeAutoHealTeimosa).
         long segmentKeyFrames = 0;
+        // Autocura teimosa: algum NAL tipo 5 (IDR) passou pelo
+        // FIO neste segmento, em qualquer forma (single, FU-A
+        // interno, STAP-A interno)? A varredura do arquivo
+        // (Fmp4.trueKeyframePts) achou 13-15 "IDR" por segmento
+        // da teimosa com chave=0 e tipos [1,7,28] no fio
+        // (15/12/2026) -- falsos positivos que vetavam a
+        // autocura para sempre. O fio manda: 60s sem nenhum
+        // tipo 5 e confirmacao, o arquivo so informa.
+        boolean segmentIdrWire = false;
         boolean bandVps = false, bandSps = false, bandPps = false;
         String treeDay = "";
         File segmentFile = null;
@@ -3128,6 +3163,7 @@ public class CamRecorder {
         long expectedKey = -1, pktKey = -1;
         int lastRawSeq = -1; long seqEpoch = 0;
 
+        try {
         while (!session.stopFlag) {
             byte[] pktData;
             int pktLen;
@@ -3258,8 +3294,11 @@ public class CamRecorder {
             // fragmentacao/agregacao. FU-A(28)/FU(49) escondiam se
             // o IDR vinha fragmentado (camera 4: tipos [1,28] nao
             // dizia se dentro do 28 havia um 5).
-            if (!hevc && nalType == 28 && len > offset + 1)
+            if (!hevc && nalType == 28 && len > offset + 1) {
                 nalTypes.add(data[offset + 1] & 0x1F);
+                if ((data[offset + 1] & 0x1F) == 5) segmentIdrWire = true;
+            }
+            if (!hevc && nalType == 5) segmentIdrWire = true;
             if (hevc && nalType == 49 && len > offset + 2)
                 nalTypes.add(data[offset + 2] & 0x3F);
             if (!hevc && nalType == 24) {
@@ -3269,6 +3308,7 @@ public class CamRecorder {
                     pp += 2;
                     if (pp + nn > len || nn <= 0) break;
                     nalTypes.add(data[pp] & 0x1F);
+                    if ((data[pp] & 0x1F) == 5) segmentIdrWire = true;
                     pp += nn;
                 }
             }
@@ -3507,7 +3547,7 @@ public class CamRecorder {
                             System.nanoTime());
                     closeSegment(muxer, segmentFile, session, segmentSamples,
                         System.currentTimeMillis() - segmentStart, false,
-                        hevc, segmentKeyFrames, segAudioDroppedBefore,
+                        hevc, segmentKeyFrames, segmentIdrWire, segAudioDroppedBefore,
                         aacCapDropped[0] - segAacCapDropStart,
                         audioPipeF == null ? 0
                                 : audioPipeF.silenceFilledSamples()
@@ -3546,7 +3586,7 @@ public class CamRecorder {
                         pendingAac, segmentWallNano, System.nanoTime());
                 closeSegment(muxer, segmentFile, session, segmentSamples,
                         System.currentTimeMillis() - segmentStart, discard,
-                        hevc, segmentKeyFrames, segAudioDroppedBefore,
+                        hevc, segmentKeyFrames, segmentIdrWire, segAudioDroppedBefore,
                         aacCapDropped[0] - segAacCapDropStart,
                         audioPipeF == null ? 0
                                 : audioPipeF.silenceFilledSamples()
@@ -3656,6 +3696,7 @@ public class CamRecorder {
                 segmentMaxFrame = 0;
                 segmentSamples = 0;
                 segmentKeyFrames = 0;
+                segmentIdrWire = false;
                 // v0.26: MP4 fragmentado proprio (moof/mdat a cada
                 // ~2s, sync por fragmento). Queda perde so o
                 // fragmento aberto; o resto continua tocavel.
@@ -3675,6 +3716,8 @@ public class CamRecorder {
                         + (pps == null ? 0 : pps.length) + " bytes");
                 segmentStart = System.currentTimeMillis();
                 segmentWallNano = System.nanoTime();
+                segmentLastFrameMs = segmentStart;
+                segmentLastFrameNano = segmentWallNano;
                 prevFrameRtpTs = -1;
                 prevSamplePts = -1;
                 prevWallUs = -1;
@@ -3825,6 +3868,8 @@ public class CamRecorder {
                 segAudioDroppedBefore += drainAudioWindow(muxer,
                         pendingAac, segmentWallNano, frameNano);
                 segmentSamples++;
+                segmentLastFrameMs = System.currentTimeMillis();
+                segmentLastFrameNano = frameNano;
                 if (keyFrame) segmentKeyFrames++;
                 session.currentFragments = muxer.fragments;
             } catch (Exception e) {
@@ -3838,7 +3883,7 @@ public class CamRecorder {
                         pendingAac, segmentWallNano, System.nanoTime());
                 closeSegment(muxer, segmentFile, session, segmentSamples,
                         System.currentTimeMillis() - segmentStart, discard,
-                        hevc, segmentKeyFrames, segAudioDroppedBefore,
+                        hevc, segmentKeyFrames, segmentIdrWire, segAudioDroppedBefore,
                         aacCapDropped[0] - segAacCapDropStart,
                         audioPipeF == null ? 0
                                 : audioPipeF.silenceFilledSamples()
@@ -3856,7 +3901,7 @@ public class CamRecorder {
                     pendingAac, segmentWallNano, System.nanoTime());
             closeSegment(muxer, segmentFile, session, segmentSamples,
                     System.currentTimeMillis() - segmentStart, false,
-                    hevc, segmentKeyFrames, segAudioDroppedBefore,
+                    hevc, segmentKeyFrames, segmentIdrWire, segAudioDroppedBefore,
                     aacCapDropped[0] - segAacCapDropStart,
                     audioPipeF == null ? 0
                             : audioPipeF.silenceFilledSamples()
@@ -3864,6 +3909,48 @@ public class CamRecorder {
                     audioPipeF == null ? 0
                             : audioPipeF.driftCorrections()
                                     - segDriftCorrStart);
+            muxer = null; segmentFile = null;
+        }
+        } catch (Exception e) {
+            // Queda (timeout/erro de leitura) com segmento aberto:
+            // fecha e publica o parcial pelo MESMO caminho da
+            // rotacao normal (valida, converte se legado, Drive/
+            // publica), em vez de abandonar o .part e perder o
+            // minuto inteiro (campo 15/12: 5 quedas, ~5 segmentos
+            // perdidos). Parede = ultimo quadro escrito, sem o
+            // tempo do timeout. Falha aqui so loga: nunca mascara
+            // a excecao original nem trava a reconexao.
+            if (muxer != null) {
+                try {
+                    log(session, "Conex\u00e3o caiu com segmento aberto ("
+                            + (segmentFile == null ? "?"
+                                    : segmentFile.getName())
+                            + ", " + segmentSamples
+                            + " amostras): fechando e publicando o "
+                            + "parcial em vez de descartar.");
+                    segAudioDroppedBefore += drainAudioWindow(muxer,
+                            pendingAac, segmentWallNano,
+                            segmentLastFrameNano);
+                    closeSegment(muxer, segmentFile, session,
+                            segmentSamples,
+                            Math.max(0, segmentLastFrameMs - segmentStart),
+                            false, hevc, segmentKeyFrames,
+                            segmentIdrWire, segAudioDroppedBefore,
+                            aacCapDropped[0] - segAacCapDropStart,
+                            audioPipeF == null ? 0
+                                    : audioPipeF.silenceFilledSamples()
+                                            - segSilenceStart,
+                            audioPipeF == null ? 0
+                                    : audioPipeF.driftCorrections()
+                                            - segDriftCorrStart);
+                } catch (Exception closeError) {
+                    log(session, "Fechar o parcial falhou: "
+                            + closeError.getMessage()
+                            + " (arquivo mantido; reconexao segue).");
+                }
+                muxer = null; segmentFile = null;
+            }
+            throw e;
         }
         } finally {
             if (audioPipeF != null) {
@@ -3898,7 +3985,8 @@ public class CamRecorder {
     // fechar/publicar o segmento nunca depende da autocura.
     private static void maybeAutoHealTeimosa(Session session, File done,
                                              long wallMs, boolean hevc,
-                                             long segmentKeyFrames) {
+                                             long segmentKeyFrames,
+                                             boolean segmentIdrWire) {
         try {
             if (hevc || segmentKeyFrames > 0 || session.appContext == null)
                 return;
@@ -3937,12 +4025,18 @@ public class CamRecorder {
                 return;
             }
             java.util.List<Long> idr = Fmp4.trueKeyframePts(data, info);
-            if (!idr.isEmpty()) {
+            if (!idr.isEmpty() && segmentIdrWire) {
                 log(session, "Autocura teimosa: candidato rejeitado "
-                        + done.getName() + ": IDR verdadeiro no arquivo="
-                        + idr.size() + " (ao vivo contou 0); nada muda.");
+                        + done.getName() + ": IDR no fio e no arquivo="
+                        + idr.size() + "; nada muda.");
                 return;
             }
+            if (!idr.isEmpty())
+                log(session, "Autocura teimosa: varredura do arquivo "
+                        + "achou " + idr.size() + " \"IDR\" mas nenhum "
+                        + "NAL tipo 5 passou pelo fio em "
+                        + (wallMs / 1000) + "s (chave=0): falsos "
+                        + "positivos da varredura, o fio manda.");
             // Confirmado: ~60s de H.264 sem nenhum IDR.
             android.content.SharedPreferences.Editor ed = prefs.edit()
                     .putBoolean(pk + "_teimosa_detected", true)
@@ -4034,6 +4128,7 @@ public class CamRecorder {
                                      final Session session, long samples,
                                      long wallMs, boolean discard,
                                      boolean hevc, long segmentKeyFrames,
+                                     boolean segmentIdrWire,
                                      long audioDroppedBefore,
                                      long audioDroppedCap,
                                      long silenceSamples,
@@ -4141,7 +4236,7 @@ public class CamRecorder {
         // ANTES da decisao de converter abaixo -- o segmento que
         // confirma ja e convertido, nao so os seguintes.
         maybeAutoHealTeimosa(session, done, wallMs, hevc,
-                segmentKeyFrames);
+                segmentKeyFrames, segmentIdrWire);
         if (discard) {
             if (!PublicStorage.deleteByPath(session.appContext,
                     done.getAbsolutePath())) done.delete();
