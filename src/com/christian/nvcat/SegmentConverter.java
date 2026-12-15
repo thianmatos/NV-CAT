@@ -71,6 +71,7 @@ public final class SegmentConverter {
             // nasce verde ate a imagem se formar (~20s).
             List<Object[]> feed = new ArrayList<Object[]>();
             long warmUs = 0;
+            boolean prevExists = false;
             try {
                 File[] sib = in.getParentFile().listFiles();
                 File prev = null;
@@ -87,6 +88,7 @@ public final class SegmentConverter {
                         prev = f;
                 }
                 if (prev != null) {
+                    prevExists = true;
                     byte[] pdata = Fmp4.readAll(prev);
                     Fmp4.Info pinfo = pdata == null ? null
                             : Fmp4.parse(pdata);
@@ -108,7 +110,24 @@ public final class SegmentConverter {
                         }
                     }
                 }
-            } catch (Exception ignored) {}
+            } catch (Exception e) {
+                DiagLog.log("Conversao pre-roll falhou " + in.getName()
+                        + ": " + e);
+            }
+            // Ha segmento anterior mas o pre-roll nao veio: converter
+            // frio grava o verde no arquivo (campo 15/12 05:03, ultimo
+            // segmento de 1s). Melhor manter o original: o player do
+            // app aquece com o anterior na reproducao.
+            if (prevExists && warmUs == 0) {
+                DiagLog.log("Conversao recusada sem pre-roll "
+                        + in.getName() + " (original mantido)");
+                try { decoder.stop(); } catch (Exception ignored) {}
+                try { decoder.release(); } catch (Exception ignored) {}
+                try { encoder.stop(); } catch (Exception ignored) {}
+                try { encoder.release(); } catch (Exception ignored) {}
+                if (surface != null) surface.release();
+                return null;
+            }
             final long warm = warmUs;
             for (Fmp4.Sample sm : info.samples)
                 feed.add(new Object[]{

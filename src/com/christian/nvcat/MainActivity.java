@@ -1683,19 +1683,20 @@ public class MainActivity extends Activity {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setBackground(rounded(Color.WHITE, 28));
-        card.setPadding(dp(28), dp(24), dp(28), dp(24));
+        boolean compact = !isTv() && (screenHeightDp() < 640 || screenWidthDp() < 360);
+        card.setPadding(dp(compact ? 20 : 28), dp(compact ? 16 : 24), dp(compact ? 20 : 28), dp(compact ? 16 : 24));
         ImageView logo = new ImageView(this);
         logo.setImageResource(R.drawable.splash_black);
         logo.setAdjustViewBounds(true);
         logo.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        int lw = dp(isTv() ? 56 : 64);
+        int lw = dp(isTv() ? 56 : compact ? 40 : 64);
         LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(
                 lw, Math.round(lw * 833f / 547f));
         llp.gravity = Gravity.CENTER_HORIZONTAL;
         card.addView(logo, llp);
         TextView title = new TextView(this);
         title.setText("Atualização baixada");
-        title.setTextSize(isTv() ? 26 : 23);
+        title.setTextSize(isTv() ? 26 : compact ? 19 : 23);
         title.setTextColor(Color.rgb(17, 24, 39));
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setGravity(Gravity.CENTER);
@@ -1904,7 +1905,14 @@ public class MainActivity extends Activity {
         FrameLayout outer = new FrameLayout(this);
         int outerPad = dp(compact ? 12 : 18);
         outer.setPadding(outerPad, outerPad, outerPad, outerPad);
-        LinearLayout card = new LinearLayout(this);
+        final int cardMaxH = dp(Math.max(240,
+                screenHeightDp() - (compact ? 24 : 36)));
+        LinearLayout card = new LinearLayout(this) {
+            @Override protected void onMeasure(int wSpec, int hSpec) {
+                super.onMeasure(wSpec, MeasureSpec.makeMeasureSpec(
+                        cardMaxH, MeasureSpec.AT_MOST));
+            }
+        };
         card.setOrientation(LinearLayout.VERTICAL);
         GradientDrawable cardBg = rounded(Color.WHITE, 28);
         cardBg.setStroke(dp(1), Color.rgb(226, 232, 240));
@@ -1981,8 +1989,10 @@ public class MainActivity extends Activity {
         };
         notesScroll.setScrollbarFadingEnabled(false);
         notesScroll.addView(notes);
-        card.addView(notesScroll,
-                matchWrap(isTv() ? 14 : compact ? 12 : 20));
+        LinearLayout.LayoutParams notesLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        notesLp.topMargin = dp(isTv() ? 14 : compact ? 12 : 20);
+        card.addView(notesScroll, notesLp);
 
         LinearLayout buttons = new LinearLayout(this);
         buttons.setOrientation(LinearLayout.HORIZONTAL);

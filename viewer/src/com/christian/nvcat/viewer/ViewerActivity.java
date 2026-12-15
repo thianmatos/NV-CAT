@@ -6,6 +6,7 @@ import android.app.AlertDialog;
 import android.app.DatePickerDialog;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.database.Cursor;
 import android.content.pm.ActivityInfo;
 import android.graphics.Bitmap;
 import android.graphics.Typeface;
@@ -17,9 +18,11 @@ import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.media.ThumbnailUtils;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 import android.provider.Settings;
 import android.util.TypedValue;
@@ -1374,8 +1377,9 @@ public class ViewerActivity extends Activity {
                 .setMessage("Para assistir às gravações da casa "
                         + "que compartilharam com você:\n\n"
                         + "1. Toque em \"Escolher pasta\" abaixo.\n"
-                        + "2. No seletor, abra o Google Drive, "
-                        + "entre em \"Compartilhados comigo\" e "
+                        + "2. O seletor tenta abrir direto "
+                        + "no Google Drive. Entre em "
+                        + "\"Compartilhados comigo\" e "
                         + "selecione a pasta NV-CAT.\n\n"
                         + "É só uma vez: depois as gravações "
                         + "novas aparecem sozinhas ao atualizar."
@@ -1390,19 +1394,7 @@ public class ViewerActivity extends Activity {
                     @Override public void onClick(
                             android.content.DialogInterface d,
                             int w) {
-                        Intent i = new Intent(
-                                Intent.ACTION_OPEN_DOCUMENT_TREE);
-                        i.addFlags(Intent
-                                .FLAG_GRANT_READ_URI_PERMISSION
-                                | Intent
-                                .FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
-                        try {
-                            startActivityForResult(i,
-                                    REQ_PASTA_FAMILIA);
-                        } catch (Exception e) {
-                            toast("Não consegui abrir o "
-                                    + "seletor de pastas.");
-                        }
+                        abrirSeletorPastaFamilia();
                     }
                 })
                 .setNegativeButton("Cancelar", null);
@@ -1421,6 +1413,92 @@ public class ViewerActivity extends Activity {
                 }
             });
         b.show();
+    }
+
+    // Abre o seletor ja dentro do Google Drive quando possivel:
+    // consulta as raizes do provedor do Drive e usa a raiz
+    // "Compartilhados comigo" (ou a primeira) como URI inicial.
+    // Sem Drive instalado/logado, ou em qualquer falha, cai no
+    // seletor normal (fallback gracioso).
+    private void abrirSeletorPastaFamilia() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        if (Build.VERSION.SDK_INT >= 26) {
+            Uri inicial = uriInicialDrive();
+            if (inicial != null)
+                i.putExtra(DocumentsContract.EXTRA_INITIAL_URI,
+                        inicial);
+        }
+        try {
+            startActivityForResult(i, REQ_PASTA_FAMILIA);
+        } catch (Exception e) {
+            DiagLog.log("Viewer SAF seletor direto falhou: " + e);
+            try {
+                Intent normal = new Intent(
+                        Intent.ACTION_OPEN_DOCUMENT_TREE);
+                normal.addFlags(
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        | Intent
+                        .FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+                startActivityForResult(normal, REQ_PASTA_FAMILIA);
+            } catch (Exception e2) {
+                toast("Não consegui abrir o seletor de pastas.");
+            }
+        }
+    }
+
+    private Uri uriInicialDrive() {
+        final String authority =
+                "com.google.android.apps.docs.storage";
+        Cursor c = null;
+        try {
+            c = getContentResolver().query(
+                    DocumentsContract.buildRootsUri(authority),
+                    new String[] {
+                        DocumentsContract.Root.COLUMN_ROOT_ID,
+                        DocumentsContract.Root.COLUMN_TITLE,
+                        DocumentsContract.Root.COLUMN_SUMMARY,
+                        DocumentsContract.Root.COLUMN_DOCUMENT_ID },
+                    null, null, null);
+            if (c == null) {
+                DiagLog.log("Viewer SAF Drive: sem raizes");
+                return null;
+            }
+            String melhorDoc = null;
+            String primeiroDoc = null;
+            int raizes = 0;
+            while (c.moveToNext()) {
+                raizes++;
+                String rootId = c.getString(0);
+                String titulo = c.getString(1);
+                String resumo = c.getString(2);
+                String docId = c.getString(3);
+                if (docId == null || docId.length() == 0)
+                    continue;
+                if (primeiroDoc == null) primeiroDoc = docId;
+                String texto = ((rootId == null ? "" : rootId)
+                        + " " + (titulo == null ? "" : titulo)
+                        + " " + (resumo == null ? "" : resumo))
+                        .toLowerCase(Locale.US);
+                if (texto.contains("shared")
+                        || texto.contains("compartilh"))
+                    melhorDoc = docId;
+            }
+            String escolhido = melhorDoc != null
+                    ? melhorDoc : primeiroDoc;
+            DiagLog.log("Viewer SAF Drive: raizes=" + raizes
+                    + " compartilhados="
+                    + (melhorDoc != null));
+            if (escolhido == null) return null;
+            return DocumentsContract.buildDocumentUri(
+                    authority, escolhido);
+        } catch (Exception e) {
+            DiagLog.log("Viewer SAF Drive raizes: " + e);
+            return null;
+        } finally {
+            if (c != null) try { c.close(); } catch (Exception e) {}
+        }
     }
 
     @Override protected void onActivityResult(int requestCode,
@@ -2697,19 +2775,20 @@ public class ViewerActivity extends Activity {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setBackground(round(Color.WHITE, 28));
-        card.setPadding(dp(28), dp(24), dp(28), dp(24));
+        boolean compact = !isTv() && (alturaDp() < 640 || larguraDp() < 360);
+        card.setPadding(dp(compact ? 20 : 28), dp(compact ? 16 : 24), dp(compact ? 20 : 28), dp(compact ? 16 : 24));
         ImageView logo = new ImageView(this);
         logo.setImageResource(R.drawable.splash_black);
         logo.setAdjustViewBounds(true);
         logo.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        int lw = dp(isTv() ? 56 : 64);
+        int lw = dp(isTv() ? 56 : compact ? 40 : 64);
         LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(
                 lw, Math.round(lw * 833f / 547f));
         llp.gravity = Gravity.CENTER_HORIZONTAL;
         card.addView(logo, llp);
         TextView title = new TextView(this);
         title.setText("Atualização baixada");
-        title.setTextSize(isTv() ? 26 : 23);
+        title.setTextSize(isTv() ? 26 : compact ? 19 : 23);
         title.setTextColor(Color.rgb(17, 24, 39));
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setGravity(Gravity.CENTER);
@@ -2918,7 +2997,14 @@ public class ViewerActivity extends Activity {
         FrameLayout outer = new FrameLayout(this);
         int outerPad = dp(compact ? 12 : 18);
         outer.setPadding(outerPad, outerPad, outerPad, outerPad);
-        LinearLayout card = new LinearLayout(this);
+        final int cardMaxH = dp(Math.max(240,
+                alturaDp() - (compact ? 24 : 36)));
+        LinearLayout card = new LinearLayout(this) {
+            @Override protected void onMeasure(int wSpec, int hSpec) {
+                super.onMeasure(wSpec, MeasureSpec.makeMeasureSpec(
+                        cardMaxH, MeasureSpec.AT_MOST));
+            }
+        };
         card.setOrientation(LinearLayout.VERTICAL);
         GradientDrawable cardBg = round(Color.WHITE, 28);
         cardBg.setStroke(dp(1), Color.rgb(226, 232, 240));
@@ -2995,8 +3081,10 @@ public class ViewerActivity extends Activity {
         };
         notesScroll.setScrollbarFadingEnabled(false);
         notesScroll.addView(notes);
-        card.addView(notesScroll,
-                matchWrap(isTv() ? 14 : compact ? 12 : 20));
+        LinearLayout.LayoutParams notesLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        notesLp.topMargin = dp(isTv() ? 14 : compact ? 12 : 20);
+        card.addView(notesScroll, notesLp);
 
         LinearLayout buttons = new LinearLayout(this);
         buttons.setOrientation(LinearLayout.HORIZONTAL);

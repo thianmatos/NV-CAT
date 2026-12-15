@@ -36,6 +36,15 @@ import java.util.UUID;
 public class CamRecorder {
     public static final int MAX_CHANNELS = 10;
 
+    // Conversoes da camera antiga em FILA UNICA serial: duas em
+    // paralelo no aparelho fraco disputam codec/memoria, a grande
+    // nao termina e a seguinte converte fria sem pre-roll do .orig
+    // (verde gravado no arquivo; campo 15/12 05:03). Serializada,
+    // cada conversao espera a anterior e usa o .orig contiguo.
+    private static final java.util.concurrent.ExecutorService
+            CONVERT_QUEUE = java.util.concurrent.Executors
+                    .newSingleThreadExecutor();
+
     public static class Session {
         public volatile boolean running = false;
         public volatile boolean starting = false;
@@ -3809,7 +3818,7 @@ public class CamRecorder {
         } catch (Exception ignored) {}
         if (convert) {
             final File toConvert = done;
-            new Thread(new Runnable() {
+            CONVERT_QUEUE.execute(new Runnable() {
                 @Override public void run() {
                     File converted = SegmentConverter.convert(toConvert);
                     if (converted != null) {
@@ -3837,7 +3846,7 @@ public class CamRecorder {
                     }
                     finishClosedSegment(toConvert, session);
                 }
-            }, "nvcat-convert-" + (session.channel + 1)).start();
+            });
             return done;
         }
         return finishClosedSegment(done, session);
