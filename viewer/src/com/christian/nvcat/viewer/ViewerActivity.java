@@ -113,6 +113,8 @@ public class ViewerActivity extends Activity {
     private LinearLayout updateBanner;
     private TextView updateBannerText;
     private boolean updateBannerDismissed = false;
+    private boolean updateDialogShownSession = false;
+    private boolean updateDialogShowing = false;
 
     private SharedPreferences prefs() {
         return getSharedPreferences("nvcat_viewer", MODE_PRIVATE);
@@ -352,11 +354,14 @@ public class ViewerActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        pendingDownloadedApk();
+        refreshUpdateBanner();
         refreshLoginButtons();
         // Voltou da tela de permissao de instalacao com download
         // pronto: abre o instalador.
         if (aguardandoPermissaoInstalar
-                && pendingUpdateFile != null && canInstallPackages()) {
+                && pendingUpdateFile != null && canInstallPackages()
+                && !reproduzindoAgora()) {
             aguardandoPermissaoInstalar = false;
             launchUpdateInstaller();
         }
@@ -3235,7 +3240,20 @@ public class ViewerActivity extends Activity {
         return f;
     }
 
+    private boolean reproduzindoAgora() {
+        return tocando && player != null && !player.isPaused();
+    }
+    private boolean bloquearModalAtualizacao() {
+        if (updateDialogShowing) return true;
+        if (reproduzindoAgora() || updateDialogShownSession) {
+            updateBannerDismissed = false;
+            refreshUpdateBanner();
+            return true;
+        }
+        return false;
+    }
     private void onLogoUpdateTap() {
+        if (bloquearModalAtualizacao()) return;
         java.io.File f = pendingDownloadedApk();
         if (f == null) { checkForUpdate(true); return; }
         String fileVer = versionFromApkName(f.getName());
@@ -3327,6 +3345,8 @@ public class ViewerActivity extends Activity {
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT);
         }
+        updateDialogShownSession = true; updateDialogShowing = true;
+        dialog.setOnDismissListener(new android.content.DialogInterface.OnDismissListener() { @Override public void onDismiss(android.content.DialogInterface d) { updateDialogShowing = false; } });
         dialog.show();
         if (isTv()) install.requestFocus();
     }
@@ -3459,6 +3479,7 @@ public class ViewerActivity extends Activity {
     private void showUpdateDialog(final String version, long size,
                                   String body, final String url,
                                   final String assetName) {
+        if (bloquearModalAtualizacao()) return;
         final Dialog dialog = new Dialog(this);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         // Tela pequena/baixa: janela compacta, caixa de novidades
@@ -3601,6 +3622,8 @@ public class ViewerActivity extends Activity {
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT);
         }
+        updateDialogShownSession = true; updateDialogShowing = true;
+        dialog.setOnDismissListener(new android.content.DialogInterface.OnDismissListener() { @Override public void onDismiss(android.content.DialogInterface d) { updateDialogShowing = false; } });
         dialog.show();
         if (isTv()) later.requestFocus();
     }
@@ -3713,9 +3736,12 @@ public class ViewerActivity extends Activity {
                     ui.post(new Runnable() {
                         @Override public void run() {
                             dialog.dismiss();
+                            updateBannerDismissed = false;
                             refreshUpdateBanner();
-                            if (canInstallPackages()) launchUpdateInstaller();
-                            else requestInstallPermission();
+                            if (!reproduzindoAgora()) {
+                                if (canInstallPackages()) launchUpdateInstaller();
+                                else requestInstallPermission();
+                            }
                         }
                     });
                 } catch (final Exception e) {
