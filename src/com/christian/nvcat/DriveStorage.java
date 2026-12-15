@@ -155,6 +155,7 @@ public final class DriveStorage {
         return prefs(ctx).getString("last_error", "");
     }
     public static void logout(Context ctx) {
+        indexSyncDone = false;
         prefs(ctx).edit().clear().apply();
         DiagLog.log("Drive: sessao encerrada pelo usuario (tokens apagados).");
     }
@@ -230,6 +231,7 @@ public final class DriveStorage {
                     + (accountEmail(ctx).isEmpty() ? "."
                             : " (" + accountEmail(ctx) + ")."));
             // v1.12-teste: publica presenca + manifesto rastreado.
+            indexSyncDone = false;
             indexDirty = true;
             schedulePresence(ctx, true);
             kick(ctx);
@@ -1613,13 +1615,11 @@ public final class DriveStorage {
             if (indexDirty && now >= nextIndexRetry
                     && now - lastIndexAt >= 60000) {
                 try {
-                    upsertJson(ctx, "index.json",
-                            indexJson(ctx).toString());
+                    int total = syncAndWriteIndex(ctx);
                     indexDirty = false;
                     lastIndexAt = now;
                     DiagLog.log("Presenca: index.json atualizado ("
-                            + readTracking(ctx).size()
-                            + " segmento(s) na nuvem).");
+                            + total + " segmento(s) na nuvem).");
                 } catch (Exception e) {
                     nextIndexRetry = now + 5L * 60L * 1000L;
                     DiagLog.log("Presenca: nao atualizei index.json: "
@@ -1951,6 +1951,7 @@ public final class DriveStorage {
     private static void removeFromTracking(Context ctx,
                                            List<String> fileIds) {
         try {
+            addTombstones(ctx, fileIds);
             synchronized (INDEX_LOCK) {
                 List<Tracked> items = readTracking(ctx);
                 List<Tracked> keep = new ArrayList<Tracked>();
@@ -1964,6 +1965,336 @@ public final class DriveStorage {
         } catch (Exception e) {
             DiagLog.log("Drive: limpar rastreio falhou: " + safe(e));
         }
+    }
+
+
+    // ---------- protecao/reconstrucao do index.json ----------
+    // Incidente 15/12/2026: apos reinstalar, o rastreio local
+    // vazio sobrescreveu o index.json de 2144 segmentos com 0/1.
+    // Os .mp4 continuaram no Drive; so o manifesto se perdeu.
+    // Regras novas: (1) nunca gravar index sem antes baixar e
+    // mesclar o existente (falha ao baixar = nao grava);
+    // (2) na primeira sincronizacao do processo/login (e no
+    // botao manual), varrer NV-CAT/canal*/data/*.mp4 via API e
+    // reconstruir o rastreio mesclando; (3) exclusoes do teto
+    // viram lapides p/ a mescla nao ressuscitar apagados.
+    private static volatile boolean indexSyncDone = false;
+
+    private static File tombstoneFile(Context ctx) {
+        return new File(ctx.getFilesDir(), "drive-index-apagados.tsv");
+    }
+    private static java.util.Set<String> readTombstones(Context ctx) {
+        java.util.Set<String> out = new java.util.HashSet<String>();
+        File f = tombstoneFile(ctx);
+        if (!f.exists()) return out;
+        try {
+            BufferedReader r = new BufferedReader(new InputStreamReader(
+                    new FileInputStream(f), UTF8));
+            String line;
+            while ((line = r.readLine()) != null)
+                if (!line.trim().isEmpty()) out.add(line.trim());
+            r.close();
+        } catch (Exception ignored) {}
+        return out;
+    }
+    private static void addTombstones(Context ctx, List<String> ids) {
+        if (ids == null || ids.isEmpty()) return;
+        synchronized (INDEX_LOCK) {
+            java.util.Set<String> all = readTombstones(ctx);
+            all.addAll(ids);
+            List<String> lista = new ArrayList<String>(all);
+            while (lista.size() > 10000) lista.remove(0);
+            try {
+                FileOutputStream out =
+                        new FileOutputStream(tombstoneFile(ctx));
+                for (String id : lista)
+                    out.write((id + "\n").getBytes(UTF8));
+                out.close();
+            } catch (Exception ignored) {}
+        }
+    }
+
+    // Mescla entradas no rastreio local (uniao por fileId e por
+    // canal+inicio; lapides ficam fora). Retorna quantas entraram.
+    private static int mergeIntoTracking(Context ctx,
+                                         List<Tracked> incoming) {
+        if (incoming == null || incoming.isEmpty()) return 0;
+        synchronized (INDEX_LOCK) {
+            List<Tracked> items = readTracking(ctx);
+            java.util.Set<String> ids = new java.util.HashSet<String>();
+            java.util.Set<String> chaves =
+                    new java.util.HashSet<String>();
+            for (Tracked t : items) {
+                ids.add(t.fileId);
+                chaves.add(t.channel + "@" + t.startMs);
+            }
+            java.util.Set<String> lapides = readTombstones(ctx);
+            int added = 0;
+            for (Tracked t : incoming) {
+                if (t == null || t.fileId == null
+                        || t.fileId.isEmpty()) continue;
+                if (lapides.contains(t.fileId)) continue;
+                if (ids.contains(t.fileId)) continue;
+                if (t.startMs > 0
+                        && chaves.contains(t.channel + "@" + t.startMs))
+                    continue;
+                items.add(t);
+                ids.add(t.fileId);
+                chaves.add(t.channel + "@" + t.startMs);
+                added++;
+            }
+            if (added > 0) writeTracking(ctx, items);
+            return added;
+        }
+    }
+
+    private static List<Tracked> parseRemoteIndex(String body) {
+        List<Tracked> out = new ArrayList<Tracked>();
+        try {
+            JSONArray segs = new JSONObject(body)
+                    .optJSONArray("segmentos");
+            if (segs == null) return out;
+            for (int i = 0; i < segs.length(); i++) {
+                JSONObject o = segs.optJSONObject(i);
+                if (o == null) continue;
+                Tracked t = new Tracked();
+                t.fileId = o.optString("fileId", "");
+                int canal = o.optInt("canal", o.optInt("channel", 0));
+                t.channel = Math.max(0, canal - 1);
+                t.camName = o.optString("nome", "");
+                t.startMs = o.optLong("inicioEpochMs",
+                        o.optLong("startEpochMs", 0));
+                t.endMs = o.optLong("fimEpochMs",
+                        o.optLong("endEpochMs", t.startMs + 60000));
+                if (t.endMs <= t.startMs) t.endMs = t.startMs + 60000;
+                t.bytes = o.optLong("bytes", 0);
+                t.codec = o.optString("codec", "");
+                t.name = "";
+                if (!t.fileId.isEmpty()) out.add(t);
+            }
+        } catch (Exception e) {
+            DiagLog.log("Index: parse do index remoto falhou: "
+                    + safe(e));
+        }
+        return out;
+    }
+
+    // null = nao consegui baixar (NAO gravar por cima);
+    // lista vazia = nao existe index ainda (usuario novo).
+    private static List<Tracked> downloadRemoteIndex(Context ctx,
+                                                     String token)
+            throws Exception {
+        String pasta = pastaRaizId(ctx, token);
+        String id = findFileId(ctx, token, pasta, "index.json");
+        if (id.isEmpty()) return new ArrayList<Tracked>();
+        String body = downloadText(token, id);
+        if (body == null || body.trim().isEmpty())
+            throw new Exception("index.json vazio/ilegivel no Drive");
+        return parseRemoteIndex(body);
+    }
+
+    private static List<JSONObject> listChildren(String token,
+                                                 String parentId)
+            throws Exception {
+        List<JSONObject> out = new ArrayList<JSONObject>();
+        String pageToken = null;
+        do {
+            String q = "'" + parentId + "' in parents and trashed=false";
+            String url = "https://www.googleapis.com/drive/v3/files"
+                    + "?q=" + enc(q)
+                    + "&fields=" + enc("nextPageToken,files(id,name,"
+                            + "mimeType,size,createdTime,modifiedTime,"
+                            + "videoMediaMetadata(durationMillis))")
+                    + "&pageSize=1000"
+                    + (pageToken == null ? ""
+                            : "&pageToken=" + enc(pageToken));
+            JSONObject page = getJson(url, token);
+            JSONArray files = page.optJSONArray("files");
+            if (files != null)
+                for (int i = 0; i < files.length(); i++)
+                    out.add(files.getJSONObject(i));
+            pageToken = page.optString("nextPageToken", null);
+        } while (pageToken != null && !pageToken.isEmpty());
+        return out;
+    }
+
+    private static long parseSegmentNameMs(String name) {
+        try {
+            java.util.regex.Matcher m = java.util.regex.Pattern
+                    .compile("(\\d{4}-\\d{2}-\\d{2})_(\\d{2})-(\\d{2})-(\\d{2})")
+                    .matcher(name == null ? "" : name);
+            if (m.find()) {
+                java.text.SimpleDateFormat f =
+                        new java.text.SimpleDateFormat(
+                                "yyyy-MM-dd_HH-mm-ss", Locale.US);
+                return f.parse(m.group(1) + "_" + m.group(2) + "-"
+                        + m.group(3) + "-" + m.group(4)).getTime();
+            }
+        } catch (Exception ignored) {}
+        return 0;
+    }
+    private static long parseRfc3339Ms(String s) {
+        if (s == null || s.isEmpty()) return 0;
+        String[] fmts = {"yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
+                "yyyy-MM-dd'T'HH:mm:ss'Z'"};
+        for (String fmt : fmts) {
+            try {
+                java.text.SimpleDateFormat f =
+                        new java.text.SimpleDateFormat(fmt, Locale.US);
+                f.setTimeZone(TimeZone.getTimeZone("UTC"));
+                return f.parse(s).getTime();
+            } catch (Exception ignored) {}
+        }
+        return 0;
+    }
+
+    // Varre NV-CAT/canalNN_nome/AAAA-MM-DD/*.mp4 (conta dona,
+    // escopo drive.file enxerga os arquivos do app) e devolve
+    // as entradas reconstruidas. Duracao: videoMediaMetadata
+    // quando o Drive ja processou; senao estimativa de 60 s.
+    private static List<Tracked> scanDriveSegments(Context ctx,
+                                                   String token)
+            throws Exception {
+        List<Tracked> out = new ArrayList<Tracked>();
+        String raiz = pastaRaizId(ctx, token);
+        // fila: {folderId, canal(0-based ou -1), nomeCamera, nivel}
+        List<String[]> fila = new ArrayList<String[]>();
+        fila.add(new String[]{raiz, "-1", "", "0"});
+        int pastas = 0;
+        while (!fila.isEmpty()) {
+            String[] atual = fila.remove(0);
+            int nivel = (int) parseLong(atual[3]);
+            if (nivel > 4) continue;
+            pastas++;
+            for (JSONObject f : listChildren(token, atual[0])) {
+                String nome = f.optString("name", "");
+                String mime = f.optString("mimeType", "");
+                String id = f.optString("id", "");
+                if (id.isEmpty()) continue;
+                if ("application/vnd.google-apps.folder".equals(mime)) {
+                    int canal = (int) parseLong(atual[1]);
+                    String cam = atual[2];
+                    java.util.regex.Matcher m = java.util.regex.Pattern
+                            .compile("^canal(\\d+)[_\\- ]?(.*)$")
+                            .matcher(nome);
+                    if (m.find()) {
+                        canal = Math.max(0,
+                                (int) parseLong(m.group(1)) - 1);
+                        cam = m.group(2).replace('_', ' ').trim();
+                        // tira sufixo de MAC (6 hex) do nome
+                        cam = cam.replaceAll("\\s+[0-9a-fA-F]{6}$", "");
+                        if (cam.isEmpty()) cam = "Câmera " + (canal + 1);
+                    }
+                    fila.add(new String[]{id, String.valueOf(canal),
+                            cam, String.valueOf(nivel + 1)});
+                } else if (nome.toLowerCase(Locale.US).endsWith(".mp4")) {
+                    int canal = (int) parseLong(atual[1]);
+                    if (canal < 0) continue; // fora de canalNN: ignora
+                    Tracked t = new Tracked();
+                    t.fileId = id;
+                    t.channel = canal;
+                    t.camName = atual[2].isEmpty()
+                            ? "Câmera " + (canal + 1) : atual[2];
+                    t.startMs = parseSegmentNameMs(nome);
+                    if (t.startMs <= 0) {
+                        long criado = parseRfc3339Ms(
+                                f.optString("createdTime", ""));
+                        t.startMs = criado > 60000
+                                ? criado - 60000 : criado;
+                    }
+                    long dur = 60000;
+                    JSONObject vm = f.optJSONObject("videoMediaMetadata");
+                    if (vm != null) {
+                        long d = parseLong(
+                                vm.optString("durationMillis", "0"));
+                        if (d >= 1000 && d <= 180000) dur = d;
+                    }
+                    t.endMs = t.startMs + dur;
+                    t.bytes = parseLong(f.optString("size", "0"));
+                    t.codec = "";
+                    t.name = nome;
+                    out.add(t);
+                }
+            }
+        }
+        DiagLog.log("Index: varredura Drive: " + pastas
+                + " pasta(s), " + out.size() + " .mp4 de segmento.");
+        return out;
+    }
+
+    // Reconstrucao completa (botao manual / automatica):
+    // mescla index remoto + varredura no rastreio e regrava.
+    public static String rebuildIndexFromDrive(Context ctx)
+            throws Exception {
+        String token = accessToken(ctx);
+        if (token == null || token.isEmpty())
+            throw new Exception("entre com Google primeiro");
+        int antes;
+        synchronized (INDEX_LOCK) { antes = readTracking(ctx).size(); }
+        List<Tracked> remoto = downloadRemoteIndex(ctx, token);
+        int doIndex = mergeIntoTracking(ctx, remoto);
+        List<Tracked> varridos = scanDriveSegments(ctx, token);
+        int daVarredura = mergeIntoTracking(ctx, varridos);
+        int total;
+        synchronized (INDEX_LOCK) { total = readTracking(ctx).size(); }
+        upsertJson(ctx, "index.json", indexJson(ctx).toString());
+        indexSyncDone = true;
+        indexDirty = false;
+        lastIndexAt = System.currentTimeMillis();
+        String msg = "Index reconstruido: rastreio " + antes
+                + " -> " + total + " segmento(s) (+" + doIndex
+                + " do index remoto, +" + daVarredura
+                + " da varredura de " + varridos.size() + " .mp4).";
+        DiagLog.log("Index: " + msg);
+        return msg;
+    }
+
+    // Caminho normal de gravacao do index: baixa+mescla o
+    // remoto ANTES (falha = excecao, nada sobrescrito); na
+    // primeira vez do processo/login, varre e reconstrói
+    // (cobre reinstalacao com rastreio vazio e index perdido).
+    private static int syncAndWriteIndex(Context ctx) throws Exception {
+        String token = accessToken(ctx);
+        if (token == null || token.isEmpty())
+            throw new Exception("sem token (login necessario)");
+        int antes;
+        synchronized (INDEX_LOCK) { antes = readTracking(ctx).size(); }
+        List<Tracked> remoto = downloadRemoteIndex(ctx, token);
+        int doIndex = mergeIntoTracking(ctx, remoto);
+        if (doIndex > 0)
+            DiagLog.log("Index: mesclei " + doIndex
+                    + " segmento(s) do index remoto (local tinha "
+                    + antes + ", remoto " + remoto.size() + ").");
+        if (!indexSyncDone) {
+            try {
+                List<Tracked> varridos = scanDriveSegments(ctx, token);
+                int daVarredura = mergeIntoTracking(ctx, varridos);
+                if (daVarredura > 0 || varridos.size() > antes)
+                    DiagLog.log("Index: reconstrucao automatica: +"
+                            + daVarredura + " segmento(s) da varredura"
+                            + " (arquivos no Drive=" + varridos.size()
+                            + ", rastreio local tinha " + antes + ").");
+                indexSyncDone = true;
+            } catch (Exception e) {
+                // Varredura falhou mas a mescla do remoto ja
+                // protege contra encolher: grava o mesclado e
+                // tenta reconstruir no proximo ciclo.
+                DiagLog.log("Index: varredura de reconstrucao "
+                        + "falhou: " + safe(e)
+                        + "; gravo so o mesclado e tento de novo.");
+            }
+        }
+        int total;
+        synchronized (INDEX_LOCK) { total = readTracking(ctx).size(); }
+        if (total < remoto.size())
+            // So encolhe por lapide (apagado no teto), duplicado
+            // canal+inicio ou teto de 5000 do rastreio -- a
+            // mescla acima ja uniu tudo que existia no remoto.
+            DiagLog.log("Index: total " + total + " < remoto "
+                    + remoto.size() + " apos mescla (lapides/"
+                    + "duplicados/teto); gravando o mesclado.");
+        upsertJson(ctx, "index.json", indexJson(ctx).toString());
+        return total;
     }
 
     private static JSONObject indexJson(Context ctx) throws Exception {

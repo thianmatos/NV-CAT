@@ -9498,6 +9498,45 @@ public class MainActivity extends Activity {
         });
         panel.addView(sendNow, matchWrap(10));
 
+        if (logged) {
+            Button rebuild = oneLine(pillButton(
+                    "Reconstruir índice das gravações",
+                    neutralSurface(), fg()), 14);
+            rebuild.setTag("drive_rebuild_index");
+            rebuild.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(final View v) {
+                    v.setEnabled(false);
+                    toast("Reconstruindo índice a partir do Drive…");
+                    new Thread(new Runnable() {
+                        @Override public void run() {
+                            String msg;
+                            try {
+                                msg = DriveStorage
+                                        .rebuildIndexFromDrive(
+                                                MainActivity.this);
+                            } catch (Exception e) {
+                                msg = "Não consegui reconstruir: "
+                                        + e.getMessage();
+                            }
+                            final String fim = msg;
+                            runOnUiThread(new Runnable() {
+                                @Override public void run() {
+                                    toast(fim);
+                                    if (screen == 3) showScreen(3);
+                                }
+                            });
+                        }
+                    }, "nvcat-rebuild-index").start();
+                }
+            });
+            panel.addView(rebuild, matchWrap(10));
+            panel.addView(text("Se as gravações antigas sumiram da "
+                    + "timeline (ex.: reinstalou o app), isto varre "
+                    + "a pasta NV-CAT do Drive e reconstrói o "
+                    + "índice. Os vídeos não são apagados.",
+                    13, muted(), false), matchWrap(4));
+        }
+
         // Convites de familia (15/12/2026): um aparelho grava,
         // todos da familia assistem no NV-CAT Viewer.
         panel.addView(text("Convidar família", 15, fg(), true),
