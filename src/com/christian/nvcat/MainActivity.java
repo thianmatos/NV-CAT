@@ -9270,15 +9270,72 @@ public class MainActivity extends Activity {
             });
             panel.addView(login, matchWrap(12));
         } else {
-            Button out = oneLine(pillButton("Sair da conta Google",
-                    neutralSurface(), fg()), 14);
+            // Estado conectado bem visivel (pedido do Christian,
+            // 15/12): verde com check + e-mail; toque oferece
+            // trocar de conta ou sair (com confirmacao).
+            String emailConta = DriveStorage.accountEmail(this);
+            Button out = oneLine(pillButton(
+                    "\u2713 Google conectado"
+                            + (emailConta.isEmpty() ? ""
+                                    : " \u00b7 " + emailConta),
+                    Color.rgb(46, 125, 50), Color.WHITE), 14);
             out.setTag("drive_logout");
             out.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
-                    DriveStorage.logout(MainActivity.this);
-                    toast("Conta Google desconectada. A fila continua "
-                            + "guardada e retoma no próximo login.");
-                    if (screen == 3) showScreen(3);
+                    String email = DriveStorage.accountEmail(
+                            MainActivity.this);
+                    new android.app.AlertDialog.Builder(
+                            MainActivity.this)
+                            .setTitle("Google conectado")
+                            .setMessage(email.isEmpty()
+                                    ? "Você está conectado ao Google."
+                                    : "Conta conectada: " + email)
+                            .setPositiveButton("Trocar de conta",
+                                    new android.content
+                                            .DialogInterface
+                                            .OnClickListener() {
+                                @Override public void onClick(
+                                        android.content
+                                                .DialogInterface d,
+                                        int w) {
+                                    DriveStorage.logout(
+                                            MainActivity.this);
+                                    Intent i = DriveStorage
+                                            .loginIntent(
+                                                    MainActivity.this);
+                                    if (i == null) {
+                                        toast("Não consegui preparar "
+                                                + "o login Google.");
+                                    } else {
+                                        try { startActivity(i); }
+                                        catch (Exception e) {
+                                            toast("Não consegui abrir "
+                                                    + "o navegador do "
+                                                    + "login.");
+                                        }
+                                    }
+                                    if (screen == 3) showScreen(3);
+                                }
+                            })
+                            .setNegativeButton("Sair",
+                                    new android.content
+                                            .DialogInterface
+                                            .OnClickListener() {
+                                @Override public void onClick(
+                                        android.content
+                                                .DialogInterface d,
+                                        int w) {
+                                    DriveStorage.logout(
+                                            MainActivity.this);
+                                    toast("Conta Google desconectada. "
+                                            + "A fila continua guardada "
+                                            + "e retoma no próximo "
+                                            + "login.");
+                                    if (screen == 3) showScreen(3);
+                                }
+                            })
+                            .setNeutralButton("Cancelar", null)
+                            .show();
                 }
             });
             panel.addView(out, matchWrap(12));

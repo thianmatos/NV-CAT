@@ -101,6 +101,9 @@ public class ViewerActivity extends Activity {
     // 15/12): faixa visivel abaixo do cabecalho ao abrir, sem
     // precisar tocar no logo. A verificacao de rede continua
     // no maximo 1x/dia; o aviso usa o resultado guardado.
+    private final java.util.List<Button> loginButtons =
+            new java.util.ArrayList<Button>();
+    private boolean buscandoEmail = false;
     private LinearLayout updateBanner;
     private TextView updateBannerText;
     private boolean updateBannerDismissed = false;
@@ -204,6 +207,56 @@ public class ViewerActivity extends Activity {
         return b;
     }
 
+    // Botao de login com estado (pedido do Christian, 15/12):
+    // desconectado = "Entrar com Google" preto; conectado =
+    // verde "Google conectado" (+ e-mail), toque oferece
+    // trocar de conta ou sair.
+    private Button botaoLogin() {
+        Button b = pill("Entrar com Google", Color.BLACK, Color.WHITE);
+        b.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { loginClick(); }
+        });
+        loginButtons.add(b);
+        pintarLogin(b);
+        return b;
+    }
+
+    private void pintarLogin(Button b) {
+        if (ViewerDrive.loggedIn(this)) {
+            String email = ViewerDrive.accountEmail(this);
+            b.setText("\u2713 Google conectado"
+                    + (email.isEmpty() ? "" : " \u00b7 " + email));
+            b.setTextColor(Color.WHITE);
+            b.setBackground(round(Color.rgb(46, 125, 50), 24));
+        } else {
+            b.setText("Entrar com Google");
+            b.setTextColor(Color.WHITE);
+            b.setBackground(round(Color.BLACK, 24));
+        }
+    }
+
+    private void refreshLoginButtons() {
+        for (Button b : loginButtons) pintarLogin(b);
+        // Conta logada antes de guardarmos o e-mail: busca 1x.
+        if (ViewerDrive.loggedIn(this)
+                && ViewerDrive.accountEmail(this).isEmpty()
+                && !buscandoEmail) {
+            buscandoEmail = true;
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    ViewerDrive.buscarEmail(ViewerActivity.this);
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            buscandoEmail = false;
+                            for (Button b : loginButtons)
+                                pintarLogin(b);
+                        }
+                    });
+                }
+            }, "viewer-email").start();
+        }
+    }
+
     // Botao de ferramenta da aba Gravacoes nas cores do
     // painel de tela cheia (paleta PTZ): Foto azul/branco,
     // Trecho claro com icone de gravar vermelho, Salvar
@@ -262,6 +315,7 @@ public class ViewerActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        refreshLoginButtons();
         // Voltou da tela de permissao de instalacao com download
         // pronto: abre o instalador.
         if (aguardandoPermissaoInstalar
@@ -526,6 +580,7 @@ public class ViewerActivity extends Activity {
     }
 
     private void buildUi() {
+        loginButtons.clear();
         if (telaCheia) {
             buildTelaCheia();
             return;
@@ -639,10 +694,7 @@ public class ViewerActivity extends Activity {
                 + "deste aparelho.", 14, MUTED, false));
         LinearLayout actions = larguraDp() >= 600
                 ? row() : pagina();
-        Button login = pill("Entrar com Google", Color.BLACK, Color.WHITE);
-        login.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { loginClick(); }
-        });
+        Button login = botaoLogin();
         addSpaced(actions, login);
         Button invite = pill("Aceitar convite", SOFT_PEACH, INK);
         invite.setOnClickListener(new View.OnClickListener() {
@@ -706,10 +758,7 @@ public class ViewerActivity extends Activity {
             }
         });
         addSpaced(actions, familia);
-        Button login = pill("Entrar com Google", Color.BLACK, Color.WHITE);
-        login.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { loginClick(); }
-        });
+        Button login = botaoLogin();
         addSpaced(actions, login);
         Button shareLog = pill("Compartilhar registro (.txt)",
                 SOFT_BLUE, INK);
@@ -1463,10 +1512,41 @@ public class ViewerActivity extends Activity {
             return;
         }
         if (ViewerDrive.loggedIn(this)) {
-            ViewerDrive.logout(this);
-            toast("Saiu do Google.");
-            refreshStatus();
-            carregarLocal();
+            String email = ViewerDrive.accountEmail(this);
+            new AlertDialog.Builder(this)
+                    .setTitle("Google conectado")
+                    .setMessage(email.isEmpty()
+                            ? "Você está conectado ao Google."
+                            : "Conta conectada: " + email)
+                    .setPositiveButton("Trocar de conta",
+                            new android.content.DialogInterface
+                                    .OnClickListener() {
+                        @Override public void onClick(
+                                android.content.DialogInterface d,
+                                int w) {
+                            ViewerDrive.logout(ViewerActivity.this);
+                            refreshLoginButtons();
+                            refreshStatus();
+                            if (!ViewerDrive.iniciarLogin(
+                                    ViewerActivity.this))
+                                toast("Não consegui abrir o login.");
+                        }
+                    })
+                    .setNegativeButton("Sair",
+                            new android.content.DialogInterface
+                                    .OnClickListener() {
+                        @Override public void onClick(
+                                android.content.DialogInterface d,
+                                int w) {
+                            ViewerDrive.logout(ViewerActivity.this);
+                            toast("Saiu do Google.");
+                            refreshLoginButtons();
+                            refreshStatus();
+                            carregarLocal();
+                        }
+                    })
+                    .setNeutralButton("Cancelar", null)
+                    .show();
             return;
         }
         if (!ViewerDrive.iniciarLogin(this))

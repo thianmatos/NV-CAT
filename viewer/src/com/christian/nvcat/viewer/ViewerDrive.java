@@ -41,7 +41,7 @@ public class ViewerDrive {
             "355967520448-qke1rp4kug2mv904f08464nitpb858eb.apps.googleusercontent.com";
 
     private static final String SCOPE =
-            "https://www.googleapis.com/auth/drive.file";
+            "openid email https://www.googleapis.com/auth/drive.file";
     private static final String API = "https://www.googleapis.com/drive/v3";
     private static final String UPLOAD =
             "https://www.googleapis.com/upload/drive/v3";
@@ -85,8 +85,41 @@ public class ViewerDrive {
                 || !prefs(ctx).getString("access_token", "").isEmpty();
     }
 
+    public static String accountEmail(Context ctx) {
+        return prefs(ctx).getString("email", "");
+    }
+
+    // Sai da conta sem apagar o convite da familia nem a pasta
+    // escolhida (SAF): so os tokens/e-mail da sessao.
     public static void logout(Context ctx) {
-        prefs(ctx).edit().clear().apply();
+        prefs(ctx).edit()
+                .remove("access_token").remove("refresh_token")
+                .remove("access_expires_at").remove("email")
+                .remove("pkce_verifier").remove("oauth_state")
+                .apply();
+    }
+
+    // Le o e-mail da conta (userinfo). Bloqueante: fora da UI.
+    // Contas logadas antes desta versao nao tinham o e-mail
+    // guardado; na proxima abertura ele e buscado uma vez.
+    public static String buscarEmail(Context ctx) {
+        String atual = accountEmail(ctx);
+        if (!atual.isEmpty() || !loggedIn(ctx)) return atual;
+        try {
+            String token = accessToken(ctx);
+            if (token == null || token.isEmpty()) return "";
+            JSONObject me = getJson(
+                    "https://openidconnect.googleapis.com/v1/userinfo",
+                    token);
+            String email = me == null ? ""
+                    : me.optString("email", "");
+            if (!email.isEmpty())
+                prefs(ctx).edit().putString("email", email).apply();
+            return email;
+        } catch (Exception e) {
+            DiagLog.log("Viewer e-mail da conta: " + e);
+            return "";
+        }
     }
 
     private static String redirectUri() {
@@ -171,6 +204,7 @@ public class ViewerDrive {
             String refresh = tok.optString("refresh_token", "");
             if (!refresh.isEmpty()) e.putString("refresh_token", refresh);
             e.remove("pkce_verifier").remove("oauth_state").apply();
+            if (loggedIn(ctx)) buscarEmail(ctx);
             return loggedIn(ctx);
         } catch (Exception e) {
             DiagLog.log("Viewer concluir login: " + e);
