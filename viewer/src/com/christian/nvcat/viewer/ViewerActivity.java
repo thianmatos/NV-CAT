@@ -181,6 +181,8 @@ public class ViewerActivity extends Activity {
     private TextView homeStatusText, homeStatusSub;
     private TextView homeUltimasSub, homeArmazenamentoLabel;
     private Button homeVerUltBtn;
+    private LinearLayout homeUltRow, homeUltSyncBox;
+    private TextView homeUltSyncLabel;
     // Estado da sincronizacao p/ o botao "Ver gravacoes"
     // da Home (pedido do Christian, 15/12): 0 sincronizando
     // (vermelho, travado), 1 sincronizado (verde, transitorio),
@@ -1088,9 +1090,31 @@ public class ViewerActivity extends Activity {
         login.setMinHeight(dp(56));
         main.addView(login, matchWrap(0));
 
-        // Ultimas gravacoes
+        // Ultimas gravacoes. Durante a sincronizacao o card
+        // mostra SO o indicador centralizado (pedido do
+        // Christian, 15/12): sem miniatura, titulo ou botao.
         LinearLayout ult = homeCard(page);
+        homeUltSyncBox = new LinearLayout(this);
+        homeUltSyncBox.setOrientation(LinearLayout.VERTICAL);
+        homeUltSyncBox.setGravity(Gravity.CENTER);
+        homeUltSyncBox.setMinimumHeight(dp(118));
+        homeUltSyncLabel = text("Sincronizando...", 16,
+                Color.WHITE, true);
+        homeUltSyncLabel.setGravity(Gravity.CENTER);
+        homeUltSyncLabel.setSingleLine(true);
+        homeUltSyncLabel.setPadding(dp(28), dp(14),
+                dp(28), dp(14));
+        homeUltSyncLabel.setBackground(round(
+                Color.rgb(198, 40, 40), 999));
+        homeUltSyncLabel.setContentDescription(
+                "Sincronizando, aguarde");
+        homeUltSyncBox.addView(homeUltSyncLabel,
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT));
+        ult.addView(homeUltSyncBox, matchWrap(0));
         LinearLayout ultRow = new LinearLayout(this);
+        homeUltRow = ultRow;
         ultRow.setOrientation(w >= 340
                 ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
         ultRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -1114,7 +1138,7 @@ public class ViewerActivity extends Activity {
         homeUltimasSub = text("Carregando...", 14, MUTED, false);
         homeUltimasSub.setPadding(0, dp(4), 0, dp(12));
         ultCol.addView(homeUltimasSub);
-        Button verUlt = pill("\u25b6  Últimas Gravações",
+        Button verUlt = pill("\u25b6  Ver Gravações",
                 STEEL_BLUE, Color.WHITE);
         homeVerUltBtn = verUlt;
         verUlt.setMinHeight(dp(52));
@@ -1410,7 +1434,7 @@ public class ViewerActivity extends Activity {
         pintarBotoesVerGravacoes();
         atualizarHome();
         // Verde "Sincronizado" por um instante, depois o
-        // azul clicavel "Últimas Gravações".
+        // azul clicavel "Ver Gravações".
         ui.postDelayed(new Runnable() {
             @Override public void run() {
                 if (gen == syncGeracao && estadoSyncHome == 1) {
@@ -1423,38 +1447,50 @@ public class ViewerActivity extends Activity {
     }
 
     private void pintarBotoesVerGravacoes() {
+        // Sincronizando/falha/transicao verde: o card fica so
+        // com o indicador centralizado. Pronto: volta o card
+        // normal (miniatura, titulo e botao azul).
+        boolean pronto = estadoSyncHome == 2;
+        if (homeUltRow != null)
+            homeUltRow.setVisibility(pronto
+                    ? View.VISIBLE : View.GONE);
+        if (homeUltSyncBox != null)
+            homeUltSyncBox.setVisibility(pronto
+                    ? View.GONE : View.VISIBLE);
+        if (homeUltSyncLabel != null && !pronto) {
+            if (estadoSyncHome == 1) {
+                homeUltSyncLabel.setText("\u2713 Sincronizado");
+                homeUltSyncLabel.setBackground(round(
+                        Color.rgb(46, 125, 50), 999));
+                homeUltSyncLabel.setContentDescription(
+                        "Sincronizado");
+            } else if (estadoSyncHome == 3) {
+                homeUltSyncLabel.setText("Não sincronizado");
+                homeUltSyncLabel.setBackground(round(
+                        Color.rgb(198, 40, 40), 999));
+                homeUltSyncLabel.setContentDescription(
+                        "Não sincronizado");
+            } else {
+                homeUltSyncLabel.setText("Sincronizando...");
+                homeUltSyncLabel.setBackground(round(
+                        Color.rgb(198, 40, 40), 999));
+                homeUltSyncLabel.setContentDescription(
+                        "Sincronizando, aguarde");
+            }
+            homeUltSyncLabel.setTextColor(Color.WHITE);
+        }
         pintarBotaoVerGravacoes(homeVerUltBtn);
     }
 
     private void pintarBotaoVerGravacoes(Button b) {
         if (b == null) return;
-        int raio = 24;
-        if (estadoSyncHome == 0) {
-            b.setText("Sincronizando");
-            b.setTextColor(Color.WHITE);
-            b.setBackground(round(Color.rgb(198, 40, 40), raio));
-            b.setEnabled(false);
-            b.setContentDescription(
-                    "Sincronizando, aguarde");
-        } else if (estadoSyncHome == 1) {
-            b.setText("\u2713 Sincronizado");
-            b.setTextColor(Color.WHITE);
-            b.setBackground(round(Color.rgb(46, 125, 50), raio));
-            b.setEnabled(false);
-            b.setContentDescription("Sincronizado");
-        } else if (estadoSyncHome == 3) {
-            b.setText("Não sincronizado");
-            b.setTextColor(Color.WHITE);
-            b.setBackground(round(Color.rgb(198, 40, 40), raio));
-            b.setEnabled(false);
-            b.setContentDescription("Não sincronizado");
-        } else {
-            b.setText("\u25b6  Últimas Gravações");
-            b.setTextColor(Color.WHITE);
-            b.setBackground(round(STEEL_BLUE, raio));
-            b.setEnabled(true);
-            b.setContentDescription("Últimas Gravações");
-        }
+        // O botao so aparece no estado pronto; os demais
+        // estados moram no indicador centralizado do card.
+        b.setText("\u25b6  Ver Gravações");
+        b.setTextColor(Color.WHITE);
+        b.setBackground(round(STEEL_BLUE, 24));
+        b.setEnabled(estadoSyncHome == 2);
+        b.setContentDescription("Ver Gravações");
         b.setAlpha(1f);
     }
 
