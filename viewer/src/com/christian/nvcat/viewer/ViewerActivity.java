@@ -4576,11 +4576,22 @@ public class ViewerActivity extends Activity {
         controls.setTag(new Object[]{playPause, seek, posLabel,
                 durLabel});
         final boolean[] scrubbing = {false};
-        final int gen = galeriaGen;
+        // O ticker vive enquanto ESTES controles estiverem na
+        // tela. Antes ele capturava galeriaGen, mas ligar o
+        // player (onSurfaceTextureAvailable ->
+        // pararGaleriaPlayer) incrementa a geracao logo depois
+        // de os controles nascerem: o ticker morria na primeira
+        // volta e a barra/tempo ficavam congelados (15/12).
+        // Desanexado por varias voltas = tela saiu, para.
+        final int[] detachedTicks = {0};
         final Runnable[] ticker = new Runnable[1];
         ticker[0] = new Runnable() {
             @Override public void run() {
-                if (gen != galeriaGen) return;
+                if (seek.isAttachedToWindow()) {
+                    detachedTicks[0] = 0;
+                } else if (++detachedTicks[0] > 20) {
+                    return;
+                }
                 if (galeriaPlayer != null && !scrubbing[0]) {
                     long dur = Math.max(1, galeriaPlayer.durationMs());
                     long pos = Math.min(dur,
