@@ -242,6 +242,10 @@ public class ViewerActivity extends Activity {
     private TextureView texture;
     private TextView videoPlaceholder;
     private boolean aguardandoPlay = true;
+    // Reproduzir apertado, imagem ainda nao pronta:
+    // tela preta com "..." ate o primeiro quadro
+    // (botao ja em Pausar), ai revela (pedido 15/12).
+    private boolean carregandoImagem;
     private Surface surface;
     private SegmentPlayer player;
     private Button playBtn, clipBtn;
@@ -1850,7 +1854,9 @@ public class ViewerActivity extends Activity {
         ph.setGravity(Gravity.CENTER);
         ph.setBackgroundColor(Color.BLACK);
         ph.setPadding(dp(16), dp(16), dp(16), dp(16));
-        ph.setVisibility(aguardandoPlay
+        ph.setText(carregandoImagem ? "..."
+                : "\u25b6  Clique em Reproduzir");
+        ph.setVisibility(aguardandoPlay || carregandoImagem
                 ? View.VISIBLE : View.GONE);
         ph.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
@@ -1868,9 +1874,12 @@ public class ViewerActivity extends Activity {
     }
 
     private void atualizarPlaceholderVideo() {
-        if (videoPlaceholder != null)
-            videoPlaceholder.setVisibility(aguardandoPlay
-                    ? View.VISIBLE : View.GONE);
+        if (videoPlaceholder == null) return;
+        videoPlaceholder.setText(carregandoImagem ? "..."
+                : "\u25b6  Clique em Reproduzir");
+        videoPlaceholder.setVisibility(
+                aguardandoPlay || carregandoImagem
+                        ? View.VISIBLE : View.GONE);
     }
 
     private void buildGravacoes(LinearLayout page) {
@@ -3240,6 +3249,7 @@ public class ViewerActivity extends Activity {
 
     // ---------- reproducao ----------
     private void togglePlay() {
+        if (carregandoImagem) return;
         if (player != null && player.isPlaying()) {
             player.pause();
             tocando = false;
@@ -3264,6 +3274,7 @@ public class ViewerActivity extends Activity {
         }
         atual = null;
         tocando = false;
+        carregandoImagem = false;
         // Troca de canal/dia volta p/ a tela preta com o
         // texto; reconstrucao p/ retomar (girar/tela cheia)
         // nao, pois vai reproduzir de novo em seguida.
@@ -3528,6 +3539,7 @@ public class ViewerActivity extends Activity {
             invalidarPreload("seek longe");
         final int seq = ++carregandoSeq;
         aguardandoPlay = false;
+        carregandoImagem = true;
         atualizarPlaceholderVideo();
         atual = seg;
         playheadMs = seg.inicioMs + offsetMs;
@@ -3577,6 +3589,7 @@ public class ViewerActivity extends Activity {
                     ui.post(new Runnable() {
                         @Override public void run() {
                             if (seq != carregandoSeq) return;
+                            carregandoImagem = false;
                             aguardandoPlay = true;
                             atualizarPlaceholderVideo();
                             status.setText("Não consegui tocar "
@@ -3594,6 +3607,7 @@ public class ViewerActivity extends Activity {
     private void iniciarPlayer(final ViewerDrive.Segmento seg,
                                File arquivo, long offsetMs) {
         if (surface == null) {
+            carregandoImagem = false;
             aguardandoPlay = true;
             atualizarPlaceholderVideo();
             toast("Aguarde a tela de vídeo preparar.");
@@ -3607,10 +3621,19 @@ public class ViewerActivity extends Activity {
                                 .format(new Date(seg.inicioMs)));
             }
             @Override public void onPreparing(boolean preparing) {
-                if (preparing)
+                if (preparing) {
                     status.setText("Preparando imagem...");
+                } else {
+                    // Primeiro quadro pronto (botao em
+                    // Pausar, ou pausado retomando): revela.
+                    carregandoImagem = false;
+                    atualizarPlaceholderVideo();
+                }
             }
             @Override public void onError(String friendly) {
+                carregandoImagem = false;
+                aguardandoPlay = true;
+                atualizarPlaceholderVideo();
                 status.setText(friendly);
             }
             @Override public void onCompletion() {
@@ -3620,6 +3643,7 @@ public class ViewerActivity extends Activity {
                 if (prox != null) reproduzir(prox, 0);
                 else {
                     tocando = false;
+                    carregandoImagem = false;
                     aguardandoPlay = true;
                     atualizarPlaceholderVideo();
                     atualizarBotoesReproducao();
