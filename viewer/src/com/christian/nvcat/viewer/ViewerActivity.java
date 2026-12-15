@@ -76,13 +76,51 @@ import java.util.regex.Pattern;
 // o cliente OAuth do pacote viewer nao existe).
 public class ViewerActivity extends Activity {
 
-    private static final int BG = Color.rgb(217, 230, 242);
-    private static final int CARD = Color.WHITE;
-    private static final int INK = Color.rgb(23, 32, 48);
-    private static final int MUTED = Color.rgb(96, 112, 134);
-    private static final int SOFT_BLUE = Color.rgb(187, 213, 238);
-    private static final int SOFT_PEACH = Color.rgb(252, 222, 190);
+    // Paleta claro/escuro (tema dos Ajustes, 15/12): campos
+    // recalculados por aplicarPaleta() antes de montar a
+    // tela, nos mesmos valores do NV-CAT gravador.
+    private int BG = Color.rgb(217, 230, 242);
+    private int CARD = Color.WHITE;
+    private int INK = Color.rgb(23, 32, 48);
+    private int MUTED = Color.rgb(96, 112, 134);
+    private int SOFT_BLUE = Color.rgb(187, 213, 238);
+    private int SOFT_PEACH = Color.rgb(252, 222, 190);
+    private int SOFT_GREEN = Color.rgb(200, 230, 205);
+    private int CHIP_BG = Color.rgb(219, 229, 240);
     private static final int BLUE = Color.rgb(37, 99, 235);
+
+    // Tema: 0 sistema, 1 claro, 2 escuro (padrao sistema,
+    // como no seletor da referencia dos Ajustes).
+    private boolean isDark() {
+        int mode = prefs().getInt("theme", 0);
+        if (mode == 1) return false;
+        if (mode == 2) return true;
+        return (getResources().getConfiguration().uiMode
+                & android.content.res.Configuration
+                        .UI_MODE_NIGHT_MASK)
+                == android.content.res.Configuration
+                        .UI_MODE_NIGHT_YES;
+    }
+
+    private void aplicarPaleta() {
+        boolean dark = isDark();
+        BG = dark ? Color.rgb(13, 20, 36)
+                : Color.rgb(217, 230, 242);
+        CARD = dark ? Color.rgb(27, 39, 64) : Color.WHITE;
+        CARD_BG = dark ? Color.rgb(24, 35, 58)
+                : Color.rgb(244, 247, 250);
+        INK = dark ? Color.WHITE : Color.rgb(23, 32, 48);
+        MUTED = dark ? Color.rgb(168, 186, 208)
+                : Color.rgb(96, 112, 134);
+        SOFT_BLUE = dark ? Color.rgb(52, 84, 128)
+                : Color.rgb(187, 213, 238);
+        SOFT_PEACH = dark ? Color.rgb(112, 84, 58)
+                : Color.rgb(252, 222, 190);
+        SOFT_GREEN = dark ? Color.rgb(46, 96, 74)
+                : Color.rgb(200, 230, 205);
+        CHIP_BG = dark ? Color.rgb(42, 58, 86)
+                : Color.rgb(219, 229, 240);
+    }
     // Paleta do painel PTZ do NV-CAT (referencia do Christian,
     // 15/12/2026): cartao cinza, azul principal, pilulas claras.
     // Azul e pilula clara sao os mesmos valores do MainActivity
@@ -351,12 +389,27 @@ public class ViewerActivity extends Activity {
         return hs;
     }
 
+    private boolean splashAtivo;
+
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
         DiagLog.init(this);
         MemProfile.init(this);
+        aplicarPaleta();
         diaAtualMs = inicioDoDia(System.currentTimeMillis());
         playheadMs = System.currentTimeMillis();
+        showSplash();
+        ui.postDelayed(new Runnable() {
+            @Override public void run() {
+                if (isFinishing()) return;
+                splashAtivo = false;
+                iniciarApp();
+            }
+        }, 2000);
+    }
+
+    private void iniciarApp() {
+        aplicarPaleta();
         buildUi();
         handleIntent(getIntent());
         refreshStatus();
@@ -368,6 +421,73 @@ public class ViewerActivity extends Activity {
         ui.postDelayed(new Runnable() {
             @Override public void run() { maybeSilentUpdateCheck(); }
         }, 4500);
+    }
+
+    // Splash igual ao gravador / estilo Instagram (pedido do
+    // Christian, 15/12): logo gato-camera no centro, nome
+    // embaixo dele e "By @thianmatos" no rodape. Fundo e
+    // texto acompanham o tema.
+    private void showSplash() {
+        splashAtivo = true;
+        boolean dark = isDark();
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(dark
+                ? Color.rgb(10, 15, 26) : Color.rgb(238, 244, 250));
+        LinearLayout centro = new LinearLayout(this);
+        centro.setOrientation(LinearLayout.VERTICAL);
+        centro.setGravity(Gravity.CENTER_HORIZONTAL);
+        ImageView logo = new ImageView(this);
+        logo.setImageResource(R.drawable.logo_viewer);
+        logo.setAdjustViewBounds(true);
+        logo.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        int screenW = getResources().getDisplayMetrics().widthPixels;
+        int screenH = getResources().getDisplayMetrics().heightPixels;
+        int logoW = Math.min((int) (screenW * 0.46f), dp(190));
+        int logoH = Math.round(logoW * 723f / 533f);
+        int maxH = (int) (screenH * 0.42f);
+        if (logoH > maxH) {
+            logoH = maxH;
+            logoW = Math.round(logoH * 533f / 723f);
+        }
+        centro.addView(logo,
+                new LinearLayout.LayoutParams(logoW, logoH));
+        TextView nome = text("NV-CAT Viewer", 26, INK, true);
+        nome.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams nomeLp =
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT);
+        nomeLp.topMargin = dp(18);
+        centro.addView(nome, nomeLp);
+        FrameLayout.LayoutParams centroLp =
+                new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT);
+        centroLp.gravity = Gravity.CENTER;
+        root.addView(centro, centroLp);
+        TextView credits = text("By @thianmatos", 14, MUTED, false);
+        FrameLayout.LayoutParams cp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        cp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+        cp.bottomMargin = dp(48);
+        root.addView(credits, cp);
+        setContentView(root);
+        if (MemProfile.low()) {
+            logo.setAlpha(1f); nome.setAlpha(1f);
+            credits.setAlpha(1f);
+        } else {
+            logo.setAlpha(0f);
+            logo.setScaleX(0.92f); logo.setScaleY(0.92f);
+            logo.animate().alpha(1f).scaleX(1f).scaleY(1f)
+                    .setDuration(900).start();
+            nome.setAlpha(0f);
+            nome.animate().alpha(1f).setStartDelay(300)
+                    .setDuration(700).start();
+            credits.setAlpha(0f);
+            credits.animate().alpha(1f).setStartDelay(450)
+                    .setDuration(700).start();
+        }
     }
 
     @Override protected void onResume() {
@@ -397,6 +517,8 @@ public class ViewerActivity extends Activity {
     // reproduzindo -- o mesmo segmento na mesma posicao,
     // tocando ou pausado como estava.
     private void reconstruir() {
+        if (splashAtivo) return;
+        aplicarPaleta();
         long zoom = timeline != null ? timeline.getWindowDur()
                 : TimelineMath.ZOOM_LEVELS[2];
         salvarEstadoPlayer();
@@ -596,17 +718,22 @@ public class ViewerActivity extends Activity {
                 aba == 0 ? View.GONE : View.VISIBLE);
         if (aba == 0) atualizarHome();
         if (aba == 2) abrirGaleria();
+        if (aba == 3) atualizarAjustes();
     }
 
     private void pintarNav() {
         if (navBar == null) return;
         String[] labels = {"Home", "Gravações", "Galeria", "Ajustes"};
+        // Galeria na barra: icone de linha no mesmo estilo
+        // dos demais (o ic_galeria colorido fica so dentro
+        // da galeria) -- pedido do Christian, 15/12.
         int[] icons = {R.drawable.ic_nav_home,
-                R.drawable.ic_nav_recordings, R.drawable.ic_galeria,
+                R.drawable.ic_nav_recordings,
+                R.drawable.ic_nav_gallery,
                 R.drawable.ic_nav_settings};
         int[] iconsSel = {R.drawable.ic_nav_home_selected,
                 R.drawable.ic_nav_recordings_selected,
-                R.drawable.ic_galeria,
+                R.drawable.ic_nav_gallery_selected,
                 R.drawable.ic_nav_settings_selected};
         navBar.removeAllViews();
         for (int i = 0; i < labels.length; i++) {
@@ -681,7 +808,11 @@ public class ViewerActivity extends Activity {
         // Cabecalho (sempre visivel, igual ao original)
         LinearLayout head = row();
         ImageView logo = new ImageView(this);
-        logo.setImageResource(R.mipmap.ic_launcher);
+        // Logo gato-camera enviado pelo Christian (15/12),
+        // fundo transparente recortado do original.
+        logo.setImageResource(R.drawable.logo_viewer);
+        logo.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        logo.setAdjustViewBounds(true);
         // Logo clicavel: verifica atualizacao no GitHub
         // (igual ao NV-CAT original).
         logo.setClickable(true);
@@ -766,7 +897,7 @@ public class ViewerActivity extends Activity {
     // Google, botao grande, ultimas gravacoes, conexoes e
     // familia, armazenamento e resumo. Responsivo: colunas
     // viram pilha em tela estreita, texto quebra, nada corta.
-    private static final int CARD_BG = Color.rgb(244, 247, 250);
+    private int CARD_BG = Color.rgb(244, 247, 250);
     private static final int STEEL_BLUE = Color.rgb(53, 94, 140);
     private static final int GREEN_OK = Color.rgb(46, 160, 67);
 
@@ -793,7 +924,7 @@ public class ViewerActivity extends Activity {
         // Pilula de status sincronizado + sublinha
         LinearLayout pillStatus = row();
         pillStatus.setBackground(round(
-                Color.argb(140, 255, 255, 255), 999));
+                CARD, 999));
         pillStatus.setPadding(dp(14), dp(8), dp(14), dp(8));
         homeStatusDot = new View(this);
         homeStatusDot.setBackground(round(GREEN_OK, 999));
@@ -849,7 +980,7 @@ public class ViewerActivity extends Activity {
                 ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
         ultRow.setGravity(Gravity.CENTER_VERTICAL);
         FrameLayout thumb = new FrameLayout(this);
-        thumb.setBackground(round(Color.rgb(219, 229, 240), 18));
+        thumb.setBackground(round(CHIP_BG, 18));
         ImageView play = homeIcon(R.drawable.ic_play_circle, 52);
         FrameLayout.LayoutParams playLp =
                 new FrameLayout.LayoutParams(dp(52), dp(52),
@@ -933,7 +1064,7 @@ public class ViewerActivity extends Activity {
         arm.addView(text("Armazenamento & Dispositivos",
                 17, INK, true));
         LinearLayout fonte = row();
-        fonte.setBackground(round(Color.rgb(207, 224, 242), 18));
+        fonte.setBackground(round(CHIP_BG, 18));
         fonte.setPadding(dp(16), dp(14), dp(16), dp(14));
         fonte.setClickable(true);
         fonte.setFocusable(true);
@@ -1040,7 +1171,7 @@ public class ViewerActivity extends Activity {
                 : "Você é convidado";
         if (homeInviteBox != null) {
             homeInviteBox.setBackground(round(aceito
-                    ? Color.rgb(200, 230, 205) : SOFT_PEACH, 20));
+                    ? SOFT_GREEN : SOFT_PEACH, 20));
             homeInviteTitle.setText(aceito
                     ? "\u2713 Convite aceito" : "Aceitar convite");
             homeInviteSub.setText(aceito ? casa
@@ -1055,7 +1186,7 @@ public class ViewerActivity extends Activity {
             b.setText(aceito ? "\u2713 Convite aceito \u00b7 " + casa
                     : "Aceitar convite");
             b.setBackground(round(aceito
-                    ? Color.rgb(200, 230, 205) : SOFT_PEACH, 24));
+                    ? SOFT_GREEN : SOFT_PEACH, 24));
             b.setTextColor(INK);
         }
     }
@@ -1107,7 +1238,7 @@ public class ViewerActivity extends Activity {
         String nome = nomePastaAmigavel();
         if (homeFamiliaBox != null) {
             homeFamiliaBox.setBackground(round(ok
-                    ? Color.rgb(200, 230, 205) : SOFT_PEACH, 20));
+                    ? SOFT_GREEN : SOFT_PEACH, 20));
             homeFamiliaTitle.setText(escolhida
                     ? "\u2713 Pasta escolhida"
                     : acessivel ? "\u2713 Pasta da família"
@@ -1131,7 +1262,7 @@ public class ViewerActivity extends Activity {
                     ? "\u2713 Pasta da família acessível"
                     : "Escolher pasta da família");
             b.setBackground(round(ok
-                    ? Color.rgb(200, 230, 205) : SOFT_PEACH, 24));
+                    ? SOFT_GREEN : SOFT_PEACH, 24));
             b.setTextColor(INK);
         }
     }
@@ -1197,7 +1328,7 @@ public class ViewerActivity extends Activity {
             TextView chip = text(c, 13, INK, false);
             chip.setSingleLine(true);
             chip.setBackground(round(
-                    Color.rgb(219, 229, 240), 999));
+                    CHIP_BG, 999));
             chip.setPadding(dp(14), dp(7), dp(14), dp(7));
             LinearLayout.LayoutParams lp =
                     new LinearLayout.LayoutParams(
@@ -1206,12 +1337,154 @@ public class ViewerActivity extends Activity {
             lp.rightMargin = dp(8);
             homeResumoBox.addView(chip, lp);
         }
+        atualizarAjustes();
+    }
+
+    // ---------- Ajustes em cards (referencia 15/12) ----------
+    // Tema / Sincronizacao e Conta / Aparelho e Rede Local /
+    // Logs e Registros / Sobre, com icones de linha e estado
+    // real (Google, pasta, convite, site local). Responsivo:
+    // botoes lado a lado viram pilha em tela estreita.
+    private TextView ajustesStatusText, ajustesSiteText;
+    private Button ajustesSiteBtn;
+
+    private LinearLayout ajustesTitulo(LinearLayout card,
+                                       int iconRes, String titulo) {
+        LinearLayout row = row();
+        ImageView icon = homeIcon(iconRes, 24);
+        icon.setColorFilter(INK);
+        row.addView(icon);
+        TextView t = text(titulo, 17, INK, true);
+        t.setPadding(dp(10), 0, 0, 0);
+        row.addView(t, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        card.addView(row);
+        return row;
+    }
+
+    private void botaoComIcone(Button b, int iconRes) {
+        Drawable icon = getResources().getDrawable(iconRes).mutate();
+        icon.setTint(INK);
+        icon.setBounds(0, 0, dp(20), dp(20));
+        b.setCompoundDrawables(icon, null, null, null);
+        b.setCompoundDrawablePadding(dp(8));
+    }
+
+    private LinearLayout.LayoutParams wrapEsquerda(int topDp) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.gravity = Gravity.START;
+        lp.topMargin = dp(topDp);
+        return lp;
+    }
+
+    private void atualizarAjustes() {
+        if (ajustesStatusText != null && status != null)
+            ajustesStatusText.setText(status.getText());
+        String presenca = presenceLabel == null ? ""
+                : presenceLabel.getText().toString();
+        boolean siteAtivo = presenca.startsWith("Site local ativo");
+        if (ajustesSiteText != null)
+            ajustesSiteText.setText(presenca.isEmpty()
+                    ? "Site local: sem informação do gravador."
+                    : presenca);
+        if (ajustesSiteBtn != null)
+            ajustesSiteBtn.setVisibility(siteAtivo
+                    ? View.GONE : View.VISIBLE);
+        for (Button b : loginButtons) pintarLogin(b);
     }
 
     private void buildAjustes(LinearLayout page) {
-        page.addView(text("Ajustes", 20, INK, true));
-        LinearLayout actions = pagina();
-        Button refresh = pill("Atualizar gravações", SOFT_BLUE, INK);
+        int w = larguraDp();
+        TextView titulo = text("Ajustes", 24, INK, true);
+        titulo.setPadding(0, dp(14), 0, 0);
+        page.addView(titulo);
+
+        // Tema do aplicativo: Escuro / Claro / Sistema,
+        // funcional (paleta inteira acompanha).
+        LinearLayout tema = homeCard(page);
+        ajustesTitulo(tema, R.drawable.ic_palette,
+                "Tema do aplicativo");
+        int mode = prefs().getInt("theme", 0);
+        String[] nomes = {"Escuro", "Claro", "Sistema"};
+        int[] modos = {2, 1, 0};
+        int[] temaIcons = {R.drawable.ic_moon,
+                R.drawable.ic_sun, R.drawable.ic_phone};
+        LinearLayout seg = new LinearLayout(this);
+        seg.setOrientation(w >= 340
+                ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+        GradientDrawable segBg = round(Color.TRANSPARENT, 999);
+        segBg.setStroke(dp(1), MUTED);
+        seg.setBackground(segBg);
+        seg.setPadding(dp(4), dp(4), dp(4), dp(4));
+        for (int i = 0; i < nomes.length; i++) {
+            final int m = modos[i];
+            boolean sel = mode == m;
+            Button b = pill(nomes[i],
+                    sel ? SOFT_BLUE : Color.TRANSPARENT, INK);
+            b.setTextSize(14);
+            if (sel) b.setTypeface(
+                    android.graphics.Typeface.DEFAULT_BOLD);
+            b.setMinHeight(dp(46));
+            botaoComIcone(b, temaIcons[i]);
+            b.setContentDescription("Tema " + nomes[i]
+                    + (sel ? ", selecionado" : ""));
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    if (prefs().getInt("theme", 0) == m) return;
+                    prefs().edit().putInt("theme", m).apply();
+                    DiagLog.log("Viewer tema -> " + m);
+                    reconstruir();
+                }
+            });
+            LinearLayout.LayoutParams lp = w >= 340
+                    ? new LinearLayout.LayoutParams(0,
+                            ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    : matchWrap(i == 0 ? 0 : 4);
+            seg.addView(b, lp);
+        }
+        tema.addView(seg, matchWrap(14));
+        TextView temaDesc = text("Ajustar o visual do aplicativo.",
+                13, MUTED, false);
+        temaDesc.setPadding(0, dp(10), 0, 0);
+        tema.addView(temaDesc);
+
+        // Sincronizacao e Conta
+        LinearLayout sinc = homeCard(page);
+        ajustesTitulo(sinc, R.drawable.ic_cloud,
+                "Sincronização e Conta");
+        Button login = botaoLogin();
+        login.setMinHeight(dp(48));
+        sinc.addView(login, wrapEsquerda(14));
+        Button familia = pill("Escolher pasta da família",
+                SOFT_PEACH, INK);
+        familia.setMinHeight(dp(48));
+        familia.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                escolherPastaFamilia();
+            }
+        });
+        familiaButtons.add(familia);
+        pintarPasta();
+        sinc.addView(familia, wrapEsquerda(10));
+        Button invite = pill("Aceitar convite", SOFT_PEACH, INK);
+        invite.setMinHeight(dp(48));
+        invite.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                aceitarConvite();
+            }
+        });
+        inviteButtons.add(invite);
+        pintarConvite();
+        sinc.addView(invite, wrapEsquerda(10));
+        ajustesStatusText = text("", 14, MUTED, false);
+        ajustesStatusText.setPadding(0, dp(14), 0, 0);
+        sinc.addView(ajustesStatusText);
+        Button refresh = pill("Atualizar gravações",
+                SOFT_BLUE, INK);
+        refresh.setMinHeight(dp(54));
+        botaoComIcone(refresh, R.drawable.ic_refresh);
         refresh.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (ViewerSaf.temPasta(ViewerActivity.this))
@@ -1222,40 +1495,48 @@ public class ViewerActivity extends Activity {
                 mostrarAba(1);
             }
         });
-        addSpaced(actions, refresh);
-        Button siteLocal = pill("Ativar site local", SOFT_PEACH, INK);
-        siteLocal.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { ativarSiteLocal(); }
-        });
-        addSpaced(actions, siteLocal);
-        Button invite = pill("Aceitar convite", SOFT_PEACH, INK);
-        invite.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { aceitarConvite(); }
-        });
-        inviteButtons.add(invite);
-        pintarConvite();
-        addSpaced(actions, invite);
-        Button familia = pill("Escolher pasta da família",
+        sinc.addView(refresh, matchWrap(14));
+
+        // Aparelho e Rede Local
+        LinearLayout rede = homeCard(page);
+        ajustesTitulo(rede, R.drawable.ic_wifi,
+                "Aparelho e Rede Local");
+        LinearLayout siteRow = row();
+        siteRow.addView(homeIcon(R.drawable.ic_warning, 22));
+        ajustesSiteText = text("", 14, MUTED, false);
+        ajustesSiteText.setPadding(dp(10), 0, 0, 0);
+        siteRow.addView(ajustesSiteText,
+                new LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        rede.addView(siteRow, matchWrap(14));
+        ajustesSiteBtn = pill("Ativar site local",
                 SOFT_PEACH, INK);
-        familia.setOnClickListener(new View.OnClickListener() {
+        ajustesSiteBtn.setMinHeight(dp(54));
+        botaoComIcone(ajustesSiteBtn, R.drawable.ic_toggle);
+        ajustesSiteBtn.setOnClickListener(
+                new View.OnClickListener() {
             @Override public void onClick(View v) {
-                escolherPastaFamilia();
+                ativarSiteLocal();
             }
         });
-        familiaButtons.add(familia);
-        pintarPasta();
-        addSpaced(actions, familia);
-        Button login = botaoLogin();
-        addSpaced(actions, login);
+        rede.addView(ajustesSiteBtn, matchWrap(14));
+
+        // Logs e Registros
+        LinearLayout logs = homeCard(page);
+        ajustesTitulo(logs, R.drawable.ic_doc_log,
+                "Logs e Registros");
         Button shareLog = pill("Compartilhar registro (.txt)",
                 SOFT_BLUE, INK);
+        shareLog.setMinHeight(dp(54));
+        botaoComIcone(shareLog, R.drawable.ic_share);
         shareLog.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 compartilharRegistro();
             }
         });
-        addSpaced(actions, shareLog);
         Button copyLog = pill("Copiar registro", SOFT_BLUE, INK);
+        copyLog.setMinHeight(dp(54));
+        botaoComIcone(copyLog, R.drawable.ic_copy);
         copyLog.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 String all = DiagLog.all();
@@ -1268,12 +1549,37 @@ public class ViewerActivity extends Activity {
                         + " caracteres). Cole na conversa.");
             }
         });
-        addSpaced(actions, copyLog);
-        page.addView(actions);
-        page.addView(text("NV-CAT Viewer · By @thianmatos\n"
+        if (w >= 560) {
+            LinearLayout logRow = row();
+            LinearLayout.LayoutParams a = new LinearLayout
+                    .LayoutParams(0,
+                            ViewGroup.LayoutParams.WRAP_CONTENT, 1.4f);
+            a.rightMargin = dp(6);
+            logRow.addView(shareLog, a);
+            LinearLayout.LayoutParams b = new LinearLayout
+                    .LayoutParams(0,
+                            ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            b.leftMargin = dp(6);
+            logRow.addView(copyLog, b);
+            logs.addView(logRow, matchWrap(14));
+        } else {
+            logs.addView(shareLog, matchWrap(14));
+            logs.addView(copyLog, matchWrap(10));
+        }
+
+        // Sobre
+        LinearLayout sobre = homeCard(page);
+        ajustesTitulo(sobre, R.drawable.ic_info,
+                "Sobre o NV-CAT Viewer");
+        TextView sobreTxt = text("NV-CAT Viewer · By @thianmatos\n"
                 + "Só assistir: sem ao vivo, sem gravar câmeras. "
                 + "As gravações ficam no seu aparelho ou no seu "
-                + "Google Drive.", 13, MUTED, false));
+                + "Google Drive.\nVersão " + appVersion(),
+                14, MUTED, false);
+        sobreTxt.setPadding(0, dp(12), 0, 0);
+        sobreTxt.setLineSpacing(0, 1.25f);
+        sobre.addView(sobreTxt);
+        atualizarAjustes();
     }
 
     private void buildGravacoes(LinearLayout page) {
@@ -3749,29 +4055,29 @@ public class ViewerActivity extends Activity {
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackground(round(Color.WHITE, 28));
+        card.setBackground(round(CARD, 28));
         boolean compact = !isTv() && (alturaDp() < 640 || larguraDp() < 360);
         card.setPadding(dp(compact ? 20 : 28), dp(compact ? 16 : 24), dp(compact ? 20 : 28), dp(compact ? 16 : 24));
         ImageView logo = new ImageView(this);
-        logo.setImageResource(R.drawable.splash_black);
+        logo.setImageResource(R.drawable.logo_viewer);
         logo.setAdjustViewBounds(true);
         logo.setScaleType(ImageView.ScaleType.FIT_CENTER);
         int lw = dp(isTv() ? 56 : compact ? 40 : 64);
         LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(
-                lw, Math.round(lw * 833f / 547f));
+                lw, Math.round(lw * 723f / 533f));
         llp.gravity = Gravity.CENTER_HORIZONTAL;
         card.addView(logo, llp);
         TextView title = new TextView(this);
         title.setText("Atualização baixada");
         title.setTextSize(isTv() ? 26 : compact ? 19 : 23);
-        title.setTextColor(Color.rgb(17, 24, 39));
+        title.setTextColor(INK);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setGravity(Gravity.CENTER);
         card.addView(title, matchWrap(14));
         TextView sub = new TextView(this);
         sub.setText("A v" + ver + " já foi baixada e ainda não foi instalada.");
         sub.setTextSize(isTv() ? 17 : 15);
-        sub.setTextColor(Color.rgb(55, 65, 81));
+        sub.setTextColor(MUTED);
         sub.setGravity(Gravity.CENTER);
         card.addView(sub, matchWrap(10));
         final Button install = pill("Instalar agora",
@@ -3984,7 +4290,7 @@ public class ViewerActivity extends Activity {
             }
         };
         card.setOrientation(LinearLayout.VERTICAL);
-        GradientDrawable cardBg = round(Color.WHITE, 28);
+        GradientDrawable cardBg = round(CARD, 28);
         cardBg.setStroke(dp(1), Color.rgb(226, 232, 240));
         card.setBackground(cardBg);
         card.setPadding(dp(isTv() ? 40 : compact ? 20 : 26),
@@ -3994,11 +4300,11 @@ public class ViewerActivity extends Activity {
         if (isTv()) card.setElevation(dp(12));
 
         ImageView logo = new ImageView(this);
-        logo.setImageResource(R.drawable.splash_black);
+        logo.setImageResource(R.drawable.logo_viewer);
         logo.setAdjustViewBounds(true);
         logo.setScaleType(ImageView.ScaleType.FIT_CENTER);
         int logoW = dp(isTv() ? 56 : compact ? 44 : 64);
-        int logoH = Math.round(logoW * 833f / 547f);
+        int logoH = Math.round(logoW * 723f / 533f);
         LinearLayout.LayoutParams logoLp =
                 new LinearLayout.LayoutParams(logoW, logoH);
         logoLp.gravity = Gravity.CENTER_HORIZONTAL;
@@ -4007,7 +4313,7 @@ public class ViewerActivity extends Activity {
         TextView title = new TextView(this);
         title.setText("Nova atualização disponível");
         title.setTextSize(isTv() ? 26 : compact ? 20 : 23);
-        title.setTextColor(Color.rgb(17, 24, 39));
+        title.setTextColor(INK);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams titleLp = matchWrap(isTv() ? 10 : compact ? 10 : 16);
@@ -4035,7 +4341,7 @@ public class ViewerActivity extends Activity {
         TextView notesTitle = new TextView(this);
         notesTitle.setText("O que há de novo:");
         notesTitle.setTextSize(isTv() ? 17 : 16);
-        notesTitle.setTextColor(Color.rgb(17, 24, 39));
+        notesTitle.setTextColor(INK);
         notesTitle.setTypeface(Typeface.DEFAULT_BOLD);
         notes.addView(notesTitle);
         for (String bullet : releaseBullets(body)) {
@@ -4134,18 +4440,18 @@ public class ViewerActivity extends Activity {
         dialog.setCancelable(false);
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackground(round(Color.WHITE, 28));
+        card.setBackground(round(CARD, 28));
         card.setPadding(dp(28), dp(24), dp(28), dp(24));
         TextView title = new TextView(this);
         title.setText("Baixando atualização…");
         title.setTextSize(20);
-        title.setTextColor(Color.rgb(17, 24, 39));
+        title.setTextColor(INK);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         card.addView(title);
         final TextView pct = new TextView(this);
         pct.setText("0%");
         pct.setTextSize(28);
-        pct.setTextColor(Color.rgb(17, 24, 39));
+        pct.setTextColor(INK);
         pct.setTypeface(Typeface.DEFAULT_BOLD);
         pct.setGravity(Gravity.CENTER);
         card.addView(pct, matchWrap(14));
