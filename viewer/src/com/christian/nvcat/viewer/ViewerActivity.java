@@ -128,6 +128,9 @@ public class ViewerActivity extends Activity {
     private static final int PTZ_GRAY = Color.rgb(112, 113, 117);
     private static final int PTZ_BLUE = Color.rgb(106, 154, 205);
     private static final int PTZ_LIGHT = Color.rgb(232, 236, 242);
+    // Texto/icone sobre pilula clara: sempre escuro, mesmo
+    // no tema escuro (INK vira branco e sumia no claro).
+    private static final int PTZ_INK = Color.rgb(23, 32, 48);
 
     private final Handler ui = new Handler(Looper.getMainLooper());
 
@@ -443,11 +446,11 @@ public class ViewerActivity extends Activity {
         int screenW = getResources().getDisplayMetrics().widthPixels;
         int screenH = getResources().getDisplayMetrics().heightPixels;
         int logoW = Math.min((int) (screenW * 0.46f), dp(190));
-        int logoH = Math.round(logoW * 723f / 533f);
+        int logoH = Math.round(logoW * 2145f / 1576f);
         int maxH = (int) (screenH * 0.42f);
         if (logoH > maxH) {
             logoH = maxH;
-            logoW = Math.round(logoH * 533f / 723f);
+            logoW = Math.round(logoH * 1576f / 2145f);
         }
         centro.addView(logo,
                 new LinearLayout.LayoutParams(logoW, logoH));
@@ -913,6 +916,12 @@ public class ViewerActivity extends Activity {
     private ImageView homeIcon(int res, int sizeDp) {
         ImageView iv = new ImageView(this);
         iv.setImageResource(res);
+        // Icones de linha nascem escuros no vetor: tingir
+        // com INK pra nao sumirem nos cards do tema escuro
+        // (alerta e play ja tem cor propria).
+        if (res != R.drawable.ic_warning
+                && res != R.drawable.ic_play_circle)
+            iv.setColorFilter(INK);
         iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
         iv.setLayoutParams(new LinearLayout.LayoutParams(
                 dp(sizeDp), dp(sizeDp)));
@@ -1177,7 +1186,8 @@ public class ViewerActivity extends Activity {
             homeInviteSub.setText(aceito ? casa
                     : "Colar código do convite");
             homeInviteIcon.setColorFilter(aceito
-                    ? Color.rgb(46, 125, 50) : Color.TRANSPARENT);
+                    ? (isDark() ? Color.rgb(129, 199, 132)
+                            : Color.rgb(46, 125, 50)) : INK);
             homeInviteBox.setContentDescription(aceito
                     ? "Convite aceito: " + casa
                     : "Aceitar convite");
@@ -1248,7 +1258,8 @@ public class ViewerActivity extends Activity {
                     ? "NV-CAT \u00b7 acessível pelo Google Drive"
                     : "Escolher pasta da família");
             homeFamiliaIcon.setColorFilter(ok
-                    ? Color.rgb(46, 125, 50) : Color.TRANSPARENT);
+                    ? (isDark() ? Color.rgb(129, 199, 132)
+                            : Color.rgb(46, 125, 50)) : INK);
             homeFamiliaBox.setContentDescription(escolhida
                     ? "Pasta da família escolhida: " + nome
                     : acessivel
@@ -1363,11 +1374,16 @@ public class ViewerActivity extends Activity {
     }
 
     private void botaoComIcone(Button b, int iconRes) {
+        botaoComIcone(b, iconRes, 20, 8);
+    }
+
+    private void botaoComIcone(Button b, int iconRes,
+                               int iconDp, int padDp) {
         Drawable icon = getResources().getDrawable(iconRes).mutate();
         icon.setTint(INK);
-        icon.setBounds(0, 0, dp(20), dp(20));
+        icon.setBounds(0, 0, dp(iconDp), dp(iconDp));
         b.setCompoundDrawables(icon, null, null, null);
-        b.setCompoundDrawablePadding(dp(8));
+        b.setCompoundDrawablePadding(dp(padDp));
     }
 
     private LinearLayout.LayoutParams wrapEsquerda(int topDp) {
@@ -1424,10 +1440,12 @@ public class ViewerActivity extends Activity {
             Button b = pill(nomes[i],
                     sel ? SOFT_BLUE : Color.TRANSPARENT, INK);
             b.setTextSize(14);
+            b.setSingleLine(true);
+            b.setPadding(dp(6), dp(8), dp(6), dp(8));
             if (sel) b.setTypeface(
                     android.graphics.Typeface.DEFAULT_BOLD);
             b.setMinHeight(dp(46));
-            botaoComIcone(b, temaIcons[i]);
+            botaoComIcone(b, temaIcons[i], 18, 5);
             b.setContentDescription("Tema " + nomes[i]
                     + (sel ? ", selecionado" : ""));
             b.setOnClickListener(new View.OnClickListener() {
@@ -1703,9 +1721,9 @@ public class ViewerActivity extends Activity {
             @Override public void onClick(View v) { tirarFoto(); }
         });
         addSpaced(tools, foto);
-        clipBtn = pill("Gravar trecho", PTZ_LIGHT, INK);
+        clipBtn = pill("Gravar trecho", PTZ_LIGHT, PTZ_INK);
         pintarBotaoFerramenta(clipBtn, R.drawable.ic_record,
-                Color.rgb(239, 83, 80), PTZ_LIGHT, INK);
+                Color.rgb(239, 83, 80), PTZ_LIGHT, PTZ_INK);
         clipBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { trechoClick(); }
         });
@@ -1759,7 +1777,8 @@ public class ViewerActivity extends Activity {
         tlCard.setBackground(round(CARD, 16));
         tlCard.setPadding(dp(8), dp(8), dp(8), dp(8));
         timeline = new TimelineView(this);
-        timeline.setColors(Color.rgb(226, 238, 250), BLUE,
+        timeline.setColors(isDark() ? Color.rgb(38, 54, 84)
+                : Color.rgb(226, 238, 250), BLUE,
                 Color.rgb(211, 47, 47), MUTED, Color.rgb(211, 47, 47));
         timeline.setListener(new TimelineView.Listener() {
             @Override public void onScrub(long timeMs) {
@@ -1774,7 +1793,8 @@ public class ViewerActivity extends Activity {
         tlCard.addView(timeline, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(110)));
         TimelineScrollBar bar = new TimelineScrollBar(this);
-        bar.bind(timeline, Color.rgb(203, 220, 238), INK);
+        bar.bind(timeline, isDark() ? Color.rgb(52, 84, 128)
+                : Color.rgb(203, 220, 238), INK);
         timeline.setScrollBar(bar);
         tlCard.addView(bar, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(44)));
@@ -1957,7 +1977,7 @@ public class ViewerActivity extends Activity {
         });
         clipBtn = botaoPainelFs("Gravar trecho",
                 R.drawable.ic_record, Color.rgb(239, 83, 80),
-                PTZ_LIGHT, INK);
+                PTZ_LIGHT, PTZ_INK);
         clipBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 trechoClick();
@@ -1965,7 +1985,7 @@ public class ViewerActivity extends Activity {
             }
         });
         playBtn = botaoPainelFs("Reproduzir",
-                R.drawable.ic_play, INK, PTZ_LIGHT, INK);
+                R.drawable.ic_play, PTZ_INK, PTZ_LIGHT, PTZ_INK);
         playBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 togglePlay();
@@ -1973,8 +1993,8 @@ public class ViewerActivity extends Activity {
             }
         });
         Button minimizar = botaoPainelFs("Minimizar",
-                R.drawable.ic_fullscreen_exit, INK,
-                PTZ_LIGHT, INK);
+                R.drawable.ic_fullscreen_exit, PTZ_INK,
+                PTZ_LIGHT, PTZ_INK);
         minimizar.setContentDescription(
                 "Minimizar, sair da tela cheia");
         minimizar.setOnClickListener(new View.OnClickListener() {
@@ -2014,7 +2034,7 @@ public class ViewerActivity extends Activity {
                 pintarBotaoFs(playBtn,
                         tocandoAgora ? R.drawable.ic_pause
                                 : R.drawable.ic_play,
-                        INK, PTZ_LIGHT, INK);
+                        PTZ_INK, PTZ_LIGHT, PTZ_INK);
             } else {
                 playBtn.setText(tocandoAgora ? "❚❚ Pausar"
                         : "▶ Reproduzir");
@@ -2032,7 +2052,7 @@ public class ViewerActivity extends Activity {
                             Color.WHITE, PTZ_BLUE, Color.WHITE);
                 else
                     pintarBotaoFs(clipBtn, R.drawable.ic_record,
-                            Color.rgb(239, 83, 80), PTZ_LIGHT, INK);
+                            Color.rgb(239, 83, 80), PTZ_LIGHT, PTZ_INK);
             } else {
                 clipBtn.setText(gravandoTrecho
                         ? "Salvar trecho"
@@ -2044,7 +2064,7 @@ public class ViewerActivity extends Activity {
                 else
                     pintarBotaoFerramenta(clipBtn,
                             R.drawable.ic_record,
-                            Color.rgb(239, 83, 80), PTZ_LIGHT, INK);
+                            Color.rgb(239, 83, 80), PTZ_LIGHT, PTZ_INK);
             }
         }
     }
@@ -4064,7 +4084,7 @@ public class ViewerActivity extends Activity {
         logo.setScaleType(ImageView.ScaleType.FIT_CENTER);
         int lw = dp(isTv() ? 56 : compact ? 40 : 64);
         LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(
-                lw, Math.round(lw * 723f / 533f));
+                lw, Math.round(lw * 2145f / 1576f));
         llp.gravity = Gravity.CENTER_HORIZONTAL;
         card.addView(logo, llp);
         TextView title = new TextView(this);
@@ -4291,7 +4311,9 @@ public class ViewerActivity extends Activity {
         };
         card.setOrientation(LinearLayout.VERTICAL);
         GradientDrawable cardBg = round(CARD, 28);
-        cardBg.setStroke(dp(1), Color.rgb(226, 232, 240));
+        cardBg.setStroke(dp(1), isDark()
+                ? Color.rgb(52, 72, 104)
+                : Color.rgb(226, 232, 240));
         card.setBackground(cardBg);
         card.setPadding(dp(isTv() ? 40 : compact ? 20 : 26),
                 dp(isTv() ? 22 : compact ? 18 : 28),
@@ -4304,7 +4326,7 @@ public class ViewerActivity extends Activity {
         logo.setAdjustViewBounds(true);
         logo.setScaleType(ImageView.ScaleType.FIT_CENTER);
         int logoW = dp(isTv() ? 56 : compact ? 44 : 64);
-        int logoH = Math.round(logoW * 723f / 533f);
+        int logoH = Math.round(logoW * 2145f / 1576f);
         LinearLayout.LayoutParams logoLp =
                 new LinearLayout.LayoutParams(logoW, logoH);
         logoLp.gravity = Gravity.CENTER_HORIZONTAL;
@@ -4335,7 +4357,7 @@ public class ViewerActivity extends Activity {
 
         LinearLayout notes = new LinearLayout(this);
         notes.setOrientation(LinearLayout.VERTICAL);
-        notes.setBackground(round(Color.rgb(241, 245, 249), 18));
+        notes.setBackground(round(CHIP_BG, 18));
         notes.setPadding(dp(compact ? 14 : 18), dp(compact ? 10 : 14),
                 dp(compact ? 14 : 18), dp(compact ? 10 : 14));
         TextView notesTitle = new TextView(this);
@@ -4348,7 +4370,7 @@ public class ViewerActivity extends Activity {
             TextView b = new TextView(this);
             b.setText("•  " + bullet);
             b.setTextSize(isTv() ? 16 : 15);
-            b.setTextColor(Color.rgb(31, 41, 55));
+            b.setTextColor(MUTED);
             LinearLayout.LayoutParams blp = matchWrap(6);
             notes.addView(b, blp);
         }
