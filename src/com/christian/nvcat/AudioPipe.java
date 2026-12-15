@@ -106,24 +106,17 @@ public class AudioPipe {
                     pcm[i * 2 + 1] = (byte) ((v >> 8) & 0xFF);
                 }
                 if (!muted) playPcm(pcm);
-                // v1.21: sincronia com o video. O relogio do audio
-                // e a contagem de amostras; se um pacote atrasa ou
-                // se perde na rede, sem preencher o buraco o audio
-                // inteiro adianta em relacao ao video (campo 14/12:
-                // "atrasado ou adiantado"). Preenche com silencio o
-                // tempo que faltou, ancorado na parede.
+                // TCP interleaved nao perde pacote: gap de chegada
+                // e jitter, nao buraco de amostras. Preencher com
+                // silencio somava atraso permanente a cada stall
+                // (catraca v1.21). Timeline = contagem de amostras.
                 long agora = System.nanoTime();
-                long durPacoteNs = (long) len * 1000000000L
-                        / sampleRate / channels;
-                if (nextPcmNano != 0 && agora > nextPcmNano + 40000000L) {
-                    long faltaNs = Math.min(agora - nextPcmNano,
-                            2000000000L);
-                    int amostrasSilencio = (int) (faltaNs * sampleRate
-                            / 1000000000L) * channels;
-                    if (amostrasSilencio > 0)
-                        encodePcm(new byte[amostrasSilencio * 2]);
+                if (firstPcmNano != 0) {
+                    long timelineNano = firstPcmNano
+                            + pcmSamplesFed * 1000000000L / sampleRate;
+                    if (timelineNano > agora + 250000000L)
+                        firstPcmNano -= timelineNano - agora;
                 }
-                nextPcmNano = Math.max(nextPcmNano, agora) + durPacoteNs;
                 encodePcm(pcm);
             } else if (codec == CODEC_AAC) {
                 List<byte[]> aus = parseAacAus(data, offset, len);
@@ -230,17 +223,19 @@ public class AudioPipe {
                 DiagLog.log("Audio: codificador AAC " + sampleRate
                         + "Hz x" + channels + " para gravacao.");
             }
-            int idx = encoder.dequeueInputBuffer(0);
-            if (idx < 0) {
-                pcmSamplesFed += pcm.length / 2 / channels;
-            } else {
+            int off = 0;
+            while (off < pcm.length) {
+                int idx = encoder.dequeueInputBuffer(10000);
+                if (idx < 0) { drainEncoder(); continue; }
                 ByteBuffer buf = encoder.getInputBuffer(idx);
                 buf.clear();
-                int n = Math.min(pcm.length, buf.remaining());
-                buf.put(pcm, 0, n);
+                int n = Math.min(pcm.length - off, buf.remaining());
+                buf.put(pcm, off, n);
                 long ptsUs = pcmSamplesFed * 1000000L / sampleRate;
                 pcmSamplesFed += n / 2 / channels;
                 encoder.queueInputBuffer(idx, 0, n, ptsUs, 0);
+                off += n;
+                drainEncoder();
             }
             drainEncoder();
         } catch (Exception e) {
