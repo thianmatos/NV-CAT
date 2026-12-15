@@ -8,6 +8,9 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.content.pm.ActivityInfo;
+import android.content.pm.PackageManager;
+import android.content.pm.ProviderInfo;
+import android.content.pm.ResolveInfo;
 import android.graphics.Bitmap;
 import android.graphics.Typeface;
 import android.graphics.BitmapFactory;
@@ -1383,6 +1386,15 @@ public class ViewerActivity extends Activity {
                         + "selecione a pasta NV-CAT.\n\n"
                         + "É só uma vez: depois as gravações "
                         + "novas aparecem sozinhas ao atualizar."
+                        + (diagnosticarProvedorDrive() ? ""
+                                : "\n\n⚠ Não achei o provedor "
+                                        + "do Google Drive neste "
+                                        + "aparelho. Abra o app "
+                                        + "Google Drive, confira se "
+                                        + "está atualizado e "
+                                        + "ativado (Ajustes > "
+                                        + "Apps > Google Drive > "
+                                        + "Ativar) e tente de novo.")
                         + (ViewerSaf.temPasta(this)
                                 ? "\n\nVocê já tem uma pasta "
                                         + "escolhida; escolher "
@@ -1415,109 +1427,107 @@ public class ViewerActivity extends Activity {
         b.show();
     }
 
-    // Abre o seletor ja dentro do Google Drive quando possivel:
-    // consulta as raizes do provedor do Drive e usa a raiz
-    // "Compartilhados comigo" (ou a primeira) como URI inicial.
-    // Sem Drive instalado/logado, ou em qualquer falha, cai no
-    // seletor normal (fallback gracioso).
-    private void abrirSeletorPastaFamilia() {
+    // Escada de tentativas (tablet do Christian: DocumentsUI
+    // ignorava EXTRA_INITIAL_URI e nem listava o Drive):
+    // 1) intent restrita ao pacote do Drive, se alguma
+    //    atividade dele resolver OPEN_DOCUMENT_TREE;
+    // 2) seletor do sistema com URI inicial de RAIZ do
+    //    provedor Drive ("shared" = Compartilhados comigo);
+    // 3) seletor normal. Tudo logado p/ diagnostico.
+    private static final String DRIVE_PKG =
+            "com.google.android.apps.docs";
+    private static final String DRIVE_AUTHORITY =
+            "com.google.android.apps.docs.storage";
+
+    private Intent intentPastaFamilia() {
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
         i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
-                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
-        if (Build.VERSION.SDK_INT >= 26) {
-            Uri inicial = uriInicialDrive();
-            if (inicial != null)
+                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);
+        return i;
+    }
+
+    private void abrirSeletorPastaFamilia() {
+        diagnosticarProvedorDrive();
+        // 1) Forcar o pacote do Drive, se ele tiver atividade
+        //    que responda a OPEN_DOCUMENT_TREE.
+        try {
+            Intent forcada = intentPastaFamilia();
+            forcada.setPackage(DRIVE_PKG);
+            ResolveInfo r = getPackageManager().resolveActivity(
+                    forcada, PackageManager.MATCH_DEFAULT_ONLY);
+            DiagLog.log("Viewer SAF pacote Drive resolve="
+                    + (r == null ? "null"
+                            : r.activityInfo.packageName + "/"
+                                    + r.activityInfo.name));
+            if (r != null) {
+                startActivityForResult(forcada,
+                        REQ_PASTA_FAMILIA);
+                DiagLog.log("Viewer SAF caminho=pacote-drive");
+                return;
+            }
+        } catch (Exception e) {
+            DiagLog.log("Viewer SAF pacote Drive falhou: " + e);
+        }
+        // 2) Seletor do sistema + URI inicial de raiz shared.
+        try {
+            Intent i = intentPastaFamilia();
+            if (Build.VERSION.SDK_INT >= 26) {
+                Uri inicial = DocumentsContract.buildRootUri(
+                        DRIVE_AUTHORITY, "shared");
                 i.putExtra(DocumentsContract.EXTRA_INITIAL_URI,
                         inicial);
-        }
-        try {
+                DiagLog.log("Viewer SAF URI inicial=" + inicial);
+            }
+            ResolveInfo r = getPackageManager().resolveActivity(
+                    i, PackageManager.MATCH_DEFAULT_ONLY);
+            DiagLog.log("Viewer SAF seletor sistema="
+                    + (r == null ? "null"
+                            : r.activityInfo.packageName + "/"
+                                    + r.activityInfo.name));
             startActivityForResult(i, REQ_PASTA_FAMILIA);
+            DiagLog.log("Viewer SAF caminho=sistema+raiz-shared");
+            return;
         } catch (Exception e) {
-            DiagLog.log("Viewer SAF seletor direto falhou: " + e);
+            DiagLog.log("Viewer SAF sistema falhou: " + e);
+        }
+        // 3) Seletor normal, sem extras.
+        try {
+            startActivityForResult(intentPastaFamilia(),
+                    REQ_PASTA_FAMILIA);
+            DiagLog.log("Viewer SAF caminho=normal");
+        } catch (Exception e) {
+            DiagLog.log("Viewer SAF normal falhou: " + e);
+            toast("Não consegui abrir o seletor de pastas.");
+        }
+    }
+
+    // O provedor do Drive existe/esta ativo neste aparelho?
+    // Se nao, o seletor nunca vai listar o Drive: orientar.
+    private boolean diagnosticarProvedorDrive() {
+        boolean ok = false;
+        try {
+            String versao = "?";
             try {
-                Intent normal = new Intent(
-                        Intent.ACTION_OPEN_DOCUMENT_TREE);
-                normal.addFlags(
-                        Intent.FLAG_GRANT_READ_URI_PERMISSION
-                        | Intent
-                        .FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
-                startActivityForResult(normal, REQ_PASTA_FAMILIA);
-            } catch (Exception e2) {
-                toast("Não consegui abrir o seletor de pastas.");
-            }
-        }
-    }
-
-    private Uri uriInicialDrive() {
-        final String authority =
-                "com.google.android.apps.docs.storage";
-        Cursor c = null;
-        try {
-            c = getContentResolver().query(
-                    DocumentsContract.buildRootsUri(authority),
-                    new String[] {
-                        DocumentsContract.Root.COLUMN_ROOT_ID,
-                        DocumentsContract.Root.COLUMN_TITLE,
-                        DocumentsContract.Root.COLUMN_SUMMARY,
-                        DocumentsContract.Root.COLUMN_DOCUMENT_ID },
-                    null, null, null);
-            if (c == null) {
-                DiagLog.log("Viewer SAF Drive: sem raizes");
-                return uriDriveDireta(authority);
-            }
-            String melhorDoc = null;
-            String primeiroDoc = null;
-            int raizes = 0;
-            while (c.moveToNext()) {
-                raizes++;
-                String rootId = c.getString(0);
-                String titulo = c.getString(1);
-                String resumo = c.getString(2);
-                String docId = c.getString(3);
-                if (docId == null || docId.length() == 0)
-                    continue;
-                if (primeiroDoc == null) primeiroDoc = docId;
-                String texto = ((rootId == null ? "" : rootId)
-                        + " " + (titulo == null ? "" : titulo)
-                        + " " + (resumo == null ? "" : resumo))
-                        .toLowerCase(Locale.US);
-                if (texto.contains("shared")
-                        || texto.contains("compartilh"))
-                    melhorDoc = docId;
-            }
-            String escolhido = melhorDoc != null
-                    ? melhorDoc : primeiroDoc;
-            DiagLog.log("Viewer SAF Drive: raizes=" + raizes
-                    + " compartilhados="
-                    + (melhorDoc != null));
-            if (escolhido == null)
-                return uriDriveDireta(authority);
-            return DocumentsContract.buildDocumentUri(
-                    authority, escolhido);
+                versao = getPackageManager().getPackageInfo(
+                        DRIVE_PKG, 0).versionName;
+            } catch (Exception e) { versao = "ausente"; }
+            ProviderInfo prov = getPackageManager()
+                    .resolveContentProvider(DRIVE_AUTHORITY, 0);
+            ok = prov != null && prov.enabled
+                    && prov.applicationInfo.enabled;
+            DiagLog.log("Viewer SAF diag sdk="
+                    + Build.VERSION.SDK_INT
+                    + " drive=" + versao
+                    + " provedor=" + (prov == null ? "null"
+                            : prov.packageName + "/" + prov.name
+                                    + " enabled=" + prov.enabled
+                                    + " appEnabled="
+                                    + prov.applicationInfo.enabled));
         } catch (Exception e) {
-            DiagLog.log("Viewer SAF Drive raizes: " + e);
-            return uriDriveDireta(authority);
-        } finally {
-            if (c != null) try { c.close(); } catch (Exception e) {}
+            DiagLog.log("Viewer SAF diag falhou: " + e);
         }
-    }
-
-    // Segunda tentativa: URI inicial direta da raiz do Drive
-    // (a consulta de raizes pode ser barrada pela permissao do
-    // provedor). So usa se o app do Drive estiver instalado;
-    // o seletor do sistema ignora URI inicial invalida e abre
-    // normal, entao o pior caso e o comportamento antigo.
-    private Uri uriDriveDireta(String authority) {
-        try {
-            getPackageManager().getPackageInfo(
-                    "com.google.android.apps.docs", 0);
-        } catch (Exception e) {
-            DiagLog.log("Viewer SAF Drive nao instalado");
-            return null;
-        }
-        DiagLog.log("Viewer SAF Drive: URI inicial direta");
-        return DocumentsContract.buildDocumentUri(
-                authority, "acc=1;doc=root");
+        return ok;
     }
 
     @Override protected void onActivityResult(int requestCode,
@@ -1525,7 +1535,16 @@ public class ViewerActivity extends Activity {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode != REQ_PASTA_FAMILIA) return;
         if (resultCode != RESULT_OK || data == null
-                || data.getData() == null) return;
+                || data.getData() == null) {
+            DiagLog.log("Viewer SAF seletor cancelado/sem pasta"
+                    + " result=" + resultCode);
+            toast("Nenhuma pasta escolhida. Se o Google Drive "
+                    + "não apareceu na lista, compartilhe o "
+                    + "registro nos Ajustes.");
+            return;
+        }
+        DiagLog.log("Viewer SAF pasta escolhida authority="
+                + data.getData().getAuthority());
         try {
             ViewerSaf.guardarPasta(this, data.getData());
             toast("Pasta da família guardada.");
