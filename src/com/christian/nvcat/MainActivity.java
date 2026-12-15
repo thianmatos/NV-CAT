@@ -9938,12 +9938,12 @@ public class MainActivity extends Activity {
 
     // ---------- Diagnostico / autoteste v0.5 ----------
     private void buildDiagnostics(LinearLayout content) {
-        header(content, "Diagnóstico", "Autoteste, sondas e registro copiável");
+        header(content, "Diagnóstico", "Autoteste, sondas e registro para enviar");
         addProtocolCard(content);
         LinearLayout box = cardBox(card());
         content.addView(box, matchWrap(16));
-        final TextView out = text("Toque em Autoteste. O registro abaixo pode ser copiado "
-                + "e colado na conversa.", 14, fg(), false);
+        final TextView out = text("Toque em Autoteste para ver o resultado aqui. "
+                + "O registro completo fica nas opcoes abaixo.", 14, fg(), false);
         out.setTextIsSelectable(true);
         final EditText probeIp = field(box, "IP para sondar (manual)",
                 configuredChannels().isEmpty() ? "" : chIp(configuredChannels().get(0)), false);
@@ -10049,15 +10049,11 @@ public class MainActivity extends Activity {
         LinearLayout logBox = cardBox(card());
         content.addView(logBox, matchWrap(14));
         logBox.addView(text("Registro (log)", 17, fg(), true));
-        String logTail = DiagLog.all();
-        if (logTail.length() > 40000)
-            logTail = "…(inicio cortado na tela; Copiar leva tudo)\n"
-                    + logTail.substring(logTail.length() - 40000);
-        final TextView logView = text(logTail.isEmpty() ? "(vazio)" : logTail,
-                12, muted(), false);
-        logView.setTextIsSelectable(true);
-        logView.setTypeface(Typeface.MONOSPACE);
-        logBox.addView(logView, matchWrap(8));
+        // Igual ao Viewer (pedido 15/12): o registro em si nao
+        // aparece na tela; so as opcoes do que fazer com ele.
+        logBox.addView(text("O registro fica guardado no aparelho. "
+                + "Copie ou compartilhe quando precisar enviar "
+                + "para analise.", 12, muted(), false), matchWrap(8));
         Button copy = oneLine(pillButton("Copiar registro", Color.BLACK, Color.WHITE), 14);
         setBtnIcon(copy, R.drawable.ic_copy, Color.WHITE);
         copy.setOnClickListener(new View.OnClickListener() {
@@ -10115,12 +10111,6 @@ public class MainActivity extends Activity {
             }
         });
         logBox.addView(share, matchWrap(10));
-        Button refresh = oneLine(pillButton("Atualizar registro", softPeach(), fg()), 14);
-        setBtnIcon(refresh, R.drawable.ic_rotate, fg());
-        refresh.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { showScreen(7); }
-        });
-        logBox.addView(refresh, matchWrap(10));
     }
 
 
