@@ -1849,13 +1849,14 @@ public class ViewerActivity extends Activity {
     // quadro que a TextureView guarda (ex.: imagem da
     // camera anterior ao trocar de canal) ate reproduzir.
     private TextView criarPlaceholderVideo(boolean telaCheia) {
-        TextView ph = text("\u25b6  Clique em Reproduzir", 17,
+        TextView ph = text("\u25b6  Clique em Reproduzir\nOu arraste a Timeline", 17,
                 Color.WHITE, true);
         ph.setGravity(Gravity.CENTER);
+        ph.setLineSpacing(0, 1.3f);
         ph.setBackgroundColor(Color.BLACK);
         ph.setPadding(dp(16), dp(16), dp(16), dp(16));
         ph.setText(carregandoImagem ? "..."
-                : "\u25b6  Clique em Reproduzir");
+                : "\u25b6  Clique em Reproduzir\nOu arraste a Timeline");
         ph.setVisibility(aguardandoPlay || carregandoImagem
                 ? View.VISIBLE : View.GONE);
         ph.setOnClickListener(new View.OnClickListener() {
@@ -1876,7 +1877,7 @@ public class ViewerActivity extends Activity {
     private void atualizarPlaceholderVideo() {
         if (videoPlaceholder == null) return;
         videoPlaceholder.setText(carregandoImagem ? "..."
-                : "\u25b6  Clique em Reproduzir");
+                : "\u25b6  Clique em Reproduzir\nOu arraste a Timeline");
         videoPlaceholder.setVisibility(
                 aguardandoPlay || carregandoImagem
                         ? View.VISIBLE : View.GONE);
