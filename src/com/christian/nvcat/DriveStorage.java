@@ -96,7 +96,10 @@ public final class DriveStorage {
     private static final String PREFS = "nvcat_drive";
     private static final Charset UTF8 = Charset.forName("UTF-8");
     private static final long GB = 1024L * 1024L * 1024L;
-    public static final int[] CAP_CHOICES_GB = {1, 2, 5, 10, 15};
+    public static final int[] CAP_CHOICES_GB =
+            {5, 10, 15, 20, 30, 50, 75, 100, 150, 200, 300,
+             400, 500, 750, 1000};
+    public static final int CAP_MAX_GB = 1000; // 1 TB
     // Margem de seguranca (16/12/2026, pedido do Christian):
     // o teto definido nunca e usado inteiro -- sempre sobram
     // 2 GB livres p/ Gmail/Fotos/lixeira e p/ a fila nao travar
@@ -122,10 +125,11 @@ public final class DriveStorage {
     }
     public static int capGb(Context ctx) {
         int v = appPrefs(ctx).getInt("drive_cap_gb", 5);
-        for (int c : CAP_CHOICES_GB) if (c == v) return v;
-        return 5;
+        if (v < 1) return 5;
+        return Math.min(v, CAP_MAX_GB);
     }
     public static void setCapGb(Context ctx, int gb) {
+        gb = Math.max(1, Math.min(gb, CAP_MAX_GB));
         appPrefs(ctx).edit().putInt("drive_cap_gb", gb).apply();
         DiagLog.log("Drive: teto de nuvem definido para " + gb
                 + " GB (margem de seguranca de " + SAFETY_MARGIN_GB

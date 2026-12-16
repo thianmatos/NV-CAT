@@ -9568,16 +9568,22 @@ public class MainActivity extends Activity {
                 + " GB. Passou disso, os segmentos mais antigos são "
                 + "apagados do Drive um a um.", 13, muted(), false),
                 matchWrap(4));
+        int cap = DriveStorage.capGb(this);
+        android.widget.HorizontalScrollView capScroll =
+                new android.widget.HorizontalScrollView(this);
+        capScroll.setHorizontalScrollBarEnabled(false);
         LinearLayout chips = new LinearLayout(this);
         chips.setOrientation(LinearLayout.HORIZONTAL);
-        chips.setPadding(0, dp(10), 0, 0);
-        int cap = DriveStorage.capGb(this);
+        chips.setPadding(0, dp(10), 0, dp(2));
+        capScroll.addView(chips);
+        panel.addView(capScroll, matchWrap(2));
         for (int i = 0; i < DriveStorage.CAP_CHOICES_GB.length; i++) {
             final int gb = DriveStorage.CAP_CHOICES_GB[i];
-            Button chip = oneLine(pillButton(gb + " GB",
+            Button chip = oneLine(pillButton(
+                    gb >= 1000 ? (gb / 1000) + " TB" : gb + " GB",
                     cap == gb ? Color.BLACK : neutralSurface(),
                     cap == gb ? Color.WHITE : fg()), 13);
-            chip.setPadding(dp(2), dp(8), dp(2), dp(8));
+            chip.setPadding(dp(16), dp(8), dp(16), dp(8));
             chip.setTag("drive_cap_" + gb);
             chip.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
@@ -9589,11 +9595,39 @@ public class MainActivity extends Activity {
                 }
             });
             LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(
-                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
             if (i > 0) cp.leftMargin = dp(6);
             chips.addView(chip, cp);
         }
-        panel.addView(chips);
+        final EditText capField = field(panel,
+                "Ou outro valor em GB (1 a 1000)",
+                String.valueOf(cap), false);
+        capField.setInputType(InputType.TYPE_CLASS_NUMBER);
+        capField.setTag("drive_cap_custom");
+        Button capApply = oneLine(pillButton("Usar este teto",
+                neutralSurface(), fg()), 14);
+        capApply.setTag("drive_cap_apply");
+        capApply.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                try {
+                    int gb = Integer.parseInt(
+                            capField.getText().toString().trim());
+                    if (gb < 1 || gb > DriveStorage.CAP_MAX_GB) {
+                        toast("Digite um valor de 1 a 1000 GB.");
+                        return;
+                    }
+                    DriveStorage.setCapGb(MainActivity.this, gb);
+                    toast("Teto do Drive: " + gb + " GB (usa até "
+                            + DriveStorage.effectiveCapGb(
+                                    MainActivity.this) + " GB).");
+                    if (screen == 3) showScreen(3);
+                } catch (NumberFormatException e) {
+                    toast("Digite um valor de 1 a 1000 GB.");
+                }
+            }
+        });
+        panel.addView(capApply, matchWrap(2));
 
         Button wifi = oneLine(pillButton(
                 "Só no Wi-Fi: " + (DriveStorage.wifiOnly(this)
