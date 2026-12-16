@@ -373,6 +373,73 @@ public final class DriveStorage {
                 StorageProtocol.segmentStartMs(f, f.lastModified()));
     }
 
+    // ---------- protecao da retencao local (16/12/2026) ----------
+    // A poda local (manter 5 GB livres no aparelho) nunca pode
+    // apagar copia que ainda nao subiu pro Drive: ela e a unica
+    // copia. Snapshot unico por poda (fila + rastreio + lapides)
+    // p/ nao reler os arquivos a cada segmento.
+    public static class RetencaoLocal {
+        boolean driveAtivo;
+        final java.util.Set<String> naFila =
+                new java.util.HashSet<String>();
+        final java.util.Set<String> noDrive =
+                new java.util.HashSet<String>();
+        final java.util.Set<String> lapides =
+                new java.util.HashSet<String>();
+        // Inicio do segmento mais antigo ainda no manifesto.
+        // Sem rastreio: MAX (tudo protegido, ver abaixo).
+        long maisAntigoRastreado = Long.MAX_VALUE;
+
+        // exigirDrive=false: modo so-local (ou pasta publica,
+        // onde o fechamento nao enfileira) -- sobrescrita NVR
+        // normal, so a fila protege.
+        public boolean podeApagar(int channel, long startMs,
+                                  boolean exigirDrive) {
+            String chave = chaveSegmento(channel, startMs);
+            // Na fila de upload: ainda nao subiu (ou reenvio a
+            // caminho). Nunca apagar.
+            if (naFila.contains(chave)) return false;
+            if (!exigirDrive || !driveAtivo) return true;
+            // Confirmado no Drive, ou apagado de la pelo teto de
+            // proposito (lapide): a retencao local pode apagar.
+            if (noDrive.contains(chave) || lapides.contains(chave))
+                return true;
+            // Nao rastreado dentro da era do manifesto: sumiu do
+            // Drive sem lapide (ex.: teto apagou errado em
+            // 15/12) ou nunca enfileirou -- copia de recuperacao,
+            // proteger (o botao de reenvio resolve). Mais antigo
+            // que o manifesto: ja saiu do index (teto de 5000) ou
+            // e de antes do Drive; sem essa saida a poda travaria
+            // e o aparelho encheria ate parar de gravar.
+            return startMs < maisAntigoRastreado;
+        }
+    }
+
+    public static RetencaoLocal retencaoLocal(Context ctx) {
+        RetencaoLocal r = new RetencaoLocal();
+        if (ctx == null) {
+            // Sem contexto nao da p/ confirmar nada: protege tudo
+            // que nao for so-local declarado por quem chama.
+            r.driveAtivo = true;
+            return r;
+        }
+        r.driveAtivo = active(ctx);
+        synchronized (QUEUE_LOCK) {
+            for (Item it : readQueue(ctx))
+                r.naFila.add(chaveSegmento(new File(it.path),
+                        it.channel));
+        }
+        synchronized (INDEX_LOCK) {
+            for (Tracked t : readTracking(ctx)) {
+                r.noDrive.add(chaveSegmento(t.channel, t.startMs));
+                if (t.startMs < r.maisAntigoRastreado)
+                    r.maisAntigoRastreado = t.startMs;
+            }
+        }
+        r.lapides.addAll(readTombstones(ctx));
+        return r;
+    }
+
     // Chamado ao fechar cada segmento (thread de gravacao):
     // so enfileira e acorda o trabalhador, nunca bloqueia.
     public static void enqueue(Context ctx, File segment, int channel,

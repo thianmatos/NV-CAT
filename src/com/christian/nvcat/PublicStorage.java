@@ -812,32 +812,120 @@ public class PublicStorage {
         }
     }
 
-    // Retencao na pasta publica: teto ~10 GB por canal, apaga os
-    // segmentos mais antigos primeiro (nunca o mais novo).
+    // Retencao na pasta publica (16/12/2026): manter pelo menos
+    // 5 GB livres no aparelho apagando as copias mais antigas de
+    // todos os canais (data da gravacao, nao modifiedMs) ate
+    // liberar, + teto ~10 GB por canal. Mesmas protecoes da poda
+    // do gravador: nunca o mais novo do canal, recente (<10 min),
+    // foto/exportacao/log, nem copia na fila do Drive / que ainda
+    // nao subiu quando o Drive esta ativo fora do modo publico
+    // (no modo publico o fechamento nao enfileira; sobrescrita
+    // NVR normal). Serializada contra overshoot entre canais.
+    private static final Object PRUNE_LOCK = new Object();
+    private static long pruneUltimoAvisoMs = 0;
+
     public static void pruneChannel(Context ctx, int channel) {
-        try {
-            List<Entry> segs = new ArrayList<Entry>();
-            long total = 0;
-            for (Entry e : querySegments(ctx)) {
-                if (StorageProtocol.channelOf(e.file()) == channel) {
+        synchronized (PRUNE_LOCK) {
+            try {
+                android.os.StatFs stat =
+                        new android.os.StatFs(ROOT_PATH);
+                long free = stat.getAvailableBytes();
+                long reserva = StorageProtocol.reservaLivreBytes(
+                        stat.getTotalBytes());
+                List<Entry> segs = new ArrayList<Entry>();
+                long totalCanal = 0;
+                for (Entry e : querySegments(ctx)) {
+                    String path = e.displayPath().replace('\\', '/');
+                    if (path.contains("/exportacoes/")
+                            || path.contains("/fotos/")
+                            || path.contains("/logs/")) continue;
+                    int ch = StorageProtocol.channelOf(e.file());
+                    if (ch < 0) continue;
                     segs.add(e);
-                    total += e.size;
+                    if (ch == channel) totalCanal += e.size;
                 }
-            }
-            long max = 10L * 1024 * 1024 * 1024;
-            if (total <= max || segs.size() <= 1) return;
-            Collections.sort(segs, new Comparator<Entry>() {
-                @Override public int compare(Entry a, Entry b) {
-                    return Long.compare(a.modifiedMs, b.modifiedMs);
+                long maxCanal = 10L * 1024 * 1024 * 1024;
+                if (segs.size() <= 1
+                        || (free >= reserva && totalCanal <= maxCanal))
+                    return;
+                Collections.sort(segs, new Comparator<Entry>() {
+                    @Override public int compare(Entry a, Entry b) {
+                        int c = Long.compare(
+                                StorageProtocol.segmentStartMs(
+                                        a.file(), a.modifiedMs),
+                                StorageProtocol.segmentStartMs(
+                                        b.file(), b.modifiedMs));
+                        return c != 0 ? c : a.displayPath()
+                                .compareTo(b.displayPath());
+                    }
+                });
+                Set<String> maisNovos = new HashSet<String>();
+                for (int i = segs.size() - 1; i >= 0; i--) {
+                    Entry e = segs.get(i);
+                    if (maisNovos.add("ch"
+                            + StorageProtocol.channelOf(e.file())))
+                        maisNovos.add(e.displayPath());
                 }
-            });
-            int idx = 0;
-            while (total > max && idx < segs.size() - 1) {
-                Entry oldest = segs.get(idx++);
-                if (!delete(ctx, oldest)) break;
-                total -= oldest.size;
-                DiagLog.log("Pasta publica: retencao apagou " + oldest.displayPath());
-            }
-        } catch (Exception ignored) {}
+                DriveStorage.RetencaoLocal ret =
+                        DriveStorage.retencaoLocal(ctx);
+                boolean exigirDrive = ctx == null
+                        || !NvrService.publicMode(ctx);
+                long agora = System.currentTimeMillis();
+                int apagados = 0, protegidos = 0, falhas = 0;
+                long liberado = 0;
+                String primeiro = "", ultimo = "";
+                for (Entry e : segs) {
+                    if (free >= reserva && totalCanal <= maxCanal)
+                        break;
+                    int ch = StorageProtocol.channelOf(e.file());
+                    if (free >= reserva && ch != channel) continue;
+                    long start = StorageProtocol.segmentStartMs(
+                            e.file(), e.modifiedMs);
+                    if (maisNovos.contains(e.displayPath())
+                            || agora - start
+                                    < StorageProtocol.RECENTE_PROTEGIDO_MS
+                            || !ret.podeApagar(ch, start, exigirDrive)) {
+                        protegidos++;
+                        continue;
+                    }
+                    if (!delete(ctx, e)) { falhas++; continue; }
+                    apagados++;
+                    liberado += e.size;
+                    free += e.size;
+                    if (ch == channel) totalCanal -= e.size;
+                    if (primeiro.isEmpty()) primeiro = e.name;
+                    ultimo = e.name;
+                }
+                if (apagados > 0) {
+                    DiagLog.log("Pasta publica: retencao apagou "
+                            + apagados + " copia(s) antiga(s) ("
+                            + primeiro + " .. " + ultimo
+                            + "), liberados "
+                            + NvrService.formatBytes(liberado)
+                            + "; livre agora ~"
+                            + NvrService.formatBytes(free)
+                            + " (reserva "
+                            + NvrService.formatBytes(reserva) + ")"
+                            + (protegidos > 0
+                                    ? "; " + protegidos
+                                            + " protegido(s) pulado(s)"
+                                    : "")
+                            + (falhas > 0
+                                    ? "; " + falhas + " falha(s)"
+                                    : "") + ".");
+                } else if (free < reserva
+                        && agora - pruneUltimoAvisoMs
+                                > 30 * 60 * 1000) {
+                    pruneUltimoAvisoMs = agora;
+                    DiagLog.log("Pasta publica: livre "
+                            + NvrService.formatBytes(free)
+                            + " abaixo da reserva "
+                            + NvrService.formatBytes(reserva)
+                            + ", mas nada apagavel (" + protegidos
+                            + " protegido(s): nao subiu pro Drive, "
+                            + "na fila ou recente).");
+                }
+            } catch (Exception ignored) {}
+        }
     }
 }

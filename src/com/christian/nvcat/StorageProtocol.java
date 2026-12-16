@@ -31,10 +31,30 @@ import java.util.Locale;
 // - Legado continua visivel, nada e apagado/movido na migracao:
 //     NV-CAT/canal1_<nome>/*.mp4, NV-CAT/fotos/*.jpg,
 //     MeuAndroidCam/canal1_<nome>/*.mp4 (projeto antigo).
-// - Retencao por canal: teto ~10 GB por camera somando todas as
-//   pastas do canal no volume + liberacao quando o volume aperta
-//   (apaga os segmentos mais antigos primeiro, nunca o aberto).
+// - Retencao: teto ~10 GB por camera somando todas as pastas do
+//   canal no volume + manter 5 GB livres no volume apagando as
+//   copias mais antigas de todos os canais (nunca o aberto, o
+//   recente, nem o que ainda nao subiu pro Drive).
 public class StorageProtocol {
+
+    // Retencao local (16/12/2026, pedido do Christian: gravador
+    // com so 2 GB livres): manter pelo menos 5 GB livres no
+    // volume, apagando as copias locais mais antigas (data da
+    // gravacao) ate liberar -- sem apagar o que ainda nao subiu
+    // pro Drive nem segmento recente (ver DriveStorage.
+    // RetencaoLocal). Volume pequeno (<=10 GB) nao comporta a
+    // reserva: volta a regra antiga (500 MB ou 10%).
+    public static final long RESERVA_LIVRE_BYTES =
+            5L * 1024 * 1024 * 1024;
+    // Segmento com inicio ha menos disso nunca e apagado pela
+    // poda (fechando/convertendo/a caminho da fila do Drive).
+    public static final long RECENTE_PROTEGIDO_MS = 10L * 60 * 1000;
+
+    public static long reservaLivreBytes(long totalBytes) {
+        if (totalBytes > 10L * 1024 * 1024 * 1024)
+            return RESERVA_LIVRE_BYTES;
+        return Math.max(500L * 1024 * 1024, totalBytes / 10);
+    }
 
     public static String sanitizeName(String name) {
         if (name == null) return "Camera";
@@ -176,8 +196,11 @@ public class StorageProtocol {
             + "  'gravando agora', tocavel ate o ultimo fragmento.\n\n"
             + "Retencao (sobrescrita NVR):\n"
             + "- Teto de ~10 GB de segmentos por camera neste volume.\n"
-            + "- Se o volume encher (menos de 500 MB ou 10% livres), os\n"
-            + "  segmentos mais antigos da camera sao apagados primeiro.\n"
+            + "- Manter pelo menos 5 GB livres no volume: abaixo disso,\n"
+            + "  as copias locais mais antigas (data da gravacao) sao\n"
+            + "  apagadas ate liberar, em todos os canais.\n"
+            + "- Nunca apaga segmento que ainda nao subiu pro Google\n"
+            + "  Drive (quando o Drive esta ativo) nem segmento recente.\n"
             + "- Fotos, exportacoes e logs nao entram na sobrescrita.\n\n"
             + "Apagar gravacoes (v0.23):\n"
             + "- Lixeira no card apaga um segmento; 'Apagar gravacoes'\n"

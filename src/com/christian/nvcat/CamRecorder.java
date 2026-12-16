@@ -3752,9 +3752,10 @@ public class CamRecorder {
                 // v0.39: poda fora do loop de quadros.
                 final File pruneBase = base;
                 final int pruneCh = session.channel;
+                final Context pruneCtx = session.appContext;
                 new Thread(new Runnable() {
                     @Override public void run() {
-                        pruneOld(pruneBase, pruneCh);
+                        pruneOld(pruneCtx, pruneBase, pruneCh);
                     }
                 }, "nvcat-prune").start();
             }
@@ -4494,47 +4495,164 @@ public class CamRecorder {
         return out.toByteArray();
     }
 
-    // Retencao por canal (protocolo v0.21): teto ~10 GB de segmentos
-    // da camera neste volume somando layout novo e legado; se o
-    // volume apertar, apaga os mais antigos primeiro. Fotos,
-    // exportacoes, logs e o segmento aberto (.part) nunca entram.
-    private static void pruneOld(File volumeBase, int channel) {
-        try {
-            List<File> segs = new ArrayList<File>();
-            for (File root : new File[]{new File(volumeBase, "NV-CAT"),
-                    new File(volumeBase, "MeuAndroidCam")}) {
-                for (File f : StorageProtocol.scanSegments(root))
-                    if (StorageProtocol.channelOf(f) == channel) segs.add(f);
-            }
-            if (segs.size() <= 1) return;
-            // Data da GRAVACAO (nome do arquivo), nao lastModified:
-            // reparo/conversao/copia renova o mtime e faria um
-            // segmento antigo parecer novo (mesmo erro do teto
-            // do Drive, 16/12/2026).
-            java.util.Collections.sort(segs, new java.util.Comparator<File>() {
-                @Override public int compare(File a, File b) {
-                    return Long.compare(
-                            StorageProtocol.segmentStartMs(a, a.lastModified()),
-                            StorageProtocol.segmentStartMs(b, b.lastModified()));
+    // Retencao local (protocolo v0.21 + reserva 16/12/2026):
+    // manter pelo menos 5 GB livres no volume apagando as copias
+    // locais mais antigas de TODOS os canais (data da gravacao)
+    // ate liberar, + teto ~10 GB de segmentos por camera neste
+    // volume somando layout novo e legado. Nunca apaga: segmento
+    // aberto (.part nao entra na varredura), recente (<10 min),
+    // o mais novo de cada canal, foto/exportacao/log, nem copia
+    // que ainda nao subiu pro Drive quando ele esta ativo
+    // (DriveStorage.RetencaoLocal). Serializada: os 4 canais
+    // chamam a cada segmento e, sem trava, cada um apagaria a
+    // reserva inteira do seu canal (overshoot). Dentro da trava
+    // o livre e relido, entao quem chega depois ve a reserva ja
+    // restaurada e nao apaga nada.
+    private static final Object PRUNE_LOCK = new Object();
+    private static String pruneUltimoVolume = "";
+    private static long pruneUltimaVarreduraMs = 0;
+    private static long pruneUltimoAvisoMs = 0;
+
+    private static void pruneOld(Context ctx, File volumeBase,
+                                 int channel) {
+        synchronized (PRUNE_LOCK) {
+            try {
+                android.os.StatFs stat = new android.os.StatFs(
+                        volumeBase.getAbsolutePath());
+                long free = stat.getAvailableBytes();
+                long reserva = StorageProtocol.reservaLivreBytes(
+                        stat.getTotalBytes());
+                long agora = System.currentTimeMillis();
+                // Varredura recursiva de milhares de arquivos a
+                // cada minuto x 4 canais pesava no aparelho fraco:
+                // no maximo uma a cada 45 s por volume; com o
+                // livre ok, so p/ o teto por canal, a cada 5 min.
+                if (volumeBase.getAbsolutePath()
+                                .equals(pruneUltimoVolume)
+                        && (agora - pruneUltimaVarreduraMs < 45 * 1000
+                            || (free >= reserva
+                                && agora - pruneUltimaVarreduraMs
+                                        < 5 * 60 * 1000)))
+                    return;
+                pruneUltimoVolume = volumeBase.getAbsolutePath();
+                pruneUltimaVarreduraMs = agora;
+
+                List<File> segs = new ArrayList<File>();
+                for (File root : new File[]{
+                        new File(volumeBase, "NV-CAT"),
+                        new File(volumeBase, "MeuAndroidCam")}) {
+                    for (File f : StorageProtocol.scanSegments(root)) {
+                        String path = f.getAbsolutePath()
+                                .replace('\\', '/');
+                        if (path.contains("/exportacoes/")
+                                || path.contains("/fotos/")
+                                || path.contains("/logs/")) continue;
+                        if (StorageProtocol.channelOf(f) >= 0)
+                            segs.add(f);
+                    }
                 }
-            });
-            long total = 0;
-            for (File f : segs) total += f.length();
-            long max = 10L * 1024 * 1024 * 1024;
-            android.os.StatFs stat = new android.os.StatFs(volumeBase.getAbsolutePath());
-            long free = stat.getAvailableBytes();
-            long totalSpace = stat.getTotalBytes();
-            int idx = 0;
-            while (idx < segs.size() - 1
-                    && (total > max
-                        || free < Math.max(500L * 1024 * 1024, totalSpace / 10))) {
-                File oldest = segs.get(idx++);
-                long len = oldest.length();
-                if (!oldest.delete()) break;
-                total -= len;
-                free += len;
+                if (segs.size() <= 1) return;
+                // Data da GRAVACAO (nome do arquivo), nao
+                // lastModified: reparo/conversao/copia renova o
+                // mtime e faria um segmento antigo parecer novo
+                // (mesmo erro do teto do Drive, 16/12/2026).
+                java.util.Collections.sort(segs,
+                        new java.util.Comparator<File>() {
+                    @Override public int compare(File a, File b) {
+                        int c = Long.compare(
+                                StorageProtocol.segmentStartMs(a,
+                                        a.lastModified()),
+                                StorageProtocol.segmentStartMs(b,
+                                        b.lastModified()));
+                        return c != 0 ? c : a.getAbsolutePath()
+                                .compareTo(b.getAbsolutePath());
+                    }
+                });
+                // Mais novo de cada canal: nunca apagar.
+                java.util.Set<String> maisNovos =
+                        new java.util.HashSet<String>();
+                for (int i = segs.size() - 1; i >= 0; i--) {
+                    File f = segs.get(i);
+                    if (maisNovos.add("ch"
+                            + StorageProtocol.channelOf(f)))
+                        maisNovos.add(f.getAbsolutePath());
+                }
+                DriveStorage.RetencaoLocal ret =
+                        DriveStorage.retencaoLocal(ctx);
+                // Pasta publica nao enfileira no fechamento: exigir
+                // confirmacao do Drive travaria a poda p/ sempre.
+                boolean exigirDrive = ctx == null
+                        || !NvrService.publicMode(ctx);
+                long totalCanal = 0;
+                for (File f : segs)
+                    if (StorageProtocol.channelOf(f) == channel)
+                        totalCanal += f.length();
+                long maxCanal = 10L * 1024 * 1024 * 1024;
+
+                int apagados = 0, protegidos = 0, falhas = 0;
+                long liberado = 0;
+                String primeiro = "", ultimo = "";
+                for (File f : segs) {
+                    if (free >= reserva && totalCanal <= maxCanal)
+                        break;
+                    // So o teto do canal apertou: os outros canais
+                    // nao entram (reserva ja esta ok).
+                    if (free >= reserva
+                            && StorageProtocol.channelOf(f) != channel)
+                        continue;
+                    long start = StorageProtocol.segmentStartMs(f,
+                            f.lastModified());
+                    if (maisNovos.contains(f.getAbsolutePath())
+                            || agora - start
+                                    < StorageProtocol.RECENTE_PROTEGIDO_MS
+                            || !ret.podeApagar(
+                                    StorageProtocol.channelOf(f), start,
+                                    exigirDrive)) {
+                        protegidos++;
+                        continue;
+                    }
+                    long len = f.length();
+                    if (!f.delete()) { falhas++; continue; }
+                    apagados++;
+                    liberado += len;
+                    free += len;
+                    if (StorageProtocol.channelOf(f) == channel)
+                        totalCanal -= len;
+                    if (primeiro.isEmpty()) primeiro = f.getName();
+                    ultimo = f.getName();
+                }
+                if (apagados > 0) {
+                    DiagLog.log("Retencao local: apaguei " + apagados
+                            + " copia(s) antiga(s) (" + primeiro
+                            + " .. " + ultimo + "), liberados "
+                            + NvrService.formatBytes(liberado)
+                            + "; livre agora ~"
+                            + NvrService.formatBytes(free)
+                            + " (reserva "
+                            + NvrService.formatBytes(reserva) + ")"
+                            + (protegidos > 0
+                                    ? "; " + protegidos
+                                            + " protegido(s) pulado(s)"
+                                    : "")
+                            + (falhas > 0
+                                    ? "; " + falhas + " falha(s)"
+                                    : "") + ".");
+                } else if (free < reserva
+                        && agora - pruneUltimoAvisoMs > 30 * 60 * 1000) {
+                    // Nao conseguiu liberar: tudo que sobrou e
+                    // protegido (nao subiu/recente). Avisa no log
+                    // sem spam; o reenvio/upload resolve.
+                    pruneUltimoAvisoMs = agora;
+                    DiagLog.log("Retencao local: livre "
+                            + NvrService.formatBytes(free)
+                            + " abaixo da reserva "
+                            + NvrService.formatBytes(reserva)
+                            + ", mas nada apagavel ("
+                            + protegidos + " protegido(s): nao subiu "
+                            + "pro Drive, na fila ou recente).");
+                }
+            } catch (Exception ignored) {
             }
-        } catch (Exception ignored) {
         }
     }
 
