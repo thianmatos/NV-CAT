@@ -602,6 +602,15 @@ public final class DriveStorage {
                 prefs(ctx).edit().putString("last_error", msg).apply();
                 long backoff = Math.min(15L * 60L * 1000L,
                         30000L << Math.min(head.attempts, 5));
+                // 403 no upload = Drive cheio (cota). O teto so
+                // apagava DEPOIS de um upload dar certo, entao com
+                // a cota cheia nada subia, nada era apagado e a
+                // fila travava p/ sempre (16/12 05:32, 166
+                // pendentes). Liberar espaco um a um ANTES da
+                // nova tentativa quebra o impasse.
+                if (msg.contains("HTTP 403")
+                        && liberarEspacoQuota(ctx, file.length()) > 0)
+                    backoff = 30000L;
                 synchronized (QUEUE_LOCK) {
                     List<Item> items = readQueue(ctx);
                     for (Item it : items) {
@@ -722,9 +731,15 @@ public final class DriveStorage {
         os.close();
         int code = init.getResponseCode();
         String session = init.getHeaderField("Location");
+        String erroInit = "";
+        if (code >= 400) {
+            try { erroInit = readAll(init.getErrorStream()); }
+            catch (Exception ignored) {}
+        }
         drain(init);
         if ((code != 200 && code != 201) || session == null)
-            throw new Exception("inicio do upload HTTP " + code);
+            throw new Exception("inicio do upload HTTP " + code
+                    + resumoErro(erroInit));
 
         // Envio em blocos retomaveis (multiplo de 256 KB, como a
         // API exige), em streaming: nunca carrega o bloco inteiro
@@ -787,7 +802,8 @@ public final class DriveStorage {
                     offset = next;
                     continue;
                 }
-                throw new Exception("bloco do upload HTTP " + pc);
+                throw new Exception("bloco do upload HTTP " + pc
+                        + resumoErro(respBody));
             }
         } finally {
             raf.close();
@@ -896,6 +912,69 @@ public final class DriveStorage {
             return code == 200 || code == 204;
         } catch (Exception e) {
             return false;
+        }
+    }
+
+    // Resumo curto do corpo de erro da API p/ o log dizer o
+    // motivo real (ex.: storageQuotaExceeded) em vez de so "403".
+    private static String resumoErro(String body) {
+        if (body == null || body.trim().isEmpty()) return "";
+        String b = body.replaceAll("\\s+", " ").trim();
+        if (b.length() > 180) b = b.substring(0, 180) + "...";
+        return " [" + b + "]";
+    }
+
+    // Drive cheio (403 de cota): apaga os segmentos MAIS ANTIGOS
+    // um a um, so o necessario p/ caber o proximo upload (no
+    // maximo 4 por rodada; as retentativas continuam liberando
+    // aos poucos, nunca em lote). Vale mesmo se o rastreio esta
+    // abaixo do teto: a cota real inclui Gmail/Fotos/lixeira e
+    // duplicados que o rastreio nao ve. Retorna bytes liberados.
+    private static long liberarEspacoQuota(Context ctx,
+                                           long bytesNecessarios) {
+        try {
+            String token = accessToken(ctx);
+            if (token == null || token.isEmpty()) return 0;
+            List<Tracked> tracked = readTracking(ctx);
+            Collections.sort(tracked, new Comparator<Tracked>() {
+                @Override public int compare(Tracked a, Tracked b) {
+                    if (a.startMs != b.startMs)
+                        return Long.compare(a.startMs, b.startMs);
+                    return a.name.compareTo(b.name);
+                }
+            });
+            long alvo = Math.max(bytesNecessarios * 2, 1);
+            long liberado = 0;
+            int deleted = 0;
+            String primeiro = "", ultimo = "";
+            List<String> deletedIds = new ArrayList<String>();
+            for (Tracked t : tracked) {
+                if (liberado >= alvo || deleted >= 4) break;
+                if (t.fileId == null || t.fileId.isEmpty()) continue;
+                if (!apagarDoDrive(token, t.fileId)) continue;
+                liberado += t.bytes;
+                deleted++;
+                if (primeiro.isEmpty()) primeiro = t.name;
+                ultimo = t.name;
+                deletedIds.add(t.fileId);
+            }
+            if (!deletedIds.isEmpty())
+                removeFromTracking(ctx, deletedIds);
+            if (deleted > 0)
+                DiagLog.log("Drive: cota cheia (403): apaguei "
+                        + deleted + " segmento(s) antigo(s) um a um ("
+                        + primeiro + " .. " + ultimo + "), liberados ~"
+                        + NvrService.formatBytes(liberado)
+                        + " p/ a fila voltar a subir.");
+            else
+                DiagLog.log("Drive: cota cheia (403), mas nao "
+                        + "consegui apagar segmento antigo p/ "
+                        + "liberar espaco.");
+            return liberado;
+        } catch (Exception e) {
+            DiagLog.log("Drive: liberar espaco da cota falhou: "
+                    + safe(e));
+            return 0;
         }
     }
 
