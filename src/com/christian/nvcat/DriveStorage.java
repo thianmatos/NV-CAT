@@ -701,6 +701,20 @@ public final class DriveStorage {
         return id;
     }
 
+    // Data da gravacao pelo nome AAAA-MM-DD_HH-MM-SS.mp4.
+    // Nome invalido: Long.MAX_VALUE (vai pro fim da fila de
+    // exclusao -- nunca apagar primeiro o que nao sabemos datar).
+    private static long gravacaoMs(JSONObject f) {
+        try {
+            String n = f.optString("name", "");
+            if (n.length() >= 19)
+                return new java.text.SimpleDateFormat(
+                        "yyyy-MM-dd_HH-mm-ss", Locale.US)
+                        .parse(n.substring(0, 19)).getTime();
+        } catch (Exception ignored) {}
+        return Long.MAX_VALUE;
+    }
+
     // Teto de GB: soma o que o app ja subiu (escopo drive.file so
     // ve os proprios arquivos) e apaga os mais antigos alem do teto.
     private static volatile long lastCapCheckMs = 0;
@@ -731,8 +745,15 @@ public final class DriveStorage {
                         all.add(files.getJSONObject(i));
                 pageToken = page.optString("nextPageToken", null);
             } while (pageToken != null && !pageToken.isEmpty());
+            // Incidente 16/12/2026: ordenar por createdTime (data
+            // do UPLOAD) apagou o meio de 15/12 mantendo trechos
+            // de 14/12 que subiram depois (fila/reinstalacao).
+            // Quem manda e a data da GRAVACAO, no nome do arquivo
+            // AAAA-MM-DD_HH-MM-SS; createdTime so desempata/fallback.
             Collections.sort(all, new Comparator<JSONObject>() {
                 @Override public int compare(JSONObject a, JSONObject b) {
+                    long ga = gravacaoMs(a), gb = gravacaoMs(b);
+                    if (ga != gb) return Long.compare(ga, gb);
                     return a.optString("createdTime", "")
                             .compareTo(b.optString("createdTime", ""));
                 }
@@ -740,6 +761,7 @@ public final class DriveStorage {
             long total = 0;
             for (JSONObject f : all) total += parseLong(f.optString("size", "0"));
             int deleted = 0;
+            String primeiroApagado = "", ultimoApagado = "";
             List<String> deletedIds = new ArrayList<String>();
             for (JSONObject f : all) {
                 if (total <= cap) break;
@@ -755,6 +777,9 @@ public final class DriveStorage {
                 if (code == 200 || code == 204) {
                     total -= size;
                     deleted++;
+                    if (primeiroApagado.isEmpty())
+                        primeiroApagado = f.optString("name", "?");
+                    ultimoApagado = f.optString("name", "?");
                     deletedIds.add(id);
                 }
             }
@@ -762,8 +787,10 @@ public final class DriveStorage {
             if (!deletedIds.isEmpty()) removeFromTracking(ctx, deletedIds);
             if (deleted > 0)
                 DiagLog.log("Drive: teto de " + capGb(ctx) + " GB: apaguei "
-                        + deleted + " segmento(s) antigo(s) da nuvem; "
-                        + "uso atual ~" + NvrService.formatBytes(total) + ".");
+                        + deleted + " segmento(s) antigo(s) da nuvem ("
+                        + primeiroApagado + " .. " + ultimoApagado
+                        + "); uso atual ~"
+                        + NvrService.formatBytes(total) + ".");
         } catch (Exception e) {
             DiagLog.log("Drive: conferir teto falhou: " + safe(e));
         }

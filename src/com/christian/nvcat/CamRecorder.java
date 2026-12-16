@@ -4507,9 +4507,15 @@ public class CamRecorder {
                     if (StorageProtocol.channelOf(f) == channel) segs.add(f);
             }
             if (segs.size() <= 1) return;
+            // Data da GRAVACAO (nome do arquivo), nao lastModified:
+            // reparo/conversao/copia renova o mtime e faria um
+            // segmento antigo parecer novo (mesmo erro do teto
+            // do Drive, 16/12/2026).
             java.util.Collections.sort(segs, new java.util.Comparator<File>() {
                 @Override public int compare(File a, File b) {
-                    return Long.compare(a.lastModified(), b.lastModified());
+                    return Long.compare(
+                            StorageProtocol.segmentStartMs(a, a.lastModified()),
+                            StorageProtocol.segmentStartMs(b, b.lastModified()));
                 }
             });
             long total = 0;
