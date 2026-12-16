@@ -9398,7 +9398,9 @@ public class MainActivity extends Activity {
                 ? (DriveStorage.accountEmail(this).isEmpty()
                         ? "Conta Google conectada"
                         : DriveStorage.accountEmail(this))
-                        + " · teto " + DriveStorage.capGb(this) + " GB"
+                        + " · teto " + DriveStorage.capGb(this)
+                        + " GB (usa até "
+                        + DriveStorage.effectiveCapGb(this) + " GB)"
                 : "Segmentos sobem pra nuvem com fila offline";
         storageBox.addView(storageRadio("storage_drive",
                 "Google Drive (nuvem)", driveDetail,
@@ -9559,8 +9561,12 @@ public class MainActivity extends Activity {
 
         panel.addView(text("Quanto da nuvem usar (teto)", 14, fg(), true),
                 matchWrap(14));
-        panel.addView(text("Passou do teto, os segmentos mais antigos "
-                + "são apagados do Drive.", 13, muted(), false),
+        panel.addView(text("Margem de segurança de "
+                + DriveStorage.SAFETY_MARGIN_GB + " GB: com teto de "
+                + DriveStorage.capGb(this) + " GB, as gravações usam "
+                + "no máximo " + DriveStorage.effectiveCapGb(this)
+                + " GB. Passou disso, os segmentos mais antigos são "
+                + "apagados do Drive um a um.", 13, muted(), false),
                 matchWrap(4));
         LinearLayout chips = new LinearLayout(this);
         chips.setOrientation(LinearLayout.HORIZONTAL);
@@ -9576,7 +9582,9 @@ public class MainActivity extends Activity {
             chip.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
                     DriveStorage.setCapGb(MainActivity.this, gb);
-                    toast("Teto do Drive: " + gb + " GB.");
+                    toast("Teto do Drive: " + gb + " GB (usa até "
+                            + DriveStorage.effectiveCapGb(
+                                    MainActivity.this) + " GB).");
                     if (screen == 3) showScreen(3);
                 }
             });

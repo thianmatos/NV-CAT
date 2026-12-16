@@ -97,6 +97,11 @@ public final class DriveStorage {
     private static final Charset UTF8 = Charset.forName("UTF-8");
     private static final long GB = 1024L * 1024L * 1024L;
     public static final int[] CAP_CHOICES_GB = {1, 2, 5, 10, 15};
+    // Margem de seguranca (16/12/2026, pedido do Christian):
+    // o teto definido nunca e usado inteiro -- sempre sobram
+    // 2 GB livres p/ Gmail/Fotos/lixeira e p/ a fila nao travar
+    // na cota cheia. Teto definido 15 GB = uso maximo 13 GB.
+    public static final int SAFETY_MARGIN_GB = 2;
 
     private static SharedPreferences prefs(Context ctx) {
         return ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
@@ -122,8 +127,18 @@ public final class DriveStorage {
     }
     public static void setCapGb(Context ctx, int gb) {
         appPrefs(ctx).edit().putInt("drive_cap_gb", gb).apply();
-        DiagLog.log("Drive: teto de nuvem definido para " + gb + " GB.");
+        DiagLog.log("Drive: teto de nuvem definido para " + gb
+                + " GB (margem de seguranca de " + SAFETY_MARGIN_GB
+                + " GB; uso maximo " + effectiveCapGb(ctx) + " GB).");
         kick(ctx);
+    }
+    // Teto efetivo: definido menos a margem de 2 GB (nunca
+    // abaixo de 1 GB, p/ os tetos pequenos continuarem usaveis).
+    public static int effectiveCapGb(Context ctx) {
+        return Math.max(1, capGb(ctx) - SAFETY_MARGIN_GB);
+    }
+    private static long effectiveCapBytes(Context ctx) {
+        return (long) effectiveCapGb(ctx) * GB;
     }
     public static boolean wifiOnly(Context ctx) {
         return appPrefs(ctx).getBoolean("drive_wifi_only", true);
@@ -886,20 +901,15 @@ public final class DriveStorage {
         return Long.MAX_VALUE;
     }
 
-    // Teto de GB (16/12/2026, pedido do Christian): NUNCA apagar
-    // tudo de uma vez quando enche. E um anel tipo NVR: a cada
-    // segmento novo que sobe, apaga o(s) mais antigo(s) UM A UM,
-    // so o necessario p/ caber o novo (orcamento: ate ~2x o
-    // tamanho do segmento recem-enviado por upload). Se a nuvem
-    // ja estiver muito acima do teto (teto baixado, reenvio
-    // grande), o excedente sai aos poucos, segmento a segmento,
-    // nos uploads seguintes -- nunca num lote grande.
+    // Teto de GB (16/12/2026, pedido do Christian): margem de
+    // seguranca de 2 GB -- teto definido 15 GB = uso maximo
+    // 13 GB. Acima do teto efetivo, apaga os mais antigos UM A
+    // UM (sequencial, nunca em lote) ate restaurar a margem.
     // Caminho normal usa a soma do rastreio local (sem listar o
     // Drive a cada segmento, que pesava no celular fraco); uma
     // auditoria com listagem a cada ~30 min pega o que o rastreio
     // nao ve (duplicados/orfaos), tambem com limite pequeno.
     private static volatile long lastCapCheckMs = 0;
-    private static volatile long lastCapDeferLogMs = 0;
 
     private static boolean apagarDoDrive(String token, String id) {
         try {
@@ -925,11 +935,12 @@ public final class DriveStorage {
     }
 
     // Drive cheio (403 de cota): apaga os segmentos MAIS ANTIGOS
-    // um a um, so o necessario p/ caber o proximo upload (no
-    // maximo 4 por rodada; as retentativas continuam liberando
-    // aos poucos, nunca em lote). Vale mesmo se o rastreio esta
-    // abaixo do teto: a cota real inclui Gmail/Fotos/lixeira e
-    // duplicados que o rastreio nao ve. Retorna bytes liberados.
+    // um a um ate o uso voltar ao teto efetivo (definido menos
+    // a margem de 2 GB) -- e essa margem que destrava a fila.
+    // Se o rastreio ja esta dentro do teto efetivo, libera so o
+    // necessario p/ caber o proximo upload (max. 4 por rodada):
+    // a cota real inclui Gmail/Fotos/lixeira e duplicados que o
+    // rastreio nao ve. Retorna bytes liberados.
     private static long liberarEspacoQuota(Context ctx,
                                            long bytesNecessarios) {
         try {
@@ -943,13 +954,23 @@ public final class DriveStorage {
                     return a.name.compareTo(b.name);
                 }
             });
-            long alvo = Math.max(bytesNecessarios * 2, 1);
+            long total = 0;
+            for (Tracked t : tracked) total += t.bytes;
+            long capEfetivo = effectiveCapBytes(ctx);
+            // Acima do teto efetivo: apagar um a um ate a margem
+            // (sem limite de 4 -- e o que restaura os 2 GB livres).
+            // Dentro dele: so o folego p/ o proximo upload.
+            boolean ateMargem = total > capEfetivo;
+            long alvo = ateMargem
+                    ? total - capEfetivo
+                    : Math.max(bytesNecessarios * 2, 1);
             long liberado = 0;
             int deleted = 0;
             String primeiro = "", ultimo = "";
             List<String> deletedIds = new ArrayList<String>();
             for (Tracked t : tracked) {
-                if (liberado >= alvo || deleted >= 4) break;
+                if (liberado >= alvo
+                        || (!ateMargem && deleted >= 4)) break;
                 if (t.fileId == null || t.fileId.isEmpty()) continue;
                 if (!apagarDoDrive(token, t.fileId)) continue;
                 liberado += t.bytes;
@@ -965,7 +986,14 @@ public final class DriveStorage {
                         + deleted + " segmento(s) antigo(s) um a um ("
                         + primeiro + " .. " + ultimo + "), liberados ~"
                         + NvrService.formatBytes(liberado)
-                        + " p/ a fila voltar a subir.");
+                        + (ateMargem
+                            ? " p/ restaurar a margem de "
+                              + SAFETY_MARGIN_GB + " GB (teto "
+                              + capGb(ctx) + " GB, uso maximo "
+                              + effectiveCapGb(ctx) + " GB; uso agora ~"
+                              + NvrService.formatBytes(total - liberado)
+                              + ")."
+                            : " p/ a fila voltar a subir."));
             else
                 DiagLog.log("Drive: cota cheia (403), mas nao "
                         + "consegui apagar segmento antigo p/ "
@@ -980,23 +1008,13 @@ public final class DriveStorage {
 
     private static void enforceCap(Context ctx, long bytesNovos,
                                    String fileIdNovo) {
-        // Reenvio grande em andamento: nao apagar pelo teto no
-        // meio da fila (comeria os antigos recem-reenviados antes
-        // de o usuario poder subir o teto). Depois que a fila
-        // drenar, a poda volta segmento a segmento.
-        int pendentes = pendingCount(ctx);
-        if (pendentes > 20) {
-            long agora = System.currentTimeMillis();
-            if (agora - lastCapDeferLogMs >= 30L * 60L * 1000L) {
-                lastCapDeferLogMs = agora;
-                DiagLog.log("Drive: teto adiado: fila com " + pendentes
-                        + " pendente(s) (reenvio em andamento); "
-                        + "depois apago um a um, sem lote.");
-            }
-            return;
-        }
+        // Margem de seguranca de 2 GB (16/12/2026): uso acima do
+        // teto efetivo (definido - 2 GB) apaga os mais antigos
+        // UM A UM ate voltar a margem, mesmo com fila grande --
+        // sem margem a cota enche e a fila trava (403). Nunca
+        // apaga o segmento que acabou de subir.
         try {
-            long cap = (long) capGb(ctx) * GB;
+            long cap = effectiveCapBytes(ctx);
             List<Tracked> tracked = readTracking(ctx);
             Collections.sort(tracked, new Comparator<Tracked>() {
                 @Override public int compare(Tracked a, Tracked b) {
@@ -1010,15 +1028,12 @@ public final class DriveStorage {
             if (total > cap) {
                 String token = accessToken(ctx);
                 if (token == null || token.isEmpty()) return;
-                // Orcamento desta rodada: caber o segmento novo e
-                // ainda encolher um pouco o excedente antigo.
-                long orcamento = Math.max(bytesNovos * 2, 1);
                 long liberado = 0;
                 int deleted = 0;
                 String primeiro = "", ultimo = "";
                 List<String> deletedIds = new ArrayList<String>();
                 for (Tracked t : tracked) {
-                    if (total <= cap || liberado >= orcamento) break;
+                    if (total <= cap) break;
                     if (t.fileId == null || t.fileId.isEmpty()) continue;
                     // Nunca apagar o segmento que acabou de subir.
                     if (t.fileId.equals(fileIdNovo)) continue;
@@ -1034,16 +1049,18 @@ public final class DriveStorage {
                     removeFromTracking(ctx, deletedIds);
                 if (deleted > 0)
                     DiagLog.log("Drive: teto de " + capGb(ctx)
-                            + " GB: apaguei " + deleted
+                            + " GB (uso maximo " + effectiveCapGb(ctx)
+                            + " GB, margem de " + SAFETY_MARGIN_GB
+                            + " GB): apaguei " + deleted
                             + " segmento(s) antigo(s) um a um ("
                             + primeiro + " .. " + ultimo
-                            + ") p/ caber o novo; uso ~"
+                            + ") ate restaurar a margem; uso ~"
                             + NvrService.formatBytes(total)
                             + (total > cap
-                                ? "; excedente de ~"
+                                ? "; ainda faltam ~"
                                   + NvrService.formatBytes(total - cap)
-                                  + " sai aos poucos nos proximos "
-                                  + "segmentos, sem lote."
+                                  + " (nao consegui apagar mais antigos "
+                                  + "nesta rodada)."
                                 : "."));
                 return;
             }
@@ -1085,12 +1102,12 @@ public final class DriveStorage {
             for (JSONObject f : all)
                 totalReal += parseLong(f.optString("size", "0"));
             if (totalReal <= cap) return;
-            // Mesmo na auditoria: no maximo 4 segmentos por vez.
+            // Auditoria tambem apaga um a um ate a margem.
             int deleted = 0;
             String primeiro = "", ultimo = "";
             List<String> deletedIds = new ArrayList<String>();
             for (JSONObject f : all) {
-                if (totalReal <= cap || deleted >= 4) break;
+                if (totalReal <= cap) break;
                 String id = f.optString("id", "");
                 long size = parseLong(f.optString("size", "0"));
                 if (id.isEmpty() || id.equals(fileIdNovo)) continue;
@@ -1104,13 +1121,16 @@ public final class DriveStorage {
             if (!deletedIds.isEmpty()) removeFromTracking(ctx, deletedIds);
             if (deleted > 0)
                 DiagLog.log("Drive: auditoria do teto de " + capGb(ctx)
-                        + " GB: apaguei " + deleted
+                        + " GB (uso maximo " + effectiveCapGb(ctx)
+                        + " GB, margem de " + SAFETY_MARGIN_GB
+                        + " GB): apaguei " + deleted
                         + " segmento(s) antigo(s) um a um ("
                         + primeiro + " .. " + ultimo + "); uso real ~"
                         + NvrService.formatBytes(totalReal)
                         + (totalReal > cap
-                            ? "; o resto do excedente sai aos poucos, "
-                              + "sem lote."
+                            ? "; ainda faltam ~"
+                              + NvrService.formatBytes(totalReal - cap)
+                              + " p/ a margem."
                             : "."));
         } catch (Exception e) {
             DiagLog.log("Drive: conferir teto falhou: " + safe(e));
@@ -2837,14 +2857,17 @@ public final class DriveStorage {
         synchronized (INDEX_LOCK) {
             for (Tracked t : readTracking(ctx)) naNuvem += t.bytes;
         }
-        long tetoBytes = (long) capGb(ctx) * GB;
+        long tetoBytes = effectiveCapBytes(ctx);
         String avisoTeto = "";
         if (entraram > 0 && naNuvem + bytes > tetoBytes) {
-            long precisaGb = (naNuvem + bytes + GB - 1) / GB;
+            long precisaGb = (naNuvem + bytes + GB - 1) / GB
+                    + SAFETY_MARGIN_GB;
             avisoTeto = " ATENCAO: nuvem (" + NvrService.formatBytes(naNuvem)
                     + ") + reenvio (" + NvrService.formatBytes(bytes)
-                    + ") passa do teto de " + capGb(ctx)
-                    + " GB; aumente o teto para ~" + precisaGb
+                    + ") passa do uso maximo de " + effectiveCapGb(ctx)
+                    + " GB (teto " + capGb(ctx) + " GB menos margem de "
+                    + SAFETY_MARGIN_GB + " GB); aumente o teto para ~"
+                    + precisaGb
                     + " GB ou o teto apagara os mais antigos de novo.";
         }
         String msg = "Reenvio de copias locais: " + locais
