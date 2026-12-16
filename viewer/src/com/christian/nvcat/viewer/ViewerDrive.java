@@ -9,10 +9,13 @@ import android.util.Base64;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -382,8 +385,13 @@ public class ViewerDrive {
         // 2) Convite: IDs diretos do codigo.
         Convite cv = conviteSalvo(ctx);
         if (cv != null) {
+            // ID direto do codigo so existe p/ index/presence;
+            // manifesto e indices por dia (v0.56) sao achados
+            // pelo nome na pasta do convite/compartilhada.
             String direto = "index.json".equals(nome)
-                    ? cv.indexId : cv.presenceId;
+                    ? cv.indexId
+                    : "presence.json".equals(nome)
+                            ? cv.presenceId : "";
             if (!direto.isEmpty()) {
                 String txt = downloadText(token, direto);
                 DiagLog.log("Viewer convite " + nome + " direto: "
@@ -533,10 +541,268 @@ public class ViewerDrive {
     }
 
     // ---------- Leitura do indice/presenca ----------
+    // v0.56: indice dividido por dia. Tenta o manifesto
+    // index-dias.json (mesmos caminhos casa propria/convite/
+    // compartilhada do lerJsonNome); baixa so o dia cujo
+    // atualizadoEm/segmentos mudaram vs cache em disco
+    // (filesDir/index-dias-cache/<casa>/<dia>.json + .meta).
+    // Dia fechado nao rebaixa a cada refresh de 1 min; o dia
+    // atual muda a cada minuto e rebaixa inteiro (parecido
+    // com o index.json de antes). Sem manifesto (gravador
+    // antigo): comportamento anterior identico. Manifesto
+    // ilegivel/vazio, todos os dias falhando ou mescla vazia:
+    // cai p/ index.json (nunca tela vazia se ele existe);
+    // dia que falhou sem cache tambem puxa o index.json como
+    // complemento da janela recente.
     public static Indice lerIndice(Context ctx) throws Exception {
-        String txt = lerJsonNome(ctx, "index.json");
-        if (txt == null) return null;
-        return parseIndice(txt);
+        String manTxt = null;
+        try { manTxt = lerJsonNome(ctx, "index-dias.json"); }
+        catch (Exception e) {
+            DiagLog.log("Viewer indexDias: ler manifesto "
+                    + "falhou: " + e);
+        }
+        if (manTxt == null) {
+            DiagLog.log("Viewer indexDias: sem manifesto "
+                    + "(gravador antigo?); usando index.json.");
+            String txt = lerJsonNome(ctx, "index.json");
+            if (txt == null) return null;
+            return parseIndice(txt);
+        }
+        try {
+            Indice idx = lerIndiceDias(ctx, manTxt);
+            if (idx != null && !idx.segmentos.isEmpty())
+                return idx;
+            DiagLog.log("Viewer indexDias: manifesto sem "
+                    + "segmentos aproveitaveis; complementando "
+                    + "com index.json.");
+            Indice doIndex = null;
+            String txt = lerJsonNome(ctx, "index.json");
+            if (txt != null) doIndex = parseIndice(txt);
+            if (idx == null) return doIndex;
+            if (doIndex != null) mesclarIndice(idx, doIndex);
+            return idx.segmentos.isEmpty() && doIndex != null
+                    ? doIndex : idx;
+        } catch (Exception e) {
+            DiagLog.log("Viewer indexDias: manifesto ilegivel ("
+                    + e + "); usando index.json.");
+            String txt = lerJsonNome(ctx, "index.json");
+            if (txt == null) return null;
+            return parseIndice(txt);
+        }
+    }
+
+    // Mescla segmentos de outra fonte sem duplicar
+    // canal@segundo; canais novos entram. Retorna quantos
+    // segmentos novos entraram.
+    static int mesclarIndice(Indice destino, Indice fonte) {
+        java.util.Set<String> vistos =
+                new java.util.HashSet<String>();
+        for (Segmento sg : destino.segmentos)
+            vistos.add(sg.canal + "@" + (sg.inicioMs / 1000));
+        int novos = 0;
+        for (Segmento sg : fonte.segmentos)
+            if (vistos.add(sg.canal + "@" + (sg.inicioMs / 1000))) {
+                destino.segmentos.add(sg);
+                novos++;
+            }
+        java.util.Set<Integer> canaisVistos =
+                new java.util.HashSet<Integer>();
+        for (Canal c : destino.canais) canaisVistos.add(c.canal);
+        for (Canal c : fonte.canais)
+            if (canaisVistos.add(c.canal)) destino.canais.add(c);
+        if (destino.fuso.isEmpty()) destino.fuso = fonte.fuso;
+        Collections.sort(destino.segmentos,
+                new Comparator<Segmento>() {
+                    @Override public int compare(Segmento a,
+                            Segmento b) {
+                        return Long.compare(a.inicioMs, b.inicioMs);
+                    }
+                });
+        return novos;
+    }
+
+    // Pasta de cache separada por casa/conta: trocar de conta
+    // ou de convite nao mistura dias de outra casa com mesmo
+    // atualizadoEm/segmentos.
+    private static File cacheDiasDir(Context ctx) {
+        Convite cv = conviteSalvo(ctx);
+        String chave = accountEmail(ctx) + "|"
+                + (cv == null ? "" : cv.pastaId + "|" + cv.dono);
+        String sub;
+        try {
+            byte[] h = MessageDigest.getInstance("SHA-1")
+                    .digest(chave.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < 8; i++)
+                sb.append(String.format("%02x", h[i]));
+            sub = sb.toString();
+        } catch (Exception e) { sub = "casa"; }
+        return new File(new File(ctx.getFilesDir(),
+                "index-dias-cache"), sub);
+    }
+
+    private static String lerArquivoTexto(File f) {
+        try {
+            BufferedReader r = new BufferedReader(
+                    new InputStreamReader(
+                            new FileInputStream(f),
+                            StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder();
+            char[] buf = new char[8192];
+            int n;
+            while ((n = r.read(buf)) > 0) sb.append(buf, 0, n);
+            r.close();
+            return sb.toString();
+        } catch (Exception e) { return null; }
+    }
+
+    private static void gravarArquivoTexto(File f, String txt) {
+        try {
+            File dir = f.getParentFile();
+            if (!dir.exists()) dir.mkdirs();
+            File tmp = new File(dir, f.getName() + ".tmp");
+            OutputStream out = new FileOutputStream(tmp);
+            out.write(txt.getBytes(StandardCharsets.UTF_8));
+            out.close();
+            if (!tmp.renameTo(f)) {
+                if (f.exists()) f.delete();
+                tmp.renameTo(f);
+            }
+        } catch (Exception e) {
+            DiagLog.log("Viewer indexDias: gravar cache "
+                    + f.getName() + " falhou: " + e);
+        }
+    }
+
+    private static Indice lerIndiceDias(Context ctx, String manTxt)
+            throws Exception {
+        JSONObject man = new JSONObject(manTxt);
+        JSONArray dias = man.optJSONArray("dias");
+        if (dias == null || dias.length() == 0) return null;
+        Indice idx = new Indice();
+        idx.fuso = man.optString("fuso",
+                man.optString("timezone", ""));
+        JSONArray canais = man.optJSONArray("canais");
+        if (canais == null) canais = man.optJSONArray("channels");
+        if (canais != null) for (int i = 0; i < canais.length(); i++) {
+            JSONObject c = canais.optJSONObject(i);
+            if (c == null) continue;
+            Canal canal = new Canal();
+            canal.canal = c.optInt("canal", c.optInt("channel", 0));
+            canal.nome = c.optString("nome",
+                    c.optString("name", ""));
+            if (canal.canal > 0) idx.canais.add(canal);
+        }
+        File dir = cacheDiasDir(ctx);
+        java.util.Set<String> diasManifesto =
+                new java.util.HashSet<String>();
+        int hits = 0, misses = 0, falhas = 0, doCacheVelho = 0;
+        for (int i = 0; i < dias.length(); i++) {
+            JSONObject d = dias.optJSONObject(i);
+            if (d == null) continue;
+            String dia = d.optString("dia", "");
+            if (!dia.matches("\\d{4}-\\d{2}-\\d{2}")) continue;
+            String arquivo = d.optString("arquivo",
+                    "index-" + dia + ".json");
+            if (!arquivo.matches(
+                    "index-\\d{4}-\\d{2}-\\d{2}\\.json"))
+                arquivo = "index-" + dia + ".json";
+            long atualizado = d.optLong("atualizadoEmEpochMs", 0);
+            long segmentos = d.optLong("segmentos", -1);
+            diasManifesto.add(dia);
+            File cacheJson = new File(dir, dia + ".json");
+            File cacheMeta = new File(dir, dia + ".meta");
+            String metaEsperada = atualizado + "\n" + segmentos
+                    + "\n" + arquivo;
+            Indice doDia = null;
+            String cacheTxt = lerArquivoTexto(cacheJson);
+            if (cacheTxt != null
+                    && metaEsperada.equals(
+                            lerArquivoTexto(cacheMeta))) {
+                try {
+                    doDia = parseIndice(cacheTxt);
+                    hits++;
+                } catch (Exception e) {
+                    DiagLog.log("Viewer indexDias: cache do dia "
+                            + dia + " corrompido (" + e
+                            + "); baixando de novo.");
+                    doDia = null;
+                }
+            }
+            if (doDia == null) {
+                misses++;
+                String txt = null;
+                try { txt = lerJsonNome(ctx, arquivo); }
+                catch (Exception e) {
+                    DiagLog.log("Viewer indexDias: baixar "
+                            + arquivo + " falhou: " + e);
+                }
+                if (txt != null) {
+                    try {
+                        doDia = parseIndice(txt);
+                        gravarArquivoTexto(cacheJson, txt);
+                        gravarArquivoTexto(cacheMeta, metaEsperada);
+                    } catch (Exception e) {
+                        DiagLog.log("Viewer indexDias: "
+                                + arquivo + " ilegivel: " + e);
+                        doDia = null;
+                    }
+                }
+                if (doDia == null && cacheTxt != null) {
+                    // Cache velho e melhor que perder o dia;
+                    // meta nao atualiza, proximo refresh tenta
+                    // baixar de novo.
+                    try {
+                        doDia = parseIndice(cacheTxt);
+                        doCacheVelho++;
+                    } catch (Exception ignored) { doDia = null; }
+                }
+                if (doDia == null) falhas++;
+            }
+            if (doDia != null) mesclarIndice(idx, doDia);
+        }
+        // Poda cache de dia que saiu do manifesto (teto
+        // apagou o dia inteiro): nao volta p/ timeline e nao
+        // acumula arquivo morto no aparelho.
+        int podados = 0;
+        File[] arquivosCache = dir.listFiles();
+        if (arquivosCache != null)
+            for (File f : arquivosCache) {
+                String nome = f.getName();
+                String dia = nome.replace(".json", "")
+                        .replace(".meta", "");
+                if ((nome.endsWith(".json")
+                        || nome.endsWith(".meta"))
+                        && dia.matches("\\d{4}-\\d{2}-\\d{2}")
+                        && !diasManifesto.contains(dia)) {
+                    if (f.delete()) podados++;
+                }
+            }
+        DiagLog.log("Viewer indexDias: manifesto com "
+                + diasManifesto.size() + " dia(s), segmentos="
+                + idx.segmentos.size() + ", cache hit=" + hits
+                + " miss=" + misses + " falha=" + falhas
+                + " cacheVelho=" + doCacheVelho
+                + " podados=" + podados + ".");
+        if (falhas > 0 && !idx.segmentos.isEmpty()) {
+            // Dia inacessivel sem cache (ex.: permissao do
+            // convidado ainda na fila): janela recente do
+            // index.json complementa p/ nao sumir gravacao.
+            try {
+                String txt = lerJsonNome(ctx, "index.json");
+                if (txt != null) {
+                    int novos = mesclarIndice(idx,
+                            parseIndice(txt));
+                    DiagLog.log("Viewer indexDias: complemento "
+                            + "index.json: +" + novos
+                            + " segmento(s).");
+                }
+            } catch (Exception e) {
+                DiagLog.log("Viewer indexDias: complemento "
+                        + "index.json falhou: " + e);
+            }
+        }
+        return idx;
     }
 
     public static Indice parseIndice(String txt) throws Exception {

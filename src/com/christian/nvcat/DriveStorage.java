@@ -175,6 +175,16 @@ public final class DriveStorage {
     }
     public static void logout(Context ctx) {
         indexSyncDone = false;
+        // Indice por dia: outra conta nao pode herdar os
+        // metadados de publicacao desta (pularia dias que
+        // nunca subiram na conta nova).
+        synchronized (DIAS_LOCK) {
+            diasSujos.clear();
+            indexDiasPublicado = false;
+            manifestoDiasPendente = true;
+        }
+        try { indexDiasMetaFile(ctx).delete(); }
+        catch (Exception ignored) {}
         prefs(ctx).edit().clear().apply();
         DiagLog.log("Drive: sessao encerrada pelo usuario (tokens apagados).");
     }
@@ -251,6 +261,12 @@ public final class DriveStorage {
                             : " (" + accountEmail(ctx) + ")."));
             // v1.12-teste: publica presenca + manifesto rastreado.
             indexSyncDone = false;
+            // Conta (re)logada: republica todos os dias, eles
+            // podem nao existir nesta conta do Drive.
+            synchronized (DIAS_LOCK) {
+                indexDiasPublicado = false;
+                manifestoDiasPendente = true;
+            }
             indexDirty = true;
             schedulePresence(ctx, true);
             kick(ctx);
@@ -1627,6 +1643,32 @@ public final class DriveStorage {
         return true;
     }
 
+    // Nomes de indice p/ compartilhar/revogar com convidado:
+    // index/presence de sempre + manifesto e indices por dia
+    // (v1.59). Os dias vem do rastreio (o que existe de fato);
+    // pasta ja compartilhada cobre o caminho SAF, isto cobre
+    // a leitura via API do convidado.
+    private static java.util.List<String>
+            nomesIndexParaCompartilhar(Context ctx) {
+        java.util.LinkedHashSet<String> nomes =
+                new java.util.LinkedHashSet<String>();
+        nomes.add("index.json");
+        nomes.add("presence.json");
+        nomes.add("index-dias.json");
+        try {
+            synchronized (INDEX_LOCK) {
+                for (Tracked t : readTracking(ctx))
+                    if (t.startMs > 0)
+                        nomes.add("index-" + diaDe(t.startMs)
+                                + ".json");
+            }
+        } catch (Exception e) {
+            DiagLog.log("IndexDias: listar dias p/ compartilhar "
+                    + "falhou: " + safe(e));
+        }
+        return new ArrayList<String>(nomes);
+    }
+
     // Compartilhamento pos-reconstrucao (campo 15/12/2026 07:28):
     // a reconstrucao do index trouxe de volta ~2200 segmentos,
     // mas eles nao tinham permissao individual p/ o convidado
@@ -1689,6 +1731,29 @@ public final class DriveStorage {
                     n++;
                 }
             }
+            // Manifesto + indices por dia ja publicados (ids
+            // guardados pelo upsertJson): convidado le via API
+            // sem depender so da pasta compartilhada. Arquivo
+            // novo de dia entra pelo enfileirarCompartilhar do
+            // proprio upsertJson ao publicar.
+            for (java.util.Map.Entry<String, ?> en
+                    : prefs(ctx).getAll().entrySet()) {
+                String k = en.getKey();
+                if (!k.startsWith("jsonfile_index-")) continue;
+                Object v = en.getValue();
+                if (!(v instanceof String)) continue;
+                String fid = (String) v;
+                if (fid.isEmpty()) continue;
+                for (String email : guests) {
+                    String chave = fid + "\t" + email;
+                    if (compartilhados.contains(chave)) { jaComp++; continue; }
+                    if (naFila.contains(chave)) { jaFila++; continue; }
+                    q.add(new String[]{"S", fid, email,
+                            "", "0", "0"});
+                    naFila.add(chave);
+                    n++;
+                }
+            }
             if (n > 0) escreverTsv(shareQueueFile(ctx), q);
         }
         DiagLog.log("Familia: compartilhar index (" + motivo + "): "
@@ -1711,7 +1776,7 @@ public final class DriveStorage {
             throw new Exception("entre com Google primeiro");
         String pasta = pastaRaizId(ctx, token);
         compartilharReader(token, pasta, e);
-        for (String nome : new String[]{"index.json", "presence.json"}) {
+        for (String nome : nomesIndexParaCompartilhar(ctx)) {
             String id = findFileId(ctx, token, pasta, nome);
             if (!id.isEmpty()) {
                 try { compartilharReader(token, id, e); }
@@ -1768,7 +1833,7 @@ public final class DriveStorage {
         String pasta = pastaRaizId(ctx, token);
         java.util.List<String> alvos = new ArrayList<String>();
         alvos.add(pasta);
-        for (String nome : new String[]{"index.json", "presence.json"}) {
+        for (String nome : nomesIndexParaCompartilhar(ctx)) {
             String id = findFileId(ctx, token, pasta, nome);
             if (!id.isEmpty()) alvos.add(id);
         }
@@ -2364,14 +2429,38 @@ public final class DriveStorage {
         return out;
     }
 
+    // Teto do rastreio (v1.59): escala com o teto efetivo de
+    // GB (~220 segmentos/GB) com piso de 5000 (comportamento
+    // antigo p/ tetos pequenos) e teto de seguranca de 60000
+    // p/ aparelho fraco. Teto definido 100 GB = efetivo 98 GB
+    // = 21560 segmentos (~3,7 dias com 4 cameras), em vez dos
+    // 5000 fixos (~21 h) que escondiam o resto do Drive.
+    static int limiteRastreio(Context ctx) {
+        long v = (long) effectiveCapGb(ctx) * 220L;
+        if (v < 5000) v = 5000;
+        if (v > 60000) v = 60000;
+        return (int) v;
+    }
+
     private static void writeTracking(Context ctx, List<Tracked> items) {
         Collections.sort(items, new Comparator<Tracked>() {
             @Override public int compare(Tracked a, Tracked b) {
                 return Long.compare(a.startMs, b.startMs);
             }
         });
-        // Teto do manifesto: ficam os 5000 mais recentes.
-        while (items.size() > 5000) items.remove(0);
+        int limite = limiteRastreio(ctx);
+        if (items.size() > limite) {
+            int podados = items.size() - limite;
+            // Dia podado muda no Drive: republicar o indice
+            // daquele dia sem os segmentos que sairam.
+            for (int i = 0; i < podados; i++)
+                marcarDiaSujo(items.get(i).startMs);
+            items.subList(0, podados).clear();
+            DiagLog.log("IndexDias: rastreio podado: " + podados
+                    + " segmento(s) mais antigo(s) fora (limite "
+                    + limite + ", teto efetivo "
+                    + effectiveCapGb(ctx) + " GB).");
+        }
         File f = trackingFile(ctx);
         File tmp = new File(f.getParentFile(), f.getName() + ".tmp");
         try {
@@ -2432,6 +2521,7 @@ public final class DriveStorage {
                 keep.add(t);
                 writeTracking(ctx, keep);
             }
+            marcarDiaSujo(t.startMs);
             // Subiu (de novo): a lapide antiga nao pode derrubar
             // este segmento numa mescla/reenvio futuro.
             removeTombstones(ctx, java.util.Arrays.asList(
@@ -2457,8 +2547,13 @@ public final class DriveStorage {
                 List<String> chavesApagadas = new ArrayList<String>();
                 for (Tracked t : items) {
                     if (!fileIds.contains(t.fileId)) keep.add(t);
-                    else chavesApagadas.add(
-                            chaveSegmento(t.channel, t.startMs));
+                    else {
+                        chavesApagadas.add(
+                                chaveSegmento(t.channel, t.startMs));
+                        // Teto apagou: indice do dia (mesmo dia
+                        // fechado) precisa refletir a exclusao.
+                        marcarDiaSujo(t.startMs);
+                    }
                 }
                 addTombstones(ctx, chavesApagadas);
                 if (keep.size() != items.size())
@@ -2561,6 +2656,7 @@ public final class DriveStorage {
                 items.add(t);
                 ids.add(t.fileId);
                 chaves.add(t.channel + "@" + t.startMs);
+                marcarDiaSujo(t.startMs);
                 added++;
             }
             if (added > 0) writeTracking(ctx, items);
@@ -2929,6 +3025,7 @@ public final class DriveStorage {
         int total;
         synchronized (INDEX_LOCK) { total = readTracking(ctx).size(); }
         upsertJson(ctx, "index.json", indexJson(ctx).toString());
+        publicarIndexDiasSeguro(ctx);
         int compartilhando = enfileirarCompartilharIndex(ctx,
                 "reconstrucao manual");
         indexSyncDone = true;
@@ -3000,18 +3097,46 @@ public final class DriveStorage {
                     "primeira sincronizacao/reconstrucao automatica");
         if (total < remoto.size())
             // So encolhe por lapide (apagado no teto), duplicado
-            // canal+inicio ou teto de 5000 do rastreio -- a
-            // mescla acima ja uniu tudo que existia no remoto.
+            // canal+inicio ou teto do rastreio -- a mescla
+            // acima ja uniu tudo que existia no remoto (o
+            // index.json e so a janela recente de 5000).
             DiagLog.log("Index: total " + total + " < remoto "
                     + remoto.size() + " apos mescla (lapides/"
                     + "duplicados/teto); gravando o mesclado.");
         upsertJson(ctx, "index.json", indexJson(ctx).toString());
+        // Dias + manifesto depois do index.json: falha aqui
+        // nao derruba o index ja gravado (log IndexDias: e
+        // nova tentativa no proximo ciclo de sincronizacao).
+        publicarIndexDiasSeguro(ctx);
         return total;
     }
 
+    private static JSONObject segmentoJson(Tracked t)
+            throws Exception {
+        JSONObject s = new JSONObject();
+        s.put("canal", t.channel + 1);
+        s.put("channel", t.channel + 1);
+        s.put("nome", t.camName);
+        s.put("inicioEpochMs", t.startMs);
+        s.put("startEpochMs", t.startMs);
+        s.put("fimEpochMs", t.endMs);
+        s.put("endEpochMs", t.endMs);
+        s.put("duracaoMs", t.endMs - t.startMs);
+        s.put("fileId", t.fileId);
+        s.put("bytes", t.bytes);
+        s.put("codec", t.codec);
+        return s;
+    }
+
+    // index.json continua sendo a JANELA RECENTE (5000 mais
+    // novos, ~1,2 MB): site e Viewer antigo leem igual a
+    // antes. O historico completo vai nos indices por dia.
     private static JSONObject indexJson(Context ctx) throws Exception {
         List<Tracked> items;
         synchronized (INDEX_LOCK) { items = readTracking(ctx); }
+        if (items.size() > 5000)
+            items = new ArrayList<Tracked>(
+                    items.subList(items.size() - 5000, items.size()));
         JSONObject o = new JSONObject();
         o.put("versao", 1);
         o.put("aparelho", Build.MODEL);
@@ -3022,22 +3147,258 @@ public final class DriveStorage {
         o.put("updatedAtEpochMs", System.currentTimeMillis());
         o.put("canais", channelsJson(ctx));
         JSONArray segs = new JSONArray();
-        for (Tracked t : items) {
-            JSONObject s = new JSONObject();
-            s.put("canal", t.channel + 1);
-            s.put("channel", t.channel + 1);
-            s.put("nome", t.camName);
-            s.put("inicioEpochMs", t.startMs);
-            s.put("startEpochMs", t.startMs);
-            s.put("fimEpochMs", t.endMs);
-            s.put("endEpochMs", t.endMs);
-            s.put("duracaoMs", t.endMs - t.startMs);
-            s.put("fileId", t.fileId);
-            s.put("bytes", t.bytes);
-            s.put("codec", t.codec);
-            segs.put(s);
-        }
+        for (Tracked t : items) segs.put(segmentoJson(t));
         o.put("segmentos", segs);
         return o;
+    }
+
+    // ---------- indice dividido por dia (v1.59) ----------
+    // index-AAAA-MM-DD.json por dia de gravacao (fuso local,
+    // mesmo formato de segmentos do index.json + campo dia)
+    // + manifesto pequeno index-dias.json. So dia alterado e
+    // reescrito; dia fechado nao muda (exceto teto apagando
+    // segmento dele, que marca o dia sujo). Dia que esvaziou:
+    // publica o arquivo com segmentos=[] e SAI do manifesto
+    // (Viewer novo le so dias do manifesto; SAF idem quando
+    // ha manifesto). Metadados locais (dia, atualizadoEm,
+    // segmentos, hash) persistem em index-dias-meta.tsv p/
+    // o manifesto nao trocar o atualizadoEm de dia intacto
+    // (senao o Viewer rebaixaria todos os dias a cada minuto)
+    // e p/ detectar mudanca mesmo se o processo morrer com
+    // dia sujo pendente (contagem/hash divergem = republica).
+    private static final Object DIAS_LOCK = new Object();
+    private static final java.util.Set<String> diasSujos =
+            new java.util.HashSet<String>();
+    private static volatile boolean indexDiasPublicado = false;
+    private static volatile boolean manifestoDiasPendente = true;
+
+    static String diaDe(long startMs) {
+        return new java.text.SimpleDateFormat("yyyy-MM-dd",
+                Locale.US).format(new java.util.Date(startMs));
+    }
+
+    private static void marcarDiaSujo(long startMs) {
+        if (startMs <= 0) return;
+        synchronized (DIAS_LOCK) { diasSujos.add(diaDe(startMs)); }
+    }
+
+    private static File indexDiasMetaFile(Context ctx) {
+        return new File(ctx.getFilesDir(), "index-dias-meta.tsv");
+    }
+
+    // dia -> {atualizadoEm, segmentos, hash}
+    private static java.util.Map<String, long[]> lerMetaDias(
+            Context ctx) {
+        java.util.Map<String, long[]> out =
+                new java.util.TreeMap<String, long[]>();
+        File f = indexDiasMetaFile(ctx);
+        if (!f.exists()) return out;
+        try {
+            BufferedReader r = new BufferedReader(
+                    new InputStreamReader(
+                            new FileInputStream(f), UTF8));
+            String line;
+            while ((line = r.readLine()) != null) {
+                String[] p = line.split("\t", -1);
+                if (p.length < 4) continue;
+                out.put(p[0], new long[]{parseLong(p[1]),
+                        parseLong(p[2]), parseLong(p[3])});
+            }
+            r.close();
+        } catch (Exception e) {
+            DiagLog.log("IndexDias: leitura de metadados "
+                    + "falhou: " + safe(e));
+        }
+        return out;
+    }
+
+    private static void escreverMetaDias(Context ctx,
+            java.util.Map<String, long[]> meta) {
+        File f = indexDiasMetaFile(ctx);
+        File tmp = new File(f.getParentFile(), f.getName() + ".tmp");
+        try {
+            FileOutputStream out = new FileOutputStream(tmp);
+            for (java.util.Map.Entry<String, long[]> e
+                    : meta.entrySet()) {
+                long[] v = e.getValue();
+                out.write((e.getKey() + "\t" + v[0] + "\t" + v[1]
+                        + "\t" + v[2] + "\n").getBytes(UTF8));
+            }
+            out.close();
+            if (!tmp.renameTo(f)) {
+                FileOutputStream direct = new FileOutputStream(f);
+                FileInputStream in = new FileInputStream(tmp);
+                byte[] buf = new byte[8192]; int n;
+                while ((n = in.read(buf)) > 0)
+                    direct.write(buf, 0, n);
+                in.close(); direct.close(); tmp.delete();
+            }
+        } catch (Exception e) {
+            DiagLog.log("IndexDias: escrita de metadados "
+                    + "falhou: " + safe(e));
+        }
+    }
+
+    private static long hashDia(List<Tracked> items) {
+        long h = 1125899906842597L;
+        for (Tracked t : items) {
+            h = h * 31 + (t.fileId == null ? 0 : t.fileId.hashCode());
+            h = h * 31 + t.channel;
+            h = h * 31 + t.startMs;
+            h = h * 31 + t.endMs;
+        }
+        return h;
+    }
+
+    private static JSONObject diaJson(Context ctx, String dia,
+            List<Tracked> items) throws Exception {
+        JSONObject o = new JSONObject();
+        o.put("versao", 2);
+        o.put("dia", dia);
+        o.put("aparelho", Build.MODEL);
+        o.put("appVersion", LocalSiteServer.appVersion(ctx));
+        o.put("fuso", TimeZone.getDefault().getID());
+        o.put("timezone", TimeZone.getDefault().getID());
+        o.put("atualizadoEmEpochMs", System.currentTimeMillis());
+        o.put("updatedAtEpochMs", System.currentTimeMillis());
+        o.put("canais", channelsJson(ctx));
+        JSONArray segs = new JSONArray();
+        for (Tracked t : items) segs.put(segmentoJson(t));
+        o.put("segmentos", segs);
+        return o;
+    }
+
+    private static void publicarIndexDiasSeguro(Context ctx) {
+        try { publicarIndexDias(ctx); }
+        catch (Exception e) {
+            DiagLog.log("IndexDias: publicar falhou: " + safe(e)
+                    + "; index.json ja gravado fica valendo, "
+                    + "tento de novo no proximo ciclo.");
+        }
+    }
+
+    private static void publicarIndexDias(Context ctx) {
+        List<Tracked> items;
+        synchronized (INDEX_LOCK) { items = readTracking(ctx); }
+        java.text.SimpleDateFormat fmt =
+                new java.text.SimpleDateFormat("yyyy-MM-dd",
+                        Locale.US);
+        java.util.Map<String, List<Tracked>> porDia =
+                new java.util.TreeMap<String, List<Tracked>>();
+        int semData = 0;
+        for (Tracked t : items) {
+            if (t.startMs <= 0) { semData++; continue; }
+            String dia = fmt.format(new java.util.Date(t.startMs));
+            List<Tracked> lista = porDia.get(dia);
+            if (lista == null) {
+                lista = new ArrayList<Tracked>();
+                porDia.put(dia, lista);
+            }
+            lista.add(t);
+        }
+        java.util.Map<String, long[]> meta = lerMetaDias(ctx);
+        java.util.Set<String> sujos;
+        boolean primeira;
+        synchronized (DIAS_LOCK) {
+            sujos = new java.util.HashSet<String>(diasSujos);
+            primeira = !indexDiasPublicado;
+        }
+        // Dias a (re)publicar: primeira vez todos; depois so
+        // sujos ou divergentes dos metadados (processo morreu
+        // com pendencia, reinstalacao, troca de conta).
+        java.util.Set<String> publicar =
+                new java.util.TreeSet<String>();
+        for (java.util.Map.Entry<String, List<Tracked>> e
+                : porDia.entrySet()) {
+            long[] m = meta.get(e.getKey());
+            if (primeira || sujos.contains(e.getKey()) || m == null
+                    || m[1] != e.getValue().size()
+                    || m[2] != hashDia(e.getValue()))
+                publicar.add(e.getKey());
+        }
+        // Dia sujo que esvaziou (teto apagou tudo): publica
+        // vazio e sai do manifesto.
+        for (String dia : sujos)
+            if (!porDia.containsKey(dia)) publicar.add(dia);
+        int ok = 0, falhas = 0;
+        boolean metaMudou = false;
+        for (String dia : publicar) {
+            List<Tracked> lista = porDia.get(dia);
+            if (lista == null) lista = new ArrayList<Tracked>();
+            try {
+                upsertJson(ctx, "index-" + dia + ".json",
+                        diaJson(ctx, dia, lista).toString());
+                if (lista.isEmpty()) meta.remove(dia);
+                else meta.put(dia, new long[]{
+                        System.currentTimeMillis(), lista.size(),
+                        hashDia(lista)});
+                metaMudou = true;
+                synchronized (DIAS_LOCK) { diasSujos.remove(dia); }
+                ok++;
+                DiagLog.log("IndexDias: index-" + dia + ".json "
+                        + "publicado (" + lista.size()
+                        + " segmento(s)).");
+            } catch (Exception e) {
+                falhas++;
+                DiagLog.log("IndexDias: publicar index-" + dia
+                        + ".json falhou: " + safe(e)
+                        + "; dia fica pendente p/ proximo ciclo, "
+                        + "outros dias e index.json nao sao "
+                        + "afetados.");
+            }
+        }
+        if (metaMudou) escreverMetaDias(ctx, meta);
+        synchronized (DIAS_LOCK) { indexDiasPublicado = true; }
+        if (ok == 0 && !manifestoDiasPendente && !primeira) {
+            DiagLog.log("IndexDias: nenhum dia alterado ("
+                    + porDia.size() + " dia(s), " + items.size()
+                    + " segmento(s) no rastreio"
+                    + (semData > 0 ? ", " + semData
+                            + " sem data fora dos dias" : "")
+                    + "); manifesto nao reescrito.");
+            return;
+        }
+        // Manifesto reflete o que esta PUBLICADO (metadados):
+        // dia que falhou mantem entrada antiga (ou fica fora
+        // se nunca publicou) e o Viewer nao rebaixa a toa.
+        try {
+            JSONObject man = new JSONObject();
+            man.put("versao", 2);
+            man.put("aparelho", Build.MODEL);
+            man.put("appVersion", LocalSiteServer.appVersion(ctx));
+            man.put("fuso", TimeZone.getDefault().getID());
+            man.put("timezone", TimeZone.getDefault().getID());
+            man.put("atualizadoEmEpochMs",
+                    System.currentTimeMillis());
+            man.put("canais", channelsJson(ctx));
+            JSONArray dias = new JSONArray();
+            int totalSegs = 0;
+            for (String dia : porDia.keySet()) {
+                long[] m = meta.get(dia);
+                if (m == null) continue;
+                JSONObject d = new JSONObject();
+                d.put("dia", dia);
+                d.put("arquivo", "index-" + dia + ".json");
+                d.put("segmentos", m[1]);
+                d.put("atualizadoEmEpochMs", m[0]);
+                dias.put(d);
+                totalSegs += (int) m[1];
+            }
+            man.put("dias", dias);
+            upsertJson(ctx, "index-dias.json", man.toString());
+            manifestoDiasPendente = false;
+            DiagLog.log("IndexDias: manifesto index-dias.json "
+                    + "publicado: " + dias.length() + " dia(s), "
+                    + totalSegs + " segmento(s) no total; "
+                    + ok + " dia(s) reescrito(s) neste ciclo, "
+                    + falhas + " falha(s), rastreio="
+                    + items.size() + " (limite "
+                    + limiteRastreio(ctx) + ").");
+        } catch (Exception e) {
+            manifestoDiasPendente = true;
+            DiagLog.log("IndexDias: publicar manifesto falhou: "
+                    + safe(e) + "; tento de novo no proximo "
+                    + "ciclo (dias ja publicados ficam valendo).");
+        }
     }
 }

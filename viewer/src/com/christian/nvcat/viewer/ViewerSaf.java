@@ -51,6 +51,29 @@ public class ViewerSaf {
     private static final Pattern CANAL_PAT =
             Pattern.compile("canal0*(\\d+)");
     private static final int MAX_ENTRADAS = 30000;
+    private static final Pattern DIA_PAT = Pattern.compile(
+            "^index-(\\d{4}-\\d{2}-\\d{2})\\.json$");
+    // Cache estatico dos indices por dia ja parseados
+    // (v0.56): chave arvore|nome, vale enquanto o tamanho
+    // nao mudar -- refresh de 1 min nao reler/reparseia dia
+    // fechado inteiro. Segmentos sao clonados ao mesclar
+    // (a Activity muta uriLocal/arquivoLocal do objeto).
+    private static final Map<String, Object[]> CACHE_DIAS =
+            new HashMap<String, Object[]>(); // -> {tamanho, Indice}
+
+    private static ViewerDrive.Segmento clonar(
+            ViewerDrive.Segmento o) {
+        ViewerDrive.Segmento c = new ViewerDrive.Segmento();
+        c.canal = o.canal;
+        c.inicioMs = o.inicioMs;
+        c.fimMs = o.fimMs;
+        c.duracaoMs = o.duracaoMs;
+        c.bytes = o.bytes;
+        c.fileId = o.fileId;
+        c.codec = o.codec;
+        c.nome = o.nome;
+        return c;
+    }
     private static final int MAX_PROFUNDIDADE = 6;
     static int ultimasEntradas, ultimosArquivos;
 
@@ -235,13 +258,142 @@ public class ViewerSaf {
         Resultado r = new Resultado();
         r.indice = new ViewerDrive.Indice();
 
-        Entrada indexE = null, presenceE = null;
+        Entrada indexE = null, presenceE = null, manifestoE = null;
+        Map<String, Entrada> diasE =
+                new java.util.TreeMap<String, Entrada>();
         for (Entrada e : arquivos) {
             if ("index.json".equals(e.nome) && indexE == null)
                 indexE = e;
             if ("presence.json".equals(e.nome) && presenceE == null)
                 presenceE = e;
+            if ("index-dias.json".equals(e.nome)
+                    && manifestoE == null)
+                manifestoE = e;
+            Matcher dm = DIA_PAT.matcher(e.nome);
+            if (dm.matches() && !diasE.containsKey(dm.group(1)))
+                diasE.put(dm.group(1), e);
         }
+        // Manifesto presente e legivel = lista autoritativa
+        // de dias (dia esvaziado pelo teto sai dele, mesmo se
+        // o provedor ainda servir o arquivo velho). Sem
+        // manifesto: mescla os index-AAAA-MM-DD.json achados.
+        // Index.json e API continuam complementando depois.
+        java.util.Set<String> diasManifesto = null;
+        ViewerDrive.Indice doManifesto = null;
+        if (manifestoE != null) {
+            try {
+                String txt = lerTexto(ctx,
+                        docUri(tree, manifestoE.docId));
+                if (txt != null) {
+                    org.json.JSONObject man =
+                            new org.json.JSONObject(txt);
+                    org.json.JSONArray dias =
+                            man.optJSONArray("dias");
+                    if (dias != null) {
+                        diasManifesto =
+                                new java.util.HashSet<String>();
+                        for (int i = 0; i < dias.length(); i++) {
+                            org.json.JSONObject d =
+                                    dias.optJSONObject(i);
+                            if (d == null) continue;
+                            String dia = d.optString("dia", "");
+                            if (dia.matches(
+                                    "\\d{4}-\\d{2}-\\d{2}"))
+                                diasManifesto.add(dia);
+                        }
+                        doManifesto = new ViewerDrive.Indice();
+                        doManifesto.fuso = man.optString("fuso",
+                                man.optString("timezone", ""));
+                        org.json.JSONArray canais =
+                                man.optJSONArray("canais");
+                        if (canais != null)
+                            for (int i = 0; i < canais.length();
+                                    i++) {
+                                org.json.JSONObject c =
+                                        canais.optJSONObject(i);
+                                if (c == null) continue;
+                                ViewerDrive.Canal canal =
+                                        new ViewerDrive.Canal();
+                                canal.canal = c.optInt("canal",
+                                        c.optInt("channel", 0));
+                                canal.nome = c.optString("nome",
+                                        c.optString("name", ""));
+                                if (canal.canal > 0)
+                                    doManifesto.canais.add(canal);
+                            }
+                    }
+                }
+            } catch (Exception ex) {
+                DiagLog.log("Viewer indexDias: SAF manifesto "
+                        + "ilegivel: " + ex);
+                diasManifesto = null;
+            }
+        }
+        // Parseia os dias (cache estatico por nome+tamanho).
+        ViewerDrive.Indice dosDias = new ViewerDrive.Indice();
+        int diasHit = 0, diasMiss = 0, diasFalha = 0;
+        synchronized (CACHE_DIAS) {
+            for (Map.Entry<String, Entrada> en
+                    : diasE.entrySet()) {
+                if (diasManifesto != null
+                        && !diasManifesto.contains(en.getKey()))
+                    continue;
+                Entrada e = en.getValue();
+                String chave = tree.toString() + "|" + e.nome;
+                Object[] cache = CACHE_DIAS.get(chave);
+                ViewerDrive.Indice doDia = null;
+                if (cache != null
+                        && ((Long) cache[0]).longValue()
+                                == e.tamanho
+                        && e.tamanho > 0) {
+                    doDia = (ViewerDrive.Indice) cache[1];
+                    diasHit++;
+                } else {
+                    diasMiss++;
+                    try {
+                        String txt = lerTexto(ctx,
+                                docUri(tree, e.docId));
+                        if (txt != null) {
+                            doDia = ViewerDrive.parseIndice(txt);
+                            CACHE_DIAS.put(chave, new Object[]{
+                                    Long.valueOf(e.tamanho),
+                                    doDia});
+                        }
+                    } catch (Exception ex) {
+                        diasFalha++;
+                        DiagLog.log("Viewer indexDias: SAF "
+                                + e.nome + ": " + ex);
+                    }
+                }
+                if (doDia != null) {
+                    if (dosDias.fuso.isEmpty())
+                        dosDias.fuso = doDia.fuso;
+                    for (ViewerDrive.Segmento sg
+                            : doDia.segmentos)
+                        dosDias.segmentos.add(clonar(sg));
+                    for (ViewerDrive.Canal c : doDia.canais) {
+                        boolean existe = false;
+                        for (ViewerDrive.Canal x : dosDias.canais)
+                            if (x.canal == c.canal) existe = true;
+                        if (!existe) {
+                            ViewerDrive.Canal nc =
+                                    new ViewerDrive.Canal();
+                            nc.canal = c.canal;
+                            nc.nome = c.nome;
+                            dosDias.canais.add(nc);
+                        }
+                    }
+                }
+            }
+        }
+        if (!diasE.isEmpty() || manifestoE != null)
+            DiagLog.log("Viewer indexDias: SAF dias na pasta="
+                    + diasE.size() + " manifesto="
+                    + (diasManifesto == null ? "ausente"
+                            : String.valueOf(diasManifesto.size()))
+                    + " segmentosDias=" + dosDias.segmentos.size()
+                    + " cache hit=" + diasHit + " miss=" + diasMiss
+                    + " falha=" + diasFalha + ".");
         ViewerDrive.Indice doIndex = null;
         if (indexE != null) {
             try {
@@ -268,11 +420,22 @@ public class ViewerSaf {
             r.indice.fuso = doIndex.fuso;
             r.indice.canais.addAll(doIndex.canais);
         }
+        if (r.indice.canais.isEmpty() && doManifesto != null)
+            r.indice.canais.addAll(doManifesto.canais);
+        if (r.indice.canais.isEmpty())
+            r.indice.canais.addAll(dosDias.canais);
+        if (r.indice.fuso.isEmpty() && doManifesto != null)
+            r.indice.fuso = doManifesto.fuso;
+        if (r.indice.fuso.isEmpty()) r.indice.fuso = dosDias.fuso;
         // Duracoes reais do index, casadas por canal+inicio.
         Map<String, ViewerDrive.Segmento> porChave =
                 new HashMap<String, ViewerDrive.Segmento>();
         if (doIndex != null)
             for (ViewerDrive.Segmento s : doIndex.segmentos)
+                porChave.put(s.canal + "@" + (s.inicioMs / 1000), s);
+        for (ViewerDrive.Segmento s : dosDias.segmentos)
+            if (!porChave.containsKey(
+                    s.canal + "@" + (s.inicioMs / 1000)))
                 porChave.put(s.canal + "@" + (s.inicioMs / 1000), s);
 
         SimpleDateFormat fmt = new SimpleDateFormat(
@@ -343,6 +506,22 @@ public class ViewerSaf {
                 }
             }
         }
+        // Indices por dia: historico alem da janela recente
+        // do index.json (dedupe canal@segundo ja feito acima
+        // p/ mp4 da varredura e index.json).
+        int novosDias = 0;
+        for (ViewerDrive.Segmento sg : dosDias.segmentos) {
+            if (sg.inicioMs > r.indexMaisRecenteMs)
+                r.indexMaisRecenteMs = sg.inicioMs;
+            if (vistos.add(sg.canal + "@" + (sg.inicioMs / 1000))) {
+                r.indice.segmentos.add(sg);
+                r.mesclados++;
+                novosDias++;
+            }
+        }
+        if (novosDias > 0)
+            DiagLog.log("Viewer indexDias: SAF +" + novosDias
+                    + " segmento(s) dos indices por dia.");
         // Segunda fonte do indice: API do Drive (codigo do
         // convite / casa propria). Se o provedor SAF estiver
         // com cache velho inteiro (index.json incluido), a
