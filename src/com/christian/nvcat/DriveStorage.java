@@ -596,7 +596,7 @@ public final class DriveStorage {
                         + " (" + file.length() + " bytes); pendentes="
                         + pendingCount(ctx) + ". Copia local mantida "
                         + "(teste nao apaga gravacao local).");
-                enforceCap(ctx);
+                enforceCap(ctx, file.length(), fileId);
             } catch (Exception e) {
                 String msg = safe(e);
                 prefs(ctx).edit().putString("last_error", msg).apply();
@@ -870,20 +870,111 @@ public final class DriveStorage {
         return Long.MAX_VALUE;
     }
 
-    // Teto de GB: soma o que o app ja subiu (escopo drive.file so
-    // ve os proprios arquivos) e apaga os mais antigos alem do teto.
+    // Teto de GB (16/12/2026, pedido do Christian): NUNCA apagar
+    // tudo de uma vez quando enche. E um anel tipo NVR: a cada
+    // segmento novo que sobe, apaga o(s) mais antigo(s) UM A UM,
+    // so o necessario p/ caber o novo (orcamento: ate ~2x o
+    // tamanho do segmento recem-enviado por upload). Se a nuvem
+    // ja estiver muito acima do teto (teto baixado, reenvio
+    // grande), o excedente sai aos poucos, segmento a segmento,
+    // nos uploads seguintes -- nunca num lote grande.
+    // Caminho normal usa a soma do rastreio local (sem listar o
+    // Drive a cada segmento, que pesava no celular fraco); uma
+    // auditoria com listagem a cada ~30 min pega o que o rastreio
+    // nao ve (duplicados/orfaos), tambem com limite pequeno.
     private static volatile long lastCapCheckMs = 0;
-    private static void enforceCap(Context ctx) {
-        // v1.16: no maximo 1x a cada 30 min. Antes listava todos
-        // os mp4 do Drive depois de cada segmento (crescia sem
-        // parar e pesava justamente no celular fraco).
-        long agora = System.currentTimeMillis();
-        if (agora - lastCapCheckMs < 30L * 60L * 1000L) return;
-        lastCapCheckMs = agora;
+    private static volatile long lastCapDeferLogMs = 0;
+
+    private static boolean apagarDoDrive(String token, String id) {
         try {
+            HttpURLConnection del = open(
+                    "https://www.googleapis.com/drive/v3/files/" + enc(id));
+            del.setRequestMethod("DELETE");
+            del.setRequestProperty("Authorization", "Bearer " + token);
+            int code = del.getResponseCode();
+            drain(del);
+            return code == 200 || code == 204;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static void enforceCap(Context ctx, long bytesNovos,
+                                   String fileIdNovo) {
+        // Reenvio grande em andamento: nao apagar pelo teto no
+        // meio da fila (comeria os antigos recem-reenviados antes
+        // de o usuario poder subir o teto). Depois que a fila
+        // drenar, a poda volta segmento a segmento.
+        int pendentes = pendingCount(ctx);
+        if (pendentes > 20) {
+            long agora = System.currentTimeMillis();
+            if (agora - lastCapDeferLogMs >= 30L * 60L * 1000L) {
+                lastCapDeferLogMs = agora;
+                DiagLog.log("Drive: teto adiado: fila com " + pendentes
+                        + " pendente(s) (reenvio em andamento); "
+                        + "depois apago um a um, sem lote.");
+            }
+            return;
+        }
+        try {
+            long cap = (long) capGb(ctx) * GB;
+            List<Tracked> tracked = readTracking(ctx);
+            Collections.sort(tracked, new Comparator<Tracked>() {
+                @Override public int compare(Tracked a, Tracked b) {
+                    if (a.startMs != b.startMs)
+                        return Long.compare(a.startMs, b.startMs);
+                    return a.name.compareTo(b.name);
+                }
+            });
+            long total = 0;
+            for (Tracked t : tracked) total += t.bytes;
+            if (total > cap) {
+                String token = accessToken(ctx);
+                if (token == null || token.isEmpty()) return;
+                // Orcamento desta rodada: caber o segmento novo e
+                // ainda encolher um pouco o excedente antigo.
+                long orcamento = Math.max(bytesNovos * 2, 1);
+                long liberado = 0;
+                int deleted = 0;
+                String primeiro = "", ultimo = "";
+                List<String> deletedIds = new ArrayList<String>();
+                for (Tracked t : tracked) {
+                    if (total <= cap || liberado >= orcamento) break;
+                    if (t.fileId == null || t.fileId.isEmpty()) continue;
+                    // Nunca apagar o segmento que acabou de subir.
+                    if (t.fileId.equals(fileIdNovo)) continue;
+                    if (!apagarDoDrive(token, t.fileId)) continue;
+                    total -= t.bytes;
+                    liberado += t.bytes;
+                    deleted++;
+                    if (primeiro.isEmpty()) primeiro = t.name;
+                    ultimo = t.name;
+                    deletedIds.add(t.fileId);
+                }
+                if (!deletedIds.isEmpty())
+                    removeFromTracking(ctx, deletedIds);
+                if (deleted > 0)
+                    DiagLog.log("Drive: teto de " + capGb(ctx)
+                            + " GB: apaguei " + deleted
+                            + " segmento(s) antigo(s) um a um ("
+                            + primeiro + " .. " + ultimo
+                            + ") p/ caber o novo; uso ~"
+                            + NvrService.formatBytes(total)
+                            + (total > cap
+                                ? "; excedente de ~"
+                                  + NvrService.formatBytes(total - cap)
+                                  + " sai aos poucos nos proximos "
+                                  + "segmentos, sem lote."
+                                : "."));
+                return;
+            }
+            // Rastreio dentro do teto: auditoria periodica com
+            // listagem pega duplicados/orfaos fora do rastreio.
+            long agora = System.currentTimeMillis();
+            if (agora - lastCapCheckMs < 30L * 60L * 1000L) return;
+            lastCapCheckMs = agora;
             String token = accessToken(ctx);
             if (token == null || token.isEmpty()) return;
-            long cap = (long) capGb(ctx) * GB;
             List<JSONObject> all = new ArrayList<JSONObject>();
             String pageToken = null;
             do {
@@ -900,11 +991,9 @@ public final class DriveStorage {
                         all.add(files.getJSONObject(i));
                 pageToken = page.optString("nextPageToken", null);
             } while (pageToken != null && !pageToken.isEmpty());
-            // Incidente 16/12/2026: ordenar por createdTime (data
-            // do UPLOAD) apagou o meio de 15/12 mantendo trechos
-            // de 14/12 que subiram depois (fila/reinstalacao).
-            // Quem manda e a data da GRAVACAO, no nome do arquivo
-            // AAAA-MM-DD_HH-MM-SS; createdTime so desempata/fallback.
+            // Quem manda e a data da GRAVACAO (nome do arquivo);
+            // createdTime (data do upload) so desempata -- ordenar
+            // por ele apagou o meio de 15/12 mantendo 14/12.
             Collections.sort(all, new Comparator<JSONObject>() {
                 @Override public int compare(JSONObject a, JSONObject b) {
                     long ga = gravacaoMs(a), gb = gravacaoMs(b);
@@ -913,44 +1002,41 @@ public final class DriveStorage {
                             .compareTo(b.optString("createdTime", ""));
                 }
             });
-            long total = 0;
-            for (JSONObject f : all) total += parseLong(f.optString("size", "0"));
+            long totalReal = 0;
+            for (JSONObject f : all)
+                totalReal += parseLong(f.optString("size", "0"));
+            if (totalReal <= cap) return;
+            // Mesmo na auditoria: no maximo 4 segmentos por vez.
             int deleted = 0;
-            String primeiroApagado = "", ultimoApagado = "";
+            String primeiro = "", ultimo = "";
             List<String> deletedIds = new ArrayList<String>();
             for (JSONObject f : all) {
-                if (total <= cap) break;
+                if (totalReal <= cap || deleted >= 4) break;
                 String id = f.optString("id", "");
                 long size = parseLong(f.optString("size", "0"));
-                if (id.isEmpty()) continue;
-                HttpURLConnection del = open(
-                        "https://www.googleapis.com/drive/v3/files/" + enc(id));
-                del.setRequestMethod("DELETE");
-                del.setRequestProperty("Authorization", "Bearer " + token);
-                int code = del.getResponseCode();
-                drain(del);
-                if (code == 200 || code == 204) {
-                    total -= size;
-                    deleted++;
-                    if (primeiroApagado.isEmpty())
-                        primeiroApagado = f.optString("name", "?");
-                    ultimoApagado = f.optString("name", "?");
-                    deletedIds.add(id);
-                }
+                if (id.isEmpty() || id.equals(fileIdNovo)) continue;
+                if (!apagarDoDrive(token, id)) continue;
+                totalReal -= size;
+                deleted++;
+                if (primeiro.isEmpty()) primeiro = f.optString("name", "?");
+                ultimo = f.optString("name", "?");
+                deletedIds.add(id);
             }
-            // v1.12-teste: sai do index.json na mesma operacao.
             if (!deletedIds.isEmpty()) removeFromTracking(ctx, deletedIds);
             if (deleted > 0)
-                DiagLog.log("Drive: teto de " + capGb(ctx) + " GB: apaguei "
-                        + deleted + " segmento(s) antigo(s) da nuvem ("
-                        + primeiroApagado + " .. " + ultimoApagado
-                        + "); uso atual ~"
-                        + NvrService.formatBytes(total) + ".");
+                DiagLog.log("Drive: auditoria do teto de " + capGb(ctx)
+                        + " GB: apaguei " + deleted
+                        + " segmento(s) antigo(s) um a um ("
+                        + primeiro + " .. " + ultimo + "); uso real ~"
+                        + NvrService.formatBytes(totalReal)
+                        + (totalReal > cap
+                            ? "; o resto do excedente sai aos poucos, "
+                              + "sem lote."
+                            : "."));
         } catch (Exception e) {
             DiagLog.log("Drive: conferir teto falhou: " + safe(e));
         }
     }
-
 
     // ---------- Convites de familia (15/12/2026) ----------
     // Um aparelho grava; a familia assiste no NV-CAT Viewer.
@@ -2233,10 +2319,20 @@ public final class DriveStorage {
                 List<Tracked> items = readTracking(ctx);
                 List<Tracked> keep = new ArrayList<Tracked>();
                 for (Tracked old : items)
-                    if (!old.fileId.equals(t.fileId)) keep.add(old);
+                    // Duplicado canal+inicio (reenvio de copia que
+                    // ja tinha subido): fica so a entrada nova,
+                    // senao o index infla e o teto conta dobrado.
+                    if (!old.fileId.equals(t.fileId)
+                            && !(old.channel == t.channel
+                                    && old.startMs == t.startMs))
+                        keep.add(old);
                 keep.add(t);
                 writeTracking(ctx, keep);
             }
+            // Subiu (de novo): a lapide antiga nao pode derrubar
+            // este segmento numa mescla/reenvio futuro.
+            removeTombstones(ctx, java.util.Arrays.asList(
+                    t.fileId, chaveSegmento(t.channel, t.startMs)));
             indexDirty = true;
             schedulePresence(ctx, false);
         } catch (Exception e) {
@@ -2313,6 +2409,22 @@ public final class DriveStorage {
                 FileOutputStream out =
                         new FileOutputStream(tombstoneFile(ctx));
                 for (String id : lista)
+                    out.write((id + "\n").getBytes(UTF8));
+                out.close();
+            } catch (Exception ignored) {}
+        }
+    }
+
+    private static void removeTombstones(Context ctx,
+                                         List<String> ids) {
+        if (ids == null || ids.isEmpty()) return;
+        synchronized (INDEX_LOCK) {
+            java.util.Set<String> all = readTombstones(ctx);
+            if (!all.removeAll(ids)) return;
+            try {
+                FileOutputStream out =
+                        new FileOutputStream(tombstoneFile(ctx));
+                for (String id : all)
                     out.write((id + "\n").getBytes(UTF8));
                 out.close();
             } catch (Exception ignored) {}
@@ -2587,7 +2699,7 @@ public final class DriveStorage {
         }
         long agora = System.currentTimeMillis();
         List<Item> novos = new ArrayList<Item>();
-        int locais = 0, jaLa = 0, recentes = 0;
+        int locais = 0, jaLa = 0, recentes = 0, ressuscitados = 0;
         long bytes = 0;
         String primeiro = "", ultimo = "";
         List<File> copias = copiasLocais(ctx);
@@ -2607,11 +2719,16 @@ public final class DriveStorage {
             if (canal < 0) continue;
             locais++;
             String chave = chaveSegmento(f, canal);
-            if (presentes.contains(chave) || naFila.contains(chave)
-                    || lapides.contains(chave)) {
+            if (presentes.contains(chave) || naFila.contains(chave)) {
                 jaLa++;
                 continue;
             }
+            // Lapide NAO bloqueia o reenvio manual: quem apertou
+            // o botao quer a gravacao de volta, mesmo que o teto
+            // ja a tenha apagado uma vez (16/12/2026: o teto
+            // apagou a manha de 15/12 recem-reenviada e a lapide
+            // impedia qualquer nova tentativa).
+            if (lapides.contains(chave)) ressuscitados++;
             // Fechou ha pouco: pode estar convertendo ou a
             // caminho da fila pelo fechamento normal. O
             // proximo reenvio (ou o fechamento) resolve.
@@ -2634,9 +2751,26 @@ public final class DriveStorage {
             ultimo = f.getName();
         }
         int entraram = enqueueLote(ctx, novos);
+        // Aviso de teto: se o que ja esta na nuvem + o reenvio
+        // nao cabe no teto de GB, o teto apaga os mais antigos
+        // (justamente os reenviados) quando a fila drenar.
+        long naNuvem = 0;
+        synchronized (INDEX_LOCK) {
+            for (Tracked t : readTracking(ctx)) naNuvem += t.bytes;
+        }
+        long tetoBytes = (long) capGb(ctx) * GB;
+        String avisoTeto = "";
+        if (entraram > 0 && naNuvem + bytes > tetoBytes) {
+            long precisaGb = (naNuvem + bytes + GB - 1) / GB;
+            avisoTeto = " ATENCAO: nuvem (" + NvrService.formatBytes(naNuvem)
+                    + ") + reenvio (" + NvrService.formatBytes(bytes)
+                    + ") passa do teto de " + capGb(ctx)
+                    + " GB; aumente o teto para ~" + precisaGb
+                    + " GB ou o teto apagara os mais antigos de novo.";
+        }
         String msg = "Reenvio de copias locais: " + locais
                 + " copia(s) local(is), " + jaLa
-                + " ja no Drive/fila/teto, " + entraram
+                + " ja no Drive/fila, " + entraram
                 + " enfileirada(s) p/ subir de novo ("
                 + NvrService.formatBytes(bytes) + ")"
                 + (entraram > 0
@@ -2644,7 +2778,11 @@ public final class DriveStorage {
                 + (recentes > 0
                         ? "; " + recentes + " recente(s) aguardando"
                                 + " fechar/converter" : "")
-                + ".";
+                + (ressuscitados > 0
+                        ? "; " + ressuscitados
+                                + " ja tinham sido apagados pelo teto"
+                                + " e voltam mesmo assim" : "")
+                + "." + avisoTeto;
         DiagLog.log("Drive: " + msg);
         return msg;
     }
