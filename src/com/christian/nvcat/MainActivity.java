@@ -9684,6 +9684,44 @@ public class MainActivity extends Activity {
                     + "convidados da família. Os vídeos não são "
                     + "apagados.",
                     13, muted(), false), matchWrap(4));
+
+            Button reenviar = oneLine(pillButton(
+                    "Reenviar cópias locais que faltam no Drive",
+                    neutralSurface(), fg()), 14);
+            reenviar.setTag("drive_reenviar_locais");
+            reenviar.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(final View v) {
+                    v.setEnabled(false);
+                    toast("Conferindo o que falta no Drive…");
+                    new Thread(new Runnable() {
+                        @Override public void run() {
+                            String msg;
+                            try {
+                                msg = DriveStorage
+                                        .reenviarCopiasLocais(
+                                                MainActivity.this);
+                            } catch (Exception e) {
+                                msg = "Não consegui reenviar: "
+                                        + e.getMessage();
+                            }
+                            final String fim = msg;
+                            runOnUiThread(new Runnable() {
+                                @Override public void run() {
+                                    toast(fim);
+                                    if (screen == 3) showScreen(3);
+                                }
+                            });
+                        }
+                    }, "nvcat-reenviar-locais").start();
+                }
+            });
+            panel.addView(reenviar, matchWrap(10));
+            panel.addView(text("Se gravações sumiram do Drive mas "
+                    + "as cópias ainda estão neste aparelho, isto "
+                    + "confere o que falta na nuvem e enfileira "
+                    + "essas cópias pra subir de novo. O que já "
+                    + "está no Drive não sobe duplicado.",
+                    13, muted(), false), matchWrap(4));
         }
 
         // Convites de familia (15/12/2026): um aparelho grava,

@@ -362,6 +362,17 @@ public final class DriveStorage {
         return total;
     }
 
+    // Chave estavel de um segmento: canal + inicio da gravacao.
+    // E a identidade usada p/ saber se ele ja esta no Drive, na
+    // fila ou se ja subiu um dia (fileId muda a cada reenvio).
+    static String chaveSegmento(int channel, long startMs) {
+        return channel + "@" + startMs;
+    }
+    static String chaveSegmento(File f, int channel) {
+        return chaveSegmento(channel,
+                StorageProtocol.segmentStartMs(f, f.lastModified()));
+    }
+
     // Chamado ao fechar cada segmento (thread de gravacao):
     // so enfileira e acorda o trabalhador, nunca bloqueia.
     public static void enqueue(Context ctx, File segment, int channel,
@@ -386,6 +397,37 @@ public final class DriveStorage {
                     + (loggedIn(ctx) ? "" : "; aguardando login") + ".");
         }
         kick(ctx);
+    }
+
+    // Enfileira um lote (reenvio de copias locais) com uma so
+    // leitura/escrita da fila; pula caminho ou canal+inicio que
+    // ja estejam na fila. Retorna quantos entraram.
+    private static int enqueueLote(Context ctx, List<Item> novos) {
+        int added = 0;
+        synchronized (QUEUE_LOCK) {
+            List<Item> items = readQueue(ctx);
+            java.util.Set<String> caminhos =
+                    new java.util.HashSet<String>();
+            java.util.Set<String> chaves =
+                    new java.util.HashSet<String>();
+            for (Item it : items) {
+                caminhos.add(it.path);
+                chaves.add(chaveSegmento(new File(it.path), it.channel));
+            }
+            for (Item it : novos) {
+                String chave = chaveSegmento(new File(it.path),
+                        it.channel);
+                if (caminhos.contains(it.path)
+                        || chaves.contains(chave)) continue;
+                items.add(it);
+                caminhos.add(it.path);
+                chaves.add(chave);
+                added++;
+            }
+            if (added > 0) writeQueue(ctx, items);
+        }
+        if (added > 0) kick(ctx);
+        return added;
     }
 
     // ---------- Trabalhador de upload ----------
@@ -418,7 +460,35 @@ public final class DriveStorage {
             synchronized (QUEUE_LOCK) {
                 List<Item> items = readQueue(ctx);
                 if (items.isEmpty()) return;
-                head = items.get(0);
+                // Prioridade: segmento recente (ultimos 30 min)
+                // fura o backlog de reenvio de copias antigas --
+                // a familia nao espera horas pelo video novo so
+                // porque um reenvio grande esta na frente. Sem
+                // recente devido, vai o mais antigo devido; se
+                // todos estao em backoff, o de menor nextTry.
+                long agora = System.currentTimeMillis();
+                head = null;
+                long headStart = Long.MAX_VALUE;
+                for (Item it : items) {
+                    if (it.nextTry > agora) continue;
+                    long start = StorageProtocol.segmentStartMs(
+                            new File(it.path), 0);
+                    boolean recente = start > agora - 30L * 60L * 1000L;
+                    boolean headRecente = head != null
+                            && headStart > agora - 30L * 60L * 1000L;
+                    if (head == null
+                            || (recente && !headRecente)
+                            || (recente == headRecente
+                                    && start < headStart)) {
+                        head = it;
+                        headStart = start;
+                    }
+                }
+                if (head == null) {
+                    head = items.get(0);
+                    for (Item it : items)
+                        if (it.nextTry < head.nextTry) head = it;
+                }
             }
             if (!configured() || !loggedIn(ctx)) {
                 DiagLog.log("Drive: fila aguardando "
@@ -536,13 +606,31 @@ public final class DriveStorage {
         String[] parts = rel.split("/");
         String folderId = ensureFolder(ctx, token, "NV-CAT", null);
         // rel = Download/Gravacoes NV-CAT/canalNN_nome/AAAA-MM-DD/segmentos
+        boolean achouCanal = false;
         for (int i = 0; i < parts.length; i++) {
             if (parts[i].startsWith("canal")) {
                 folderId = ensureFolder(ctx, token, parts[i], folderId);
                 if (i + 1 < parts.length)
                     folderId = ensureFolder(ctx, token, parts[i + 1], folderId);
+                achouCanal = true;
                 break;
             }
+        }
+        if (!achouCanal) {
+            // Copia local fora do layout canalNN (ex.: pasta
+            // publica no reenvio): monta canal/data pelo item,
+            // nunca joga o segmento solto na raiz do Drive.
+            long start = StorageProtocol.segmentStartMs(file,
+                    file.lastModified());
+            String canal = String.format(Locale.US, "canal%02d_%s",
+                    item.channel + 1,
+                    StorageProtocol.sanitizeName(
+                            item.camName == null || item.camName.isEmpty()
+                                    ? "Camera " + (item.channel + 1)
+                                    : item.camName));
+            folderId = ensureFolder(ctx, token, canal, folderId);
+            folderId = ensureFolder(ctx, token,
+                    StorageProtocol.dayName(start), folderId);
         }
 
         JSONObject meta = new JSONObject();
@@ -1650,7 +1738,7 @@ public final class DriveStorage {
         try {
             File tracked = trackingFile(app);
             if (tracked.exists() && tracked.length() > 0)
-                indexDirty = true;
+            indexDirty = true;
         } catch (Exception ignored) {}
         Thread t = new Thread(new Runnable() {
             @Override public void run() {
@@ -2096,8 +2184,17 @@ public final class DriveStorage {
             synchronized (INDEX_LOCK) {
                 List<Tracked> items = readTracking(ctx);
                 List<Tracked> keep = new ArrayList<Tracked>();
-                for (Tracked t : items)
+                // Lapide tambem por canal+inicio: o reenvio de
+                // copias locais nao ressuscita o que o teto de
+                // GB apagou de proposito (fileId novo escaparia
+                // da lapide antiga).
+                List<String> chavesApagadas = new ArrayList<String>();
+                for (Tracked t : items) {
                     if (!fileIds.contains(t.fileId)) keep.add(t);
+                    else chavesApagadas.add(
+                            chaveSegmento(t.channel, t.startMs));
+                }
+                addTombstones(ctx, chavesApagadas);
                 if (keep.size() != items.size())
                     writeTracking(ctx, keep);
             }
@@ -2363,9 +2460,151 @@ public final class DriveStorage {
         return out;
     }
 
+    // ---------- reenvio de copias locais (16/12/2026) ----------
+    // Incidente: o teto de GB apagou o meio de 15/12 do Drive
+    // (ordenava por data de upload; corrigido v1.51), mas as
+    // copias locais no aparelho gravador continuam existindo.
+    // Isto varre as copias locais e enfileira pra subir de
+    // novo so o que NAO esta no Drive (index + varredura),
+    // nao esta na fila e nao foi apagado pelo teto de
+    // proposito (lapide canal+inicio). Manual, pelo botao
+    // nos Ajustes (nada sobe sozinho sem ele pedir).
+    private static List<File> copiasLocais(Context ctx) {
+        List<File> out = new ArrayList<File>();
+        java.util.Set<String> vistos = new java.util.HashSet<String>();
+        java.util.Set<String> vistosSegmento =
+                new java.util.HashSet<String>();
+        // Pasta publica primeiro (copia facil de achar); a
+        // mesma gravacao em dois lugares sobe uma vez so.
+        for (PublicStorage.Entry e : PublicStorage.querySegments(ctx)) {
+            File f = e.file();
+            String seg = StorageProtocol.channelOf(f) + "|"
+                    + f.getName() + "|" + e.size;
+            if (vistos.add(f.getAbsolutePath())
+                    && vistosSegmento.add(seg)) out.add(f);
+        }
+        List<File> raizes = new ArrayList<File>();
+        for (NvrService.Volume v : NvrService.recordingVolumes(ctx)) {
+            raizes.add(v.recordingsDir());
+            raizes.add(new File(v.base, "MeuAndroidCam"));
+        }
+        try {
+            File ext = android.os.Environment
+                    .getExternalStorageDirectory();
+            if (ext != null) {
+                raizes.add(new File(ext, "NV-CAT"));
+                raizes.add(new File(ext, "MeuAndroidCam"));
+            }
+        } catch (Exception ignored) {}
+        for (File raiz : raizes) {
+            for (File f : StorageProtocol.scanSegments(raiz)) {
+                String seg = StorageProtocol.channelOf(f) + "|"
+                        + f.getName() + "|" + f.length();
+                if (vistos.add(f.getAbsolutePath())
+                        && vistosSegmento.add(seg)) out.add(f);
+            }
+        }
+        return out;
+    }
+
+    // presentes = chaves canal@inicio confirmadas no Drive
+    // (index remoto + varredura + rastreio). Retorna a
+    // mensagem pro usuario/log.
+    private static String reenviarFaltantes(Context ctx,
+                                            java.util.Set<String> presentes) {
+        java.util.Set<String> lapides = readTombstones(ctx);
+        java.util.Set<String> naFila = new java.util.HashSet<String>();
+        synchronized (QUEUE_LOCK) {
+            for (Item it : readQueue(ctx))
+                naFila.add(chaveSegmento(new File(it.path), it.channel));
+        }
+        long agora = System.currentTimeMillis();
+        List<Item> novos = new ArrayList<Item>();
+        int locais = 0, jaLa = 0, recentes = 0;
+        long bytes = 0;
+        String primeiro = "", ultimo = "";
+        List<File> copias = copiasLocais(ctx);
+        Collections.sort(copias, new Comparator<File>() {
+            @Override public int compare(File a, File b) {
+                return Long.compare(
+                        StorageProtocol.segmentStartMs(a, a.lastModified()),
+                        StorageProtocol.segmentStartMs(b, b.lastModified()));
+            }
+        });
+        for (File f : copias) {
+            String path = f.getAbsolutePath().replace('\\', '/');
+            if (path.contains("/exportacoes/")
+                    || path.contains("/fotos/")
+                    || path.contains("/logs/")) continue;
+            int canal = StorageProtocol.channelOf(f);
+            if (canal < 0) continue;
+            locais++;
+            String chave = chaveSegmento(f, canal);
+            if (presentes.contains(chave) || naFila.contains(chave)
+                    || lapides.contains(chave)) {
+                jaLa++;
+                continue;
+            }
+            // Fechou ha pouco: pode estar convertendo ou a
+            // caminho da fila pelo fechamento normal. O
+            // proximo reenvio (ou o fechamento) resolve.
+            if (agora - f.lastModified() < 75000) {
+                recentes++;
+                continue;
+            }
+            Item it = new Item();
+            it.path = f.getAbsolutePath();
+            it.size = f.length();
+            it.channel = canal;
+            String nome = appPrefs(ctx).getString(
+                    "cam_ch" + canal + "_nome", "");
+            it.camName = nome.isEmpty() ? "Câmera " + (canal + 1) : nome;
+            it.attempts = 0;
+            it.nextTry = 0;
+            novos.add(it);
+            bytes += it.size;
+            if (primeiro.isEmpty()) primeiro = f.getName();
+            ultimo = f.getName();
+        }
+        int entraram = enqueueLote(ctx, novos);
+        String msg = "Reenvio de copias locais: " + locais
+                + " copia(s) local(is), " + jaLa
+                + " ja no Drive/fila/teto, " + entraram
+                + " enfileirada(s) p/ subir de novo ("
+                + NvrService.formatBytes(bytes) + ")"
+                + (entraram > 0
+                        ? " de " + primeiro + " a " + ultimo : "")
+                + (recentes > 0
+                        ? "; " + recentes + " recente(s) aguardando"
+                                + " fechar/converter" : "")
+                + ".";
+        DiagLog.log("Drive: " + msg);
+        return msg;
+    }
+
+    // Botao manual: primeiro confirma o que existe no Drive
+    // (reconstrucao do index), depois enfileira o que falta.
+    public static String reenviarCopiasLocais(Context ctx)
+            throws Exception {
+        if (!loggedIn(ctx))
+            throw new Exception("entre com Google primeiro");
+        java.util.Set<String> presentes = reconstruirIndex(ctx).chaves;
+        return reenviarFaltantes(ctx, presentes);
+    }
+
+    private static class ResultadoIndex {
+        String msg = "";
+        java.util.Set<String> chaves = new java.util.HashSet<String>();
+    }
+
     // Reconstrucao completa (botao manual / automatica):
     // mescla index remoto + varredura no rastreio e regrava.
     public static String rebuildIndexFromDrive(Context ctx)
+            throws Exception {
+        return reconstruirIndex(ctx).msg;
+    }
+
+    private static ResultadoIndex reconstruirIndex(Context ctx)
             throws Exception {
         String token = accessToken(ctx);
         if (token == null || token.isEmpty())
@@ -2391,7 +2630,17 @@ public final class DriveStorage {
                 + compartilhando + " permissao(oes) de convidado "
                 + "enfileirada(s)).";
         DiagLog.log("Index: " + msg);
-        return msg;
+        ResultadoIndex r = new ResultadoIndex();
+        r.msg = msg;
+        for (Tracked t : remoto)
+            r.chaves.add(chaveSegmento(t.channel, t.startMs));
+        for (Tracked t : varridos)
+            r.chaves.add(chaveSegmento(t.channel, t.startMs));
+        synchronized (INDEX_LOCK) {
+            for (Tracked t : readTracking(ctx))
+                r.chaves.add(chaveSegmento(t.channel, t.startMs));
+        }
+        return r;
     }
 
     // Caminho normal de gravacao do index: baixa+mescla o
