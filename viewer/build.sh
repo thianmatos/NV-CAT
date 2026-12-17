@@ -1,3 +1,6 @@
+# Build NV-CAT Viewer v0.75 OFICIAL (17/12/2026, ordem do Christian): ritmo de exibicao no ao vivo (colchao ~300ms, render por PTS) + Gravacoes repovoa canais/timeline ao voltar do Ao vivo. Nada mais muda.
+# Build NV-CAT Viewer Teste v0.75 (17/12/2026): Gravações repovoa canais/timeline ao entrar na aba e apos rebuild no Ao vivo (antes voltava vazia, sem canais nem faixas; print tablet 16:59). Inclui pacing v0.74. Nada mais muda.
+# Build NV-CAT Viewer Teste v0.74 (17/12/2026): ritmo de exibicao no relay ao vivo -- colchao ~300ms + render agendado pelo PTS (releaseOutputBuffer com timestamp), rebase se atrasar >500ms ou adiantar >900ms. Motivo: ao vivo oscilando em rajadas vs Yoosee estavel; gravacoes parecem mais fluidas pelo pacing. Preco: +~0,3s de atraso. Nada mais muda.
 # Build NV-CAT Viewer v0.73 OFICIAL (17/12/2026, ordem do Christian): corrige crash ao Minimizar tela cheia das Gravacoes (paginas [4]->[5]). Nada mais muda.
 # Build NV-CAT Viewer Teste v0.73 (17/12/2026): corrige crash ao Minimizar a tela cheia das Gravacoes -- buildTelaCheia recriava paginas com [4] (antes da aba Ao vivo) e o buildUi ao sair acessava paginas[4] (ArrayIndexOutOfBounds, app fechava; video+log tablet). Agora [5]. Nada mais muda.
 # Build NV-CAT Viewer v0.72 OFICIAL (17/12/2026, ordem do Christian): placeholder das Gravacoes cobre o video inteiro (fundo opaco cantos retos + clipToOutline na caixa); video nao vaza mais pelos cantos no carregamento. Nada mais muda.
@@ -57,7 +60,7 @@ BT="$HOME/workspace/android-build/sdk-manual/build-tools/android-14"
 AJAR="$HOME/workspace/android-build/sdk-manual/platforms/android-34/android.jar"
 APP="$HOME/workspace/android-build/nv-cat-viewer"
 OUT="$APP/build"
-APK="$HOME/workspace/your_files/NV-CAT Viewer v0.73.apk"
+APK="$HOME/workspace/your_files/NV-CAT Viewer v0.75.apk"
 grep -E 'package=|versionCode|versionName|label=' "$APP/AndroidManifest.xml"
 VER=$(grep -o 'versionName="[^"]*"' "$APP/AndroidManifest.xml" | cut -d'"' -f2)
 VER="${VER%-teste}"

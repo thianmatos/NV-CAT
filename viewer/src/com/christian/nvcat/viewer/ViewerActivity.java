@@ -634,6 +634,16 @@ public class ViewerActivity extends Activity {
         // tela; a sessao e os downloads continuam vivos.
         if (liveFs || abaAtual == 1) {
             buildUi();
+            // O buildUi remontou a pagina de Gravacoes
+            // vazia: repovoar canais/timeline ja, senao ao
+            // voltar do Ao vivo nao aparece nada (campo
+            // tablet 17/12/2026, print 16:59).
+            renderCanais();
+            atualizarBotaoDia();
+            aplicarTimeline(timeline != null
+                    ? timeline.getWindowDur()
+                    : TimelineMath.ZOOM_LEVELS[2]);
+            atualizarRelogio();
             if (liveFs) iniciarLiveTicker();
             return;
         }
@@ -901,6 +911,19 @@ public class ViewerActivity extends Activity {
             galeriaResumePausado = true;
         }
         if (aba == 0) atualizarHome();
+        if (aba == 2) {
+            // Entrar nas Gravacoes sempre repovoa canais e
+            // timeline a partir da lista em memoria (a
+            // pagina pode ter sido remontada vazia enquanto
+            // estava no Ao vivo).
+            renderCanais();
+            atualizarBotaoDia();
+            aplicarTimeline(timeline != null
+                    ? timeline.getWindowDur()
+                    : TimelineMath.ZOOM_LEVELS[2]);
+            atualizarRelogio();
+            atualizarPlaceholderVideo();
+        }
         if (aba == 1) abrirAoVivo();
         if (aba == 3) abrirGaleria();
         if (aba == 4) atualizarAjustes();

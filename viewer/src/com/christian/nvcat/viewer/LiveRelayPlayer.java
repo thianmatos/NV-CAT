@@ -18,7 +18,11 @@ import java.util.concurrent.TimeUnit;
 // e sem margem de segundos. Baixa latencia manda:
 // - fila de video curta; se represar, descarta ate o
 //   proximo keyframe em vez de tocar imagem velha;
-// - saida do decoder renderizada imediatamente;
+// - saida do decoder com ritmo (v0.74): colchao de ~300ms
+//   e render agendado pelo PTS, igual as Gravacoes -- sem
+//   isso os quadros chegam em rajadas pelo Wi-Fi e a imagem
+//   oscila mesmo com fps medio igual (campo 17/12/2026,
+//   comparacao com Yoosee estavel);
 // - audio mutado nao decodifica nem acumula; ao desmutar
 //   comeca do audio atual.
 // O caminho por segmento continua no ViewerActivity como
@@ -80,6 +84,10 @@ public final class LiveRelayPlayer {
 
     private MediaCodec codec;
     private Thread pumpThread;
+    // Ritmo de exibicao: base PTS->relogio monotono.
+    private long renderBasePtsUs = -1;
+    private long renderBaseNano = 0;
+    private static final long PACING_BUFFER_MS = 300;
 
     private volatile int audioRate = 0;
     private volatile int audioChannels = 0;
@@ -385,7 +393,26 @@ public final class LiveRelayPlayer {
             synchronized (this) {
                 if (gen != codecGeneration || c != codec) return;
             }
-            c.releaseOutputBuffer(outIndex, true);
+            // Agenda a exibicao pelo PTS + colchao: rajada
+            // vira compasso; se atrasar demais, rebaseia
+            // (nunca acumula atraso sem fim).
+            long nowNano = System.nanoTime();
+            long ptsUs = info.presentationTimeUs;
+            if (renderBasePtsUs < 0 || ptsUs < renderBasePtsUs) {
+                renderBasePtsUs = ptsUs;
+                renderBaseNano = nowNano
+                        + PACING_BUFFER_MS * 1000000L;
+            }
+            long targetNano = renderBaseNano
+                    + (ptsUs - renderBasePtsUs) * 1000L;
+            if (targetNano < nowNano - 500L * 1000000L
+                    || targetNano > nowNano + 900L * 1000000L) {
+                renderBasePtsUs = ptsUs;
+                renderBaseNano = nowNano
+                        + PACING_BUFFER_MS * 1000000L;
+                targetNano = renderBaseNano;
+            }
+            c.releaseOutputBuffer(outIndex, targetNano);
             framesOut++;
             lastDecodedAt = System.currentTimeMillis();
             if (framesOut == 1) {
