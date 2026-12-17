@@ -1,3 +1,5 @@
+# Build NV-CAT Viewer v0.76 OFICIAL (17/12/2026, ordem do Christian): ao vivo fluido (colchao ~1s, descarte so em atraso grande). Nada mais muda.
+# Build NV-CAT Viewer Teste v0.76 (17/12/2026): ao vivo FLUIDO (escolha do Christian) -- colchao pacing 300ms->1s, descarte de fila 18->40 quadros, idade max 900ms->3s, rebase -500/+900 -> -1500/+2500ms, audio atrasado 900->2500ms. Preco: ~1s de delay. Nada mais muda.
 # Build NV-CAT Viewer v0.75 OFICIAL (17/12/2026, ordem do Christian): ritmo de exibicao no ao vivo (colchao ~300ms, render por PTS) + Gravacoes repovoa canais/timeline ao voltar do Ao vivo. Nada mais muda.
 # Build NV-CAT Viewer Teste v0.75 (17/12/2026): Gravações repovoa canais/timeline ao entrar na aba e apos rebuild no Ao vivo (antes voltava vazia, sem canais nem faixas; print tablet 16:59). Inclui pacing v0.74. Nada mais muda.
 # Build NV-CAT Viewer Teste v0.74 (17/12/2026): ritmo de exibicao no relay ao vivo -- colchao ~300ms + render agendado pelo PTS (releaseOutputBuffer com timestamp), rebase se atrasar >500ms ou adiantar >900ms. Motivo: ao vivo oscilando em rajadas vs Yoosee estavel; gravacoes parecem mais fluidas pelo pacing. Preco: +~0,3s de atraso. Nada mais muda.
@@ -60,7 +62,7 @@ BT="$HOME/workspace/android-build/sdk-manual/build-tools/android-14"
 AJAR="$HOME/workspace/android-build/sdk-manual/platforms/android-34/android.jar"
 APP="$HOME/workspace/android-build/nv-cat-viewer"
 OUT="$APP/build"
-APK="$HOME/workspace/your_files/NV-CAT Viewer v0.75.apk"
+APK="$HOME/workspace/your_files/NV-CAT Viewer v0.76.apk"
 grep -E 'package=|versionCode|versionName|label=' "$APP/AndroidManifest.xml"
 VER=$(grep -o 'versionName="[^"]*"' "$APP/AndroidManifest.xml" | cut -d'"' -f2)
 VER="${VER%-teste}"
