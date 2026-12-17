@@ -723,6 +723,19 @@ public class MainActivity extends Activity {
         // v1.12-teste: site local (desligado por padrao; so ouve
         // se ligado + senha nos Ajustes) + heartbeat de presenca.
         LocalSiteServer.sync(this);
+        // Prototipo ao vivo fase 1: ouvinte de pedidos (a
+        // transmissao so liga sob demanda, ver LiveServer).
+        LiveServer.ensureListening(this);
+        // Fase 2 / v1.71: motor isolado em :vpn e guarda de
+        // atualizacao (nada religa sozinho na 1a abertura).
+        // Abrir o app nunca depende do motor: sync protegido.
+        try {
+            LiveVpn.crumb(this, "app abriu v" + appVersion());
+            LiveVpn.sync(this);
+        } catch (Throwable t) {
+            DiagLog.log("Ao vivo de fora: sync na abertura "
+                    + "falhou sem derrubar o app: " + t);
+        }
         DriveStorage.startPresenceHeartbeat(this);
         requestNeededPermissions();
         // v0.32: tira as gravacoes da galeria (.nomedia + MIME
@@ -2835,8 +2848,17 @@ public class MainActivity extends Activity {
             return;
         }
         GridLayout grid = new GridLayout(this);
-        grid.setColumnCount(isTv() ? 2 : (channels.size() > 1 ? 2 : 1));
+        // Christian 17/12/2026: celular 2 seletores lado a
+        // lado, tablet 3, cartao sempre 16:9 sem esticar.
+        int cols = isTv() ? 2
+                : (screenWidthDp() >= 600 ? 3 : 2);
+        grid.setColumnCount(cols);
         content.addView(grid, matchWrap(16));
+        int contentPadDp = isTv()
+                ? Math.max(48, screenWidthDp() * 5 / 100) : 20;
+        int cellWdp = (screenWidthDp() - contentPadDp * 2
+                - cols * 10) / cols;
+        int frameHdp = Math.max(1, (cellWdp - 16) * 9 / 16);
         int gridIndex = 0;
         for (final int ch : channels) {
             gridIndex++;
@@ -2844,6 +2866,12 @@ public class MainActivity extends Activity {
             cell.setPadding(dp(8), dp(8), dp(8), dp(8));
             FrameLayout frame = new FrameLayout(this);
             frame.setBackground(rounded(Color.BLACK, 18));
+            // Correcao final 17/12/2026 (defeito so do
+            // gravador): o preview vazava quadrado por cima
+            // dos cantos arredondados do cartao. Video recortado
+            // pelo contorno do frame, moldura desenhada por
+            // cima (overlay no fim da celula).
+            frame.setClipToOutline(true);
             // v0.35: substream sem quadro-chave conhecido (camera 4
             // H.264 sem IDR): grade ja abre no principal, sem 4s de
             // tela preta a cada visita. Lembrado por 7 dias e
@@ -2907,18 +2935,37 @@ public class MainActivity extends Activity {
                     handler.postDelayed(this, 500);
                 }
             }, 500);
+            // Frame 16:9 exato (antes altura fixa 150dp:
+            // janela de selecao fora de proporcao).
             if (player != null) frame.addView(player, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(isTv() ? Math.max(240, screenHeightDp() * 34 / 100) : 150)));
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(frameHdp)));
+            else frame.setLayoutParams(new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(frameHdp)));
             TextView label = text(" " + chName(ch) + " ", 13, Color.WHITE, true);
             label.setSingleLine(true);
             label.setEllipsize(TextUtils.TruncateAt.END);
-            label.setMaxWidth(dp(isTv() ? 260 : 150));
+            label.setMaxWidth(dp(Math.max(90, cellWdp - 32)));
             label.setBackground(rounded(Color.argb(160, 0, 0, 0), 999));
             FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             lp.gravity = Gravity.BOTTOM | Gravity.START;
             lp.leftMargin = dp(8); lp.bottomMargin = dp(8);
             frame.addView(label, lp);
+            // Moldura por cima do video: contorno arredondado
+            // transparente, nao recebe toque (quem clica e a
+            // celula).
+            View moldura = new View(this);
+            GradientDrawable molduraBg = new GradientDrawable();
+            molduraBg.setColor(Color.TRANSPARENT);
+            molduraBg.setCornerRadius(dp(18));
+            molduraBg.setStroke(dp(1),
+                    Color.argb(90, 255, 255, 255));
+            moldura.setBackground(molduraBg);
+            moldura.setClickable(false);
+            moldura.setFocusable(false);
+            frame.addView(moldura, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT));
             final TextView stateLabel = label;
             handler.postDelayed(new Runnable() {
                 @Override public void run() {
@@ -2941,8 +2988,10 @@ public class MainActivity extends Activity {
                 @Override public void onClick(View v) { openFullscreen(ch); }
             });
             GridLayout.LayoutParams p = new GridLayout.LayoutParams();
-            p.width = 0;
-            p.columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f);
+            // Largura explicita: weight esticava celula unica
+            // p/ a linha inteira (mesmo bug do Viewer).
+            p.width = dp(cellWdp);
+            p.columnSpec = GridLayout.spec(GridLayout.UNDEFINED);
             p.setMargins(dp(5), dp(5), dp(5), dp(5));
             grid.addView(cell, p);
         }
@@ -3451,13 +3500,15 @@ public class MainActivity extends Activity {
         FrameLayout videoCard = new FrameLayout(this);
         videoCard.setBackground(rounded(Color.BLACK, 20));
         videoCard.setClipToOutline(true);
-        int contentWdp = Math.min(screenWidthDp() - sidePad * 2, 460);
-        int videoHdp = Math.min(Math.round(contentWdp * 9f / 16f),
-                Math.round(screenHeightDp() * 0.34f));
-        int videoH = dp(videoHdp);
-        content.addView(videoCard, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, videoH));
-        ((LinearLayout.LayoutParams) videoCard.getLayoutParams()).topMargin = dp(12);
+        int videoWdp = Math.min(screenWidthDp() - sidePad * 2, 460);
+        int maxHdp = Math.round(screenHeightDp() * 0.34f);
+        if (videoWdp * 9 / 16 > maxHdp)
+            videoWdp = maxHdp * 16 / 9;
+        LinearLayout.LayoutParams vcp = new LinearLayout.LayoutParams(
+                dp(videoWdp), dp(videoWdp * 9 / 16));
+        vcp.gravity = Gravity.CENTER_HORIZONTAL;
+        vcp.topMargin = dp(12);
+        content.addView(videoCard, vcp);
         videoCard.addView(player, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         LinearLayout livePill = new LinearLayout(this);
@@ -9287,6 +9338,10 @@ public class MainActivity extends Activity {
         LinearLayout alarmBox = cardBox(card());
         content.addView(alarmBox, matchWrap(14));
         buildAlarmPanel(alarmBox);
+        // Ao vivo de fora (rede local + rede privada fase 2).
+        LinearLayout liveBox = cardBox(card());
+        content.addView(liveBox, matchWrap(14));
+        buildLivePanel(liveBox);
         Button diagBtn2 = oneLine(pillButton("Diagnóstico", Color.rgb(220,235,248), Color.rgb(36,54,77)), 16);
         diagBtn2.setTag("settings_diag");
         setBtnIconColor(diagBtn2, R.drawable.ic_diag);
@@ -10386,6 +10441,166 @@ public class MainActivity extends Activity {
     // liga o servidor local por uma janela e desliga sozinho.
     // Interruptor manual fica como override/teste. Responsivo:
     // botoes de largura total, textos quebram sem cortar.
+
+    // "Ao vivo de fora" fase 2 (17/12/2026, desenho do
+    // Christian): motor da rede privada embutido neste
+    // aparelho, em espera leve com o interruptor ligado. O
+    // Viewer pede (de casa ou de fora), a transmissao acorda
+    // na hora e desliga sozinha ~5 min sem espectadores.
+    // Mesmo design dos outros paineis dos Ajustes; estado
+    // honesto atualizado no lugar (sem reconstruir a tela e
+    // perder a rolagem) enquanto os Ajustes estao abertos.
+    private TextView liveVpnStatusView;
+    private LinearLayout liveVpnAuthBox;
+    private String liveVpnAuthShown = null;
+    private final Runnable liveVpnTick = new Runnable() {
+        @Override public void run() {
+            if (screen != 3 || liveVpnStatusView == null
+                    || !liveVpnStatusView.isAttachedToWindow())
+                return;
+            refreshLiveVpnPanel();
+            handler.postDelayed(this, 2000);
+        }
+    };
+
+    private void refreshLiveVpnPanel() {
+        if (liveVpnStatusView != null)
+            liveVpnStatusView.setText(
+                    LiveVpn.statusText(MainActivity.this));
+        String auth = LiveVpn.enabled(this)
+                ? LiveVpn.authUrl() : "";
+        if (liveVpnAuthBox == null
+                || auth.equals(liveVpnAuthShown)) return;
+        liveVpnAuthShown = auth;
+        liveVpnAuthBox.removeAllViews();
+        if (auth.isEmpty()) return;
+        final String url = auth;
+        Button authorize = oneLine(pillButton(
+                "Autorizar rede privada", softBlue(), fg()), 14);
+        authorize.setTag("live_vpn_authorize");
+        setBtnIcon(authorize, R.drawable.ic_next, fg());
+        authorize.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                openBrowser(url,
+                        "Não consegui abrir o navegador para "
+                                + "autorizar.");
+            }
+        });
+        liveVpnAuthBox.addView(authorize, matchWrap(12));
+        liveVpnAuthBox.addView(text("Abre o navegador para você "
+                + "aprovar este aparelho (\"" + LiveVpn.HOSTNAME
+                + "\") na sua conta da rede privada. Depois "
+                + "volte para cá: o estado muda sozinho.",
+                13, muted(), false), matchWrap(8));
+    }
+
+    private void openBrowser(String url, String failMsg) {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW,
+                    Uri.parse(url)));
+        } catch (Exception e) {
+            toast(failMsg);
+        }
+    }
+
+    private void buildLivePanel(LinearLayout box) {
+        box.addView(text("Ao vivo de fora", 17, fg(), true));
+        box.addView(text("Quando você abre a aba Ao vivo no "
+                + "NV-CAT Viewer, ele pede a este aparelho, que "
+                + "acorda a transmissão na hora e desliga sozinho "
+                + "depois de uns 5 minutos sem ninguém assistindo. "
+                + "Funciona na mesma Wi-Fi e também de fora de "
+                + "casa, por uma rede privada criptografada "
+                + "embutida neste aparelho — sem abrir porta no "
+                + "roteador. A senha das câmeras nunca sai daqui: "
+                + "quem transmite é este aparelho.\n\n"
+                + "Com o interruptor ligado, o motor da rede "
+                + "privada fica em espera leve o tempo todo, "
+                + "pronto para receber o pedido, e isso consome "
+                + "um pouco de bateria. A transmissão em si só "
+                + "liga quando alguém pede. Desligar o "
+                + "interruptor desliga o motor por completo.",
+                13, muted(), false), matchWrap(6));
+        final boolean supported = LiveVpn.supported();
+        final boolean on = supported && LiveVpn.enabled(this);
+        Button toggle = oneLine(pillButton(
+                "Ao vivo de fora: " + (on ? "ligado" : "desligado"),
+                on ? Color.BLACK : neutralSurface(),
+                on ? Color.WHITE : fg()), 14);
+        toggle.setTag("live_vpn_toggle");
+        setBtnIcon(toggle, R.drawable.ic_nav_live,
+                on ? Color.WHITE : fg());
+        toggle.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (!LiveVpn.supported()) {
+                    toast("Requer Android 8 ou mais novo neste "
+                            + "aparelho para ver de fora de casa.");
+                    return;
+                }
+                boolean turnOn = !LiveVpn.enabled(
+                        MainActivity.this);
+                LiveVpn.setEnabled(MainActivity.this, turnOn);
+                toast(turnOn
+                        ? "Ao vivo de fora ligado: ligando a "
+                                + "rede privada..."
+                        : "Ao vivo de fora desligado: motor da "
+                                + "rede privada parado.");
+                if (screen == 3) showScreen(3);
+            }
+        });
+        box.addView(toggle, matchWrap(12));
+        liveVpnStatusView = text(LiveVpn.statusText(this),
+                14, fg(), false);
+        box.addView(liveVpnStatusView, matchWrap(10));
+        liveVpnAuthBox = new LinearLayout(this);
+        liveVpnAuthBox.setOrientation(LinearLayout.VERTICAL);
+        liveVpnAuthShown = null;
+        box.addView(liveVpnAuthBox);
+        refreshLiveVpnPanel();
+        handler.removeCallbacks(liveVpnTick);
+        handler.postDelayed(liveVpnTick, 2000);
+        if (!supported) return;
+        String ip = LocalSiteServer.ip(this);
+        if (ip != null && !ip.isEmpty()) {
+            TextView addr = text("Endereço na rede de casa: http://"
+                    + ip + ":" + LiveServer.PORT, 13, muted(), false);
+            addr.setTypeface(Typeface.MONOSPACE);
+            addr.setTextIsSelectable(true);
+            box.addView(addr, matchWrap(10));
+        }
+        box.addView(text("Compartilhar com a família", 15, fg(), true),
+                matchWrap(16));
+        box.addView(text("Para alguém da família assistir de fora "
+                + "de casa, compartilhe só este aparelho com essa "
+                + "pessoa (não a sua rede inteira):\n"
+                + "1. Toque no botão abaixo e entre com a mesma "
+                + "conta que autorizou este aparelho.\n"
+                + "2. Ache o aparelho \"" + LiveVpn.HOSTNAME
+                + "\" na lista.\n"
+                + "3. Abra as opções dele e escolha compartilhar "
+                + "(Share).\n"
+                + "4. Digite o e-mail Google do convidado e "
+                + "confirme. Ele aceita o convite e entra no "
+                + "NV-CAT Viewer com a conta dele.\n"
+                + "Para revogar, volte ao mesmo painel e remova "
+                + "o compartilhamento desse aparelho.",
+                13, muted(), false), matchWrap(6));
+        Button share = oneLine(pillButton(
+                "Compartilhar com a família",
+                neutralSurface(), fg()), 14);
+        share.setTag("live_vpn_share");
+        setBtnIcon(share, R.drawable.ic_nav_live_selected, fg());
+        share.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                openBrowser(
+                        "https://login.tailscale.com/admin/machines",
+                        "Não consegui abrir o painel da rede "
+                                + "privada.");
+            }
+        });
+        box.addView(share, matchWrap(12));
+    }
+
     private void buildLocalSitePanel(LinearLayout box) {
         box.addView(text("Site local", 17, fg(), true));
         box.addView(text("Assista as gravações guardadas neste "

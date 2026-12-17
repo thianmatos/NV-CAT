@@ -254,8 +254,44 @@ public final class DriveStorage {
                     + "&grant_type=authorization_code"
                     + "&code_verifier=" + enc(verifier);
             JSONObject tok = postForm("https://oauth2.googleapis.com/token", body);
+            String emailAntes = accountEmail(ctx);
             saveTokens(ctx, tok);
+            // Consentimento granular do Google: a pessoa pode
+            // desmarcar a permissao do Drive e o login "conclui"
+            // so com openid/email -- ai TODA chamada Drive da
+            // 403 insufficientPermissions. Registrar o escopo
+            // concedido (nunca o token) e avisar no log.
+            String concedido = tok.optString("scope", "");
+            DiagLog.log("Drive: escopos concedidos no login: "
+                    + (concedido.isEmpty() ? "(nao informado)"
+                                            : concedido));
+            if (!concedido.isEmpty()
+                    && !concedido.contains("auth/drive.file"))
+                DiagLog.log("Drive: ATENCAO -- permissao do "
+                        + "Drive NAO foi concedida na tela do "
+                        + "Google. Saia e entre de novo marcando "
+                        + "a permissao do Google Drive; sem ela "
+                        + "tudo retorna 403.");
             fetchEmail(ctx);
+            String emailAgora = accountEmail(ctx);
+            if (!emailAntes.isEmpty() && !emailAgora.isEmpty()
+                    && !emailAntes.equalsIgnoreCase(emailAgora)) {
+                // Troca de conta sem sair: IDs de pasta/arquivo
+                // cacheados sao da conta antiga e geram 403/404
+                // na nova. Limpar so os caches de ID.
+                SharedPreferences.Editor ed = prefs(ctx).edit();
+                int limpos = 0;
+                for (String k : prefs(ctx).getAll().keySet())
+                    if (k.startsWith("folder_")
+                            || k.startsWith("jsonfile_")) {
+                        ed.remove(k); limpos++;
+                    }
+                ed.apply();
+                DiagLog.log("Drive: conta trocada (" + emailAntes
+                        + " -> " + emailAgora + "); limpei "
+                        + limpos + " ID(s) de pasta/arquivo "
+                        + "cacheados da conta antiga.");
+            }
             DiagLog.log("Drive: login concluido"
                     + (accountEmail(ctx).isEmpty() ? "."
                             : " (" + accountEmail(ctx) + ")."));
@@ -643,7 +679,20 @@ public final class DriveStorage {
                 // fila travava p/ sempre (16/12 05:32, 166
                 // pendentes). Liberar espaco um a um ANTES da
                 // nova tentativa quebra o impasse.
-                if (msg.contains("HTTP 403")
+                // 403 so e cota cheia com o reason confirmado
+                // no corpo (storageQuotaExceeded/quotaExceeded).
+                // 403 de permissao (conta nova sem escopo
+                // drive.file concedido, pasta de outra conta)
+                // NAO apaga nada e o log diz o motivo real --
+                // campo 17/12/2026.
+                boolean cotaConfirmada = msg.contains("HTTP 403")
+                        && (msg.contains("storageQuotaExceeded")
+                            || msg.contains("quotaExceeded"));
+                if (msg.contains("HTTP 403") && !cotaConfirmada)
+                    DiagLog.log("Drive: upload levou 403 SEM "
+                            + "confirmacao de cota; nao apago "
+                            + "nada. Motivo no erro abaixo.");
+                if (cotaConfirmada
                         && liberarEspacoQuota(ctx, file.length()) > 0)
                     backoff = 30000L;
                 synchronized (QUEUE_LOCK) {
@@ -949,6 +998,40 @@ public final class DriveStorage {
     // motivo real (ex.: storageQuotaExceeded) em vez de so "403".
     private static String resumoErro(String body) {
         if (body == null || body.trim().isEmpty()) return "";
+        // Corpo padrao da API: {error:{code,message,errors:[
+        // {domain,reason,message}],status}}. reason e o que
+        // distingue cota cheia (storageQuotaExceeded) de
+        // permissao negada (insufficientPermissions /
+        // appNotAuthorizedToFile) -- campo 17/12/2026: conta
+        // nova so retornava "403" pelado e nao dava p/ saber.
+        try {
+            JSONObject err = new JSONObject(body)
+                    .optJSONObject("error");
+            if (err != null) {
+                String reason = "", msg = err.optString("message", "");
+                JSONArray errs = err.optJSONArray("errors");
+                if (errs != null && errs.length() > 0) {
+                    JSONObject e0 = errs.optJSONObject(0);
+                    if (e0 != null) {
+                        reason = e0.optString("reason", "");
+                        if (msg.isEmpty())
+                            msg = e0.optString("message", "");
+                    }
+                }
+                String status = err.optString("status", "");
+                StringBuilder sb = new StringBuilder(" [");
+                if (!reason.isEmpty()) sb.append(reason);
+                if (!status.isEmpty() && !status.equals(reason))
+                    sb.append(sb.length() > 2 ? "/" : "").append(status);
+                if (!msg.isEmpty()) {
+                    if (msg.length() > 140)
+                        msg = msg.substring(0, 140) + "...";
+                    sb.append(sb.length() > 2 ? ": " : "").append(msg);
+                }
+                sb.append("]");
+                if (sb.length() > 3) return sb.toString();
+            }
+        } catch (Exception ignored) {}
         String b = body.replaceAll("\\s+", " ").trim();
         if (b.length() > 180) b = b.substring(0, 180) + "...";
         return " [" + b + "]";
@@ -1979,7 +2062,8 @@ public final class DriveStorage {
         int code = c.getResponseCode();
         String resp = readAll(code >= 400 ? c.getErrorStream()
                                           : c.getInputStream());
-        if (code >= 400) throw new Exception("Drive HTTP " + code);
+        if (code >= 400) throw new Exception("Drive HTTP " + code
+                + resumoErro(resp));
         return new JSONObject(resp);
     }
     private static JSONObject getJson(String url, String token)
@@ -1989,7 +2073,8 @@ public final class DriveStorage {
         int code = c.getResponseCode();
         String resp = readAll(code >= 400 ? c.getErrorStream()
                                           : c.getInputStream());
-        if (code >= 400) throw new Exception("Drive HTTP " + code);
+        if (code >= 400) throw new Exception("Drive HTTP " + code
+                + resumoErro(resp));
         return new JSONObject(resp);
     }
     private static String enc(String s) {
@@ -2004,7 +2089,7 @@ public final class DriveStorage {
     private static String safe(Exception e) {
         String m = e.getMessage();
         if (m == null) m = "";
-        if (m.length() > 160) m = m.substring(0, 160);
+        if (m.length() > 420) m = m.substring(0, 420);
         return e.getClass().getSimpleName() + (m.isEmpty() ? "" : ": " + m);
     }
 
@@ -2106,6 +2191,7 @@ public final class DriveStorage {
             // 1) Pedido do site (pode ligar o servidor) e
             //    expiracao da janela (pode desligar).
             pollLocalRequest(ctx, now);
+            pollLiveRequest(ctx, now);
             LocalSiteServer.checkExpiry(ctx);
             if (LocalSiteServer.hasPassword(ctx))
                 presenceNeedsPassword = false;
@@ -2118,12 +2204,23 @@ public final class DriveStorage {
             if (!serverOn) url = "";
             String nonce = serverOn
                     ? LocalSiteServer.activatedNonce() : presenceNonce;
+            boolean liveOn = LiveServer.transmitting();
             String signature = serverOn + "|" + url + "|" + nonce
                     + "|" + presenceNeedsPassword + "|"
                     + LocalSiteServer.mode() + "|"
-                    + LocalSiteServer.expiresAtMs();
+                    + LocalSiteServer.expiresAtMs()
+                    + "|live=" + liveOn + "/"
+                    + LiveServer.viewersFresh()
+                    + "|" + LocalSiteServer.ip(ctx)
+                    + "|vpn=" + LiveVpn.vpnOnline() + "/"
+                    + LiveVpn.vpnIp();
             boolean wantPresence =
-                    (serverOn && (!signature.equals(
+                    (LiveServer.enabled(ctx)
+                            && (!signature.equals(
+                                    lastPresenceSignature)
+                            || now - lastPresenceAt
+                                    >= 5L * 60L * 1000L))
+                    || (serverOn && (!signature.equals(
                                     lastPresenceSignature)
                             || now - lastPresenceAt
                                     >= 5L * 60L * 1000L))
@@ -2258,6 +2355,51 @@ public final class DriveStorage {
         }
     }
 
+
+    // Prototipo ao vivo fase 1: confere pedido-ao-vivo.json
+    // no Drive (mesmo padrao do request-local.json). Pedido
+    // fresco (<5 min) e nonce novo acorda a transmissao.
+    // NOTA honesta: o Viewer hoje tem escopo drive.readonly
+    // e NAO consegue gravar esse arquivo; nesta fase ele pede
+    // direto na rede local (IP vindo do presence.json). Este
+    // caminho fica pronto p/ quando houver escrita (site ou
+    // escopo novo) e p/ a fase 2 (tunel).
+    private static volatile long nextLivePollAt = 0;
+    private static void pollLiveRequest(Context ctx, long now) {
+        if (!LiveServer.enabled(ctx)) return;
+        if (now < nextLivePollAt) return;
+        nextLivePollAt = now + 30000L;
+        try {
+            String token = accessToken(ctx);
+            if (token == null || token.isEmpty()) return;
+            String folderId = ensureFolder(ctx, token, "NV-CAT", null);
+            String id = findFileId(ctx, token, folderId,
+                    "pedido-ao-vivo.json");
+            if (id.isEmpty()) return;
+            String body = downloadText(token, id);
+            if (body == null) return;
+            JSONObject req = new JSONObject(body);
+            long requestedAt = req.optLong("requestedAtEpochMs", 0);
+            String nonce = req.optString("nonce", "");
+            if (nonce.isEmpty() || requestedAt <= 0) return;
+            String seen = prefs(ctx).getString(
+                    "live_seen_nonce", "");
+            if (nonce.equals(seen)) return;
+            prefs(ctx).edit().putString("live_seen_nonce", nonce)
+                    .apply();
+            boolean fresh = requestedAt > now - 5L * 60L * 1000L
+                    && requestedAt < now + 2L * 60L * 1000L;
+            if (!fresh) return;
+            DiagLog.log("Ao vivo: pedido recebido pelo Drive.");
+            LiveServer.wake(ctx,
+                    req.optString("viewerId", "viewer-drive"),
+                    "Drive");
+        } catch (Exception e) {
+            DiagLog.log("Ao vivo: conferir pedido no Drive "
+                    + "falhou: " + safe(e));
+        }
+    }
+
     // Baixa um arquivo pequeno do Drive; null em 404 (sumiu).
     private static String downloadText(String token, String id)
             throws Exception {
@@ -2274,7 +2416,8 @@ public final class DriveStorage {
         }
         String resp = readAll(code >= 400 ? c.getErrorStream()
                                           : c.getInputStream());
-        if (code >= 400) throw new Exception("Drive HTTP " + code);
+        if (code >= 400) throw new Exception("Drive HTTP " + code
+                + resumoErro(resp));
         return resp;
     }
 
@@ -2313,6 +2456,21 @@ public final class DriveStorage {
         o.put("updatedAtEpochMs", System.currentTimeMillis());
         o.put("timezone", TimeZone.getDefault().getID());
         o.put("channels", channelsJson(ctx));
+        // Prototipo ao vivo fase 1: onde o Viewer encontra o
+        // gravador e se ele ja esta transmitindo.
+        o.put("liveEnabled", LiveServer.enabled(ctx));
+        o.put("liveOnline", LiveServer.transmitting());
+        o.put("liveViewers", LiveServer.viewersFresh());
+        o.put("livePort", LiveServer.PORT);
+        o.put("liveIp", LocalSiteServer.ip(ctx));
+        // Fase 2: endereco na rede privada p/ o Viewer achar
+        // o gravador de fora de casa. So existe com o motor
+        // ligado e conectado; ao desligar, some do presence.
+        if (LiveVpn.vpnOnline()) {
+            o.put("vpnOnline", true);
+            o.put("vpnIp", LiveVpn.vpnIp());
+            o.put("vpnPort", LiveServer.PORT);
+        }
         return o;
     }
 
@@ -2333,7 +2491,8 @@ public final class DriveStorage {
                 prefs(ctx).edit().remove(cacheKey).apply();
                 id = "";
             } else {
-                throw new Exception("atualizar " + name + " HTTP " + code);
+                throw new Exception("atualizar " + name + " HTTP " + code
+                        + lastPatchErro);
             }
         }
         id = findFileId(ctx, token, folderId, name);
@@ -2354,10 +2513,12 @@ public final class DriveStorage {
         prefs(ctx).edit().putString(cacheKey, id).apply();
         int code = patchJsonFile(token, id, json);
         if (code != 200)
-            throw new Exception("gravar " + name + " HTTP " + code);
+            throw new Exception("gravar " + name + " HTTP " + code
+                        + lastPatchErro);
         enfileirarCompartilhar(ctx, id);
     }
 
+    private static volatile String lastPatchErro = "";
     private static int patchJsonFile(String token, String id, String json)
             throws Exception {
         String url = "https://www.googleapis.com/upload/drive/v3/files/"
@@ -2386,7 +2547,12 @@ public final class DriveStorage {
         os.write(json.getBytes(UTF8));
         os.close();
         int code = c.getResponseCode();
-        drain(c);
+        String resp = "";
+        try {
+            resp = readAll(code >= 400 ? c.getErrorStream()
+                                       : c.getInputStream());
+        } catch (Exception ignored) {}
+        lastPatchErro = code >= 400 ? resumoErro(resp) : "";
         return code;
     }
 

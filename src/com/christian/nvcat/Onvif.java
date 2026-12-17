@@ -273,6 +273,10 @@ public class Onvif {
         final float pan; final float tilt; final float zoom;
         final long holdMs; // v0.94: tempo segurando o botao
         final PtzCallback cb; final long queuedAt;
+        // Geracao do gesto rapid (v1.74-teste): trocar de
+        // direcao cria geracao nova; o loop antigo sai em vez
+        // de continuar empurrando p/ o lado anterior.
+        int rapidGen = 0;
         PtzCommand(int kind, String ip, int port, String user, String pass,
                    float pan, float tilt, float zoom, PtzCallback cb) {
             this(kind, ip, port, user, pass, pan, tilt, zoom, 0, cb);
@@ -617,8 +621,21 @@ public class Onvif {
     // = Stop imediato. Sem carga, sem giro pos-soltar.
     private static volatile boolean ptzRapidHeld = false;
     private static volatile long ptzRapidDownAt = 0;
+    private static final java.util.concurrent.atomic.AtomicInteger
+            ptzRapidGen =
+                    new java.util.concurrent.atomic.AtomicInteger(0);
+    // Ultima direcao rapid executada (p/ reversao: Stop +
+    // respiro antes de empurrar p/ o lado oposto; campo
+    // 17/12/2026 a camera seguia girando p/ o lado antigo).
+    private static volatile String ptzRapidLastKey = "";
+    private static volatile float ptzRapidLastPan = 0;
+    private static volatile float ptzRapidLastTilt = 0;
+    private static volatile long ptzRapidLastEndAt = 0;
 
-    public static void ptzRapidStop() { ptzRapidHeld = false; }
+    public static void ptzRapidStop() {
+        ptzRapidHeld = false;
+        ptzRapidGen.incrementAndGet();
+    }
 
     private static boolean ptzMovePending() {
         synchronized (PTZ_LOCK) {
@@ -714,18 +731,53 @@ public class Onvif {
                 + " velTilt=" + fmt(cmd.tilt * contTiltMax * velMult)
                 + " intervaloMin=500ms esperaACK timeout=900ms"
                 + " preferido=" + ptzPreferred);
+        // Reversao de direcao na mesma camera: os empurroes
+        // ja aceitos pela camera continuam executando; mandar
+        // o lado oposto direto era ignorado/enfileirado e ela
+        // seguia girando p/ o lado antigo (campo 17/12/2026).
+        // Stop primeiro + respiro curto, depois inverte.
+        boolean reversao = key.equals(ptzRapidLastKey)
+                && System.currentTimeMillis() - ptzRapidLastEndAt
+                        < 2500L
+                && ((cmd.pan != 0 && ptzRapidLastPan != 0
+                        && Math.signum(cmd.pan)
+                                != Math.signum(ptzRapidLastPan))
+                    || (cmd.tilt != 0 && ptzRapidLastTilt != 0
+                        && Math.signum(cmd.tilt)
+                                != Math.signum(ptzRapidLastTilt)));
+        if (reversao) {
+            String stopBody = "<tptz:Stop><tptz:ProfileToken>"
+                    + profileToken
+                    + "</tptz:ProfileToken><tptz:PanTilt>true"
+                    + "</tptz:PanTilt><tptz:Zoom>true</tptz:Zoom>"
+                    + "</tptz:Stop>";
+            String stopResp = ptzTry(cmd, "Stop(reversao)",
+                    stopBody, auth);
+            DiagLog.log("PTZ reversao de direcao: Stop "
+                    + (stopResp != null ? "OK" : "sem confirmacao")
+                    + " + respiro 350ms antes de inverter pan="
+                    + fmt(ptzRapidLastPan) + "->" + fmt(cmd.pan)
+                    + " tilt=" + fmt(ptzRapidLastTilt)
+                    + "->" + fmt(cmd.tilt));
+            try { Thread.sleep(350); }
+            catch (Exception ignored) {}
+        }
         int sent = 0, acked = 0, faults = 0, errors = 0, reconnects = 0;
         boolean stoppedForSafety = false;
-        boolean tapOnly = !ptzRapidHeld;
+        boolean tapOnly = !ptzRapidHeld
+                || cmd.rapidGen != ptzRapidGen.get();
         boolean announced = false;
         boolean authFlipTried = !ptzPreferred.isEmpty();
         long lastSendAt = 0;
-        while (ptzRapidHeld || sent == 0) {
+        while (sent == 0 || (ptzRapidHeld
+                && cmd.rapidGen == ptzRapidGen.get())) {
             long now = System.currentTimeMillis();
             if (lastSendAt != 0 && now - lastSendAt < 500) {
                 try { Thread.sleep(Math.min(50, 500 - (now - lastSendAt))); }
                 catch (Exception ignored) {}
-                if (!ptzRapidHeld && sent > 0) break;
+                if (sent > 0 && (!ptzRapidHeld
+                        || cmd.rapidGen != ptzRapidGen.get()))
+                    break;
                 continue;
             }
             long t0 = System.currentTimeMillis();
@@ -775,12 +827,14 @@ public class Onvif {
                 if (acked == 0 && !authFlipTried) {
                     authFlipTried = true;
                     auth = !auth;
-                } else if (reconnects < 1 && ptzRapidHeld) {
+                } else if (reconnects < 1 && ptzRapidHeld
+                        && cmd.rapidGen == ptzRapidGen.get()) {
                     reconnects++;
                     DiagLog.log("PTZ sequencial reconexao unica 1/1;"
                             + " proximo comando reabre a conexao");
                 } else {
-                    if (ptzRapidHeld) {
+                    if (ptzRapidHeld
+                            && cmd.rapidGen == ptzRapidGen.get()) {
                         stoppedForSafety = true;
                         DiagLog.log("PTZ sequencial segunda falha no"
                                 + " gesto; parando para proteger a camera");
@@ -800,12 +854,22 @@ public class Onvif {
                                        boolean stoppedForSafety,
                                        boolean auth, float velMult) {
         long stopSentAt = System.currentTimeMillis();
+        boolean substituido = ptzRapidHeld
+                && cmd.rapidGen != ptzRapidGen.get();
+        ptzRapidLastKey = cmd.ip + ":" + cmd.port;
+        ptzRapidLastPan = cmd.pan;
+        ptzRapidLastTilt = cmd.tilt;
+        ptzRapidLastEndAt = stopSentAt;
         String stopBody = "<tptz:Stop><tptz:ProfileToken>" + profileToken
                 + "</tptz:ProfileToken><tptz:PanTilt>true</tptz:PanTilt>"
                 + "<tptz:Zoom>true</tptz:Zoom></tptz:Stop>";
         String stopResp = null;
-        if (acked > 0) stopResp = ptzTry(cmd, "Stop(sequencial)",
-                stopBody, auth);
+        // Substituido por gesto novo (troca de direcao): quem
+        // para/inverte e o gesto novo (Stop de reversao); um
+        // Stop aqui chegaria atrasado e mataria a inversao.
+        if (acked > 0 && !substituido)
+            stopResp = ptzTry(cmd, "Stop(sequencial)",
+                    stopBody, auth);
         closePtzSocket();
         ptzSent++;
         long gestoMs = Math.max(1, stopSentAt - started);
@@ -817,10 +881,12 @@ public class Onvif {
                 + String.format(Locale.US, "%.2f",
                         acked * 1000.0 / gestoMs)
                 + " cmd/s duracaoGesto=" + gestoMs + "ms Stop="
-                + (stopResp != null ? "OK" : "sem confirmacao")
+                + (substituido ? "substituido por gesto novo"
+                        : stopResp != null ? "OK"
+                        : "sem confirmacao")
                 + " total=" + (System.currentTimeMillis() - started)
                 + "ms");
-        if (cmd.cb != null) {
+        if (cmd.cb != null && !substituido) {
             if (stoppedForSafety) cmd.cb.onResult(false,
                     "PTZ interrompido para proteger a camera.");
             else if (acked == 0) cmd.cb.onResult(false,
@@ -979,8 +1045,10 @@ public class Onvif {
                                      float zoom, PtzCallback cb) {
         ptzRapidHeld = true;
         ptzRapidDownAt = System.currentTimeMillis();
-        enqueuePtz(new PtzCommand(4, ip, onvifPort, user, pass,
-                pan, tilt, zoom, cb));
+        PtzCommand cmd = new PtzCommand(4, ip, onvifPort, user,
+                pass, pan, tilt, zoom, cb);
+        cmd.rapidGen = ptzRapidGen.incrementAndGet();
+        enqueuePtz(cmd);
     }
 
     // v0.94: comando unico ao soltar, proporcional a carga.

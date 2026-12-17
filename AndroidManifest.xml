@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.christian.nvcat"
-    android:versionCode="163"
-    android:versionName="1.63">
+    android:versionCode="174"
+    android:versionName="1.74">
     <uses-sdk android:minSdkVersion="23" android:targetSdkVersion="34" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
@@ -30,6 +30,7 @@
         android:banner="@drawable/banner"
         android:theme="@android:style/Theme.Material.NoActionBar"
         android:usesCleartextTraffic="true"
+        android:extractNativeLibs="true"
         android:allowBackup="true">
         <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTop"
             android:configChanges="orientation|screenSize|keyboardHidden|uiMode">
@@ -54,6 +55,13 @@
         </activity>
         <service android:name=".NvrService" android:exported="false" android:foregroundServiceType="specialUse">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Continuous recording of local IP cameras (local NVR) started by the user" />
+        </service>
+        <!-- v1.71: motor VPN do "Ao vivo de fora" isolado em
+             processo separado :vpn (campo 17/12: no processo
+             do app ele derrubava a abertura em loop). -->
+        <service android:name=".LiveVpnService" android:exported="false"
+            android:process=":vpn" android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Private-network standby so the owner can watch live cameras from outside home, started by the user" />
         </service>
         <receiver android:name=".BootReceiver" android:exported="true">
             <intent-filter>

@@ -74,10 +74,28 @@ public class DiagLog {
     }
 
     public static synchronized String all() {
-        if (sessaoAnterior.isEmpty()) return B.toString();
-        return "===== SESSAO ANTERIOR (sobreviveu ao fechamento) =====\n"
+        String base = sessaoAnterior.isEmpty() ? B.toString()
+                : "===== SESSAO ANTERIOR (sobreviveu ao fechamento) =====\n"
                 + sessaoAnterior
                 + "\n===== SESSAO ATUAL =====\n" + B.toString();
+        // v1.71: breadcrumbs do motor VPN (processo :vpn) no
+        // mesmo registro compartilhado, p/ diagnostico.
+        try {
+            if (arquivo != null) {
+                File vpn = new File(arquivo.getParentFile()
+                        .getParentFile(), "registro-vpn.txt");
+                if (vpn.exists() && vpn.length() > 0) {
+                    byte[] dados = Files.readAllBytes(vpn.toPath());
+                    String txt = new String(dados,
+                            StandardCharsets.UTF_8);
+                    if (txt.length() > 60000)
+                        txt = txt.substring(txt.length() - 60000);
+                    base += "\n===== MOTOR VPN (registro-vpn.txt) =====\n"
+                            + txt;
+                }
+            }
+        } catch (Exception ignored) {}
+        return base;
     }
 
     public static synchronized void clear() { B.setLength(0); }

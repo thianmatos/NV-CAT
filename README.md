@@ -9,6 +9,7 @@
 - **Universal e local** — câmeras genéricas ONVIF/RTSP, sem trava de marca, assinatura ou nuvem. Gravação, linha do tempo e eventos ficam no seu aparelho, na sua rede.
 - **Identidade por MAC + prova de senha** — cada canal é vinculado ao MAC da câmera. Se o IP mudar, o app reencontra a câmera certa; se outra câmera aparecer naquele IP, o canal fica offline. **Ele nunca grava a câmera errada.**
 - **Ao Vivo** — grade com todos os canais, tela cheia, PTZ e interface que some deixando só o indicador ao vivo.
+- **Ao vivo de fora de casa (gravador v1.74 + Viewer v0.69)** — no Viewer, a aba **Ao vivo** mostra as câmeras de qualquer lugar: o gravador acorda a transmissão pela rede privada embutida nos dois apps (sem abrir porta no roteador e sem a senha das câmeras sair do gravador), transmite quadro a quadro com pouco atraso e desliga sozinho uns 5 minutos depois que o último espectador sai. Ligue **Ao vivo de fora** nos Ajustes do gravador e autorize a rede privada uma vez em cada aparelho; o Viewer traz um tutorial na primeira abertura da aba.
 - **Gravação 24/7** — botão único liga/desliga tudo; segmentos de 1 minuto em MP4 fragmentado (se faltar energia, você perde no máximo o fragmento atual), organizados em pastas por canal/dia e **fora da galeria**.
 - **Reprodução** — linha do tempo pelo relógio, com zoom (24h/6h/1h/10min), velocidades 0.5x–4x e **Gravar trecho** para exportar um clipe.
 - **Câmeras difíceis bem-vindas** — inclusive as que não mandam quadro-chave (IDR): o NV-CAT decodifica por intra-refresh ao vivo e na reprodução.
@@ -26,7 +27,7 @@ Um complementa o outro — por isso os dois moram nesta mesma página e saem jun
 | App | Para quem | O que faz |
 |---|---|---|
 | **NV-CAT** | O aparelho **servidor fixo** da casa (um celular/tablet/TV box antigo serve) | Grava as câmeras 24/7, guarda local e/ou sobe para o seu Google Drive, convida a família |
-| **NV-CAT Viewer** | **Família e usuários** que só querem acompanhar | Assiste às gravações (nuvem ou aparelho), tira foto da gravação, salva trechos e tem galeria. Sem ao vivo, sem gravar câmeras |
+| **NV-CAT Viewer** | **Família e usuários** que só querem acompanhar | Assiste às gravações (nuvem ou aparelho) e ao **ao vivo** de qualquer lugar, tira foto, salva trechos e tem galeria. Não grava câmeras |
 
 ### Tutorial da família: convites e assistir às gravações
 

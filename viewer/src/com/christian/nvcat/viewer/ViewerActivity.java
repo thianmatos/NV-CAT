@@ -240,7 +240,11 @@ public class ViewerActivity extends Activity {
     private LinearLayout channelRow, root;
     private TimelineView timeline;
     private TextureView texture;
-    private TextView videoPlaceholder;
+    private View videoPlaceholder;
+    private View phRing;
+    private TextView phTitle, phSub, phWait, phPill, phHelp,
+            phPronto;
+    private android.widget.ProgressBar phBar;
     private boolean aguardandoPlay = true;
     // Reproduzir apertado, imagem ainda nao pronta:
     // tela preta com "..." ate o primeiro quadro
@@ -449,6 +453,22 @@ public class ViewerActivity extends Activity {
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
         DiagLog.init(this);
+        DiagLog.log("Viewer abriu v" + appVersion() + " sdk="
+                + Build.VERSION.SDK_INT + " modelo=" + Build.MODEL);
+        final Thread.UncaughtExceptionHandler prevCrash =
+                Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler(
+                new Thread.UncaughtExceptionHandler() {
+            @Override public void uncaughtException(Thread t,
+                    Throwable e) {
+                try {
+                    DiagLog.log("CRASH thread=" + t.getName()
+                            + " erro=" + e);
+                } catch (Throwable ignored) {}
+                if (prevCrash != null)
+                    prevCrash.uncaughtException(t, e);
+            }
+        });
         MemProfile.init(this);
         // Som de fotografia pre-carregado, igual ao gravador:
         // load() e assincrono; criar na hora do clique sai mudo.
@@ -562,6 +582,10 @@ public class ViewerActivity extends Activity {
         ui.removeCallbacks(autoRefreshRunnable);
         autoRefreshAgendado = false;
         pararPlayer();
+        // Autorizando a rede privada no navegador: a sessao
+        // do Ao vivo fica viva esperando a volta (o fluxo
+        // continua sozinho quando conectar).
+        if (!liveAguardandoAuth) fecharAoVivo();
         pararGaleriaPlayer(true);
         galeriaResumePausado = true;
         super.onPause();
@@ -570,10 +594,18 @@ public class ViewerActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         appEmFoco = true;
+        // Voltou do navegador da autorizacao: o fluxo do
+        // Ao vivo segue na thread dele; nada a reabrir.
+        liveAguardandoAuth = false;
         agendarAutoRefresh();
         pendingDownloadedApk();
         refreshUpdateBanner();
         refreshLoginButtons();
+        // Voltou do segundo plano na aba Ao vivo/tela
+        // cheia: onPause fechou a sessao (bye), reabre.
+        if ((abaAtual == 1 || liveFs) && !liveAtivo
+                && !splashAtivo)
+            abrirAoVivo();
         // Voltou da tela de permissao de instalacao com download
         // pronto: abre o instalador.
         if (aguardandoPermissaoInstalar
@@ -598,6 +630,13 @@ public class ViewerActivity extends Activity {
     private void reconstruir() {
         if (splashAtivo) return;
         aplicarPaleta();
+        // Ao vivo (grade/tela cheia): girar so remonta a
+        // tela; a sessao e os downloads continuam vivos.
+        if (liveFs || abaAtual == 1) {
+            buildUi();
+            if (liveFs) iniciarLiveTicker();
+            return;
+        }
         long zoom = timeline != null ? timeline.getWindowDur()
                 : TimelineMath.ZOOM_LEVELS[2];
         salvarEstadoPlayer();
@@ -643,12 +682,16 @@ public class ViewerActivity extends Activity {
             sairGaleriaTelaCheia();
             return;
         }
-        if (galeriaSelecionando && abaAtual == 2) {
+        if (galeriaSelecionando && abaAtual == 3) {
             sairSelecaoGaleria();
             return;
         }
-        if (galeriaItem != null && abaAtual == 2) {
+        if (galeriaItem != null && abaAtual == 3) {
             voltarGaleria();
+            return;
+        }
+        if (liveFs) {
+            sairLiveFs();
             return;
         }
         if (telaCheia) {
@@ -759,7 +802,11 @@ public class ViewerActivity extends Activity {
                         // conectado (v0.25, 15/12).
                         refreshLoginButtons();
                         refreshStatus();
-                        if (ok) carregarNuvem(false);
+                        if (ok) {
+                            limparEstadoConta("Sincronizando "
+                                    + "gravações desta conta...");
+                            carregarNuvem(false);
+                        }
                     }
                 });
             }
@@ -773,8 +820,9 @@ public class ViewerActivity extends Activity {
     // player/superficie nao morre ao trocar de aba.
     // Abre na Home (aba 0); Gravações é a aba 1.
     private int abaAtual = 0;
-    private LinearLayout[] paginas = new LinearLayout[4];
+    private LinearLayout[] paginas = new LinearLayout[5];
     private LinearLayout navBar;
+    private LinearLayout headBox;
     private LinearLayout galeriaBox;
     // Galeria completa igual ao gravador (15/12): toque abre
     // o detalhe DENTRO do app (foto com zoom / trecho com
@@ -829,7 +877,8 @@ public class ViewerActivity extends Activity {
         // do Christian, 15/12): nao fica tocando escondido
         // atras das outras abas. O horario fica guardado
         // no playhead e o placeholder volta.
-        if (aba != 1) pararPlayer();
+        if (aba != 2) pararPlayer();
+        if (aba != 1) fecharAoVivo();
         DiagLog.log("Viewer nav toque -> aba " + aba);
         for (int i = 0; i < paginas.length; i++)
             if (paginas[i] != null)
@@ -838,31 +887,38 @@ public class ViewerActivity extends Activity {
         pintarNav();
         // Na Home o estado mora na pilula do topo dos cards;
         // as linhas soltas so aparecem nas outras abas.
+        // Aba Ao vivo espelha o fullscreen do gravador:
+        // sem cabecalho do app nem aviso de gravacoes.
+        if (headBox != null) headBox.setVisibility(
+                aba == 1 ? View.GONE : View.VISIBLE);
         if (status != null) status.setVisibility(
-                aba == 0 ? View.GONE : View.VISIBLE);
+                aba == 0 || aba == 1 ? View.GONE : View.VISIBLE);
         if (presenceLabel != null) presenceLabel.setVisibility(
-                aba == 0 ? View.GONE : View.VISIBLE);
-        if (aba != 2) {
+                aba == 0 || aba == 1 ? View.GONE : View.VISIBLE);
+        if (aba != 3) {
             pararGaleriaPlayer(true);
             // Voltar pra Galeria nao retoma sozinho.
             galeriaResumePausado = true;
         }
         if (aba == 0) atualizarHome();
-        if (aba == 2) abrirGaleria();
-        if (aba == 3) atualizarAjustes();
+        if (aba == 1) abrirAoVivo();
+        if (aba == 3) abrirGaleria();
+        if (aba == 4) atualizarAjustes();
     }
 
     private void pintarNav() {
         if (navBar == null) return;
-        String[] labels = {"Home", "Gravações", "Galeria", "Ajustes"};
+        String[] labels = {"Home", "Ao vivo", "Gravações", "Galeria", "Ajustes"};
         // Galeria na barra: icone de linha no mesmo estilo
         // dos demais (o ic_galeria colorido fica so dentro
         // da galeria) -- pedido do Christian, 15/12.
         int[] icons = {R.drawable.ic_nav_home,
+                R.drawable.ic_nav_live,
                 R.drawable.ic_nav_recordings,
                 R.drawable.ic_nav_gallery,
                 R.drawable.ic_nav_settings};
         int[] iconsSel = {R.drawable.ic_nav_home_selected,
+                R.drawable.ic_nav_live_selected,
                 R.drawable.ic_nav_recordings_selected,
                 R.drawable.ic_nav_gallery_selected,
                 R.drawable.ic_nav_settings_selected};
@@ -914,6 +970,10 @@ public class ViewerActivity extends Activity {
         loginButtons.clear();
         inviteButtons.clear();
         familiaButtons.clear();
+        if (liveFs) {
+            buildLiveFs();
+            return;
+        }
         if (telaCheia) {
             buildTelaCheia();
             return;
@@ -938,6 +998,7 @@ public class ViewerActivity extends Activity {
 
         // Cabecalho (sempre visivel, igual ao original)
         LinearLayout head = row();
+        headBox = head;
         ImageView logo = new ImageView(this);
         // Logo gato-camera enviado pelo Christian (15/12),
         // fundo transparente recortado do original.
@@ -1002,9 +1063,10 @@ public class ViewerActivity extends Activity {
         }
 
         buildHome(paginas[0]);
-        buildGravacoes(paginas[1]);
-        galeriaBox = paginas[2];
-        buildAjustes(paginas[3]);
+        buildAoVivo(paginas[1]);
+        buildGravacoes(paginas[2]);
+        galeriaBox = paginas[3];
+        buildAjustes(paginas[4]);
 
         // Barra de abas: pilula preta flutuante, igual ao original.
         navBar = new LinearLayout(this);
@@ -1021,6 +1083,3048 @@ public class ViewerActivity extends Activity {
         shell.addView(navBar, np);
         setContentView(shell);
         mostrarAba(abaAtual);
+    }
+
+    // ---------- Ao vivo (grade + tela cheia, 17/12/2026) ----------
+    // Espelho do gravador (prints do Christian): a aba abre
+    // na GRADE (cabecalho logo+"Ao vivo"+subtitulo, cartoes
+    // de video arredondados com selo "nome - estado", nav
+    // normal embaixo); tocar num cartao abre a TELA CHEIA
+    // da camera (vertical: voltar circular, nome centrado,
+    // ponto vermelho+relogio, cartao 16:9 selo Live, status,
+    // pad PTZ azul grande, Audio circular, Foto/Girar, dica,
+    // Ocultar painel largo; horizontal: video protagonista,
+    // pilula translucida topo esquerdo, selo embaixo a
+    // esquerda, painel de vidro a direita). O video vem do
+    // relay direto de quadros do gravador (v0.68: Annex-B/
+    // AAC quadro a quadro, baixa latencia); gravador antigo
+    // ou falha do relay cai p/ o segmento aberto em
+    // crescimento (followGrow). Sem fluxo o
+    // cartao mostra o estado honesto, nunca imagem falsa.
+    // PTZ viaja Viewer->gravador->camera (POST /live/ptz);
+    // senha de camera nunca sai do gravador. Heartbeat
+    // enquanto assiste; sair da aba avisa bye e o gravador
+    // desliga sozinho sem espectadores. De fora de casa
+    // (v0.64): rede local primeiro; sem achar, motor VPN
+    // embutido (VpnEngine) + vpnIp do presence.json +
+    // proxy local 127.0.0.1:18766 -- o resto do fluxo
+    // (wake/heartbeat/segmentos/PTZ) fala HTTP igual.
+    // Viewer e drive.readonly: nunca escreve pedido.
+    private TextView liveStatus, liveSteps;
+    private LinearLayout liveSyncBox;
+    private Button liveAuthBtn;
+    private LinearLayout liveAuthBox;
+    private LinearLayout liveTutorialBox;
+    private LinearLayout liveChoiceBox;
+    private volatile String liveAuthUrl = "";
+    private volatile String liveEscolhaIp = "";
+    private volatile java.util.concurrent.CountDownLatch liveEscolhaLatch;
+    private volatile boolean liveAguardandoAuth = false;
+    private volatile boolean liveViaVpn = false;
+    private GridLayout liveGradeBox;
+    private TextView liveGradeHint;
+    private volatile boolean livePtzHeld = false;
+    // Geracao/sequencia do gesto PTZ (v0.69): trocar de
+    // direcao invalida a thread de renovacao antiga (antes
+    // ela acordava com livePtzHeld=true do gesto novo e
+    // continuava mandando a direcao anterior) e o seq
+    // permite ao gravador ignorar Stop atrasado.
+    private volatile int livePtzGen = 0;
+    private volatile long livePtzSeq =
+            System.currentTimeMillis() / 1000L;
+    private volatile int liveGen = 0;
+    private volatile boolean liveAtivo = false;
+    private volatile String liveBase = "";
+    private volatile int liveCanal = 1;
+    private boolean liveFs = false;
+    private boolean liveFsPainel = true;
+    private boolean liveAudioLigado = false;
+    private int liveRotacaoVideo = 0;
+    private TextureView liveFsTexture;
+    private Surface liveFsSurface;
+    private TextView liveFsStatus, liveFsStamp, liveFsPlaceholder;
+    private int liveTickerToken = 0;
+    private volatile boolean liveFalhou = false;
+
+    // Uma celula por canal: download do segmento aberto +
+    // player proprios. Na grade cada celula toca na sua
+    // TextureView; na tela cheia so a celula aberta tem
+    // player (os da grade sao liberados e recriados ao
+    // voltar, o download continua e nao perde o ao vivo).
+    private static class LiveCelula {
+        int canal;
+        String nome = "";
+        // gravando / desconectada / nao_gravando (gravador)
+        volatile String estado = "nao_gravando";
+        volatile String detalhe = "";
+        volatile String arquivo = "";
+        volatile long bytes = 0;
+        volatile long inicioMs = 0;
+        volatile File file;
+        volatile boolean jaTocou = false;
+        volatile boolean tocando = false;
+        volatile long semSegDesde = 0;
+        volatile long limitePrimeiraImagem = 0;
+        volatile boolean baixando = false;
+        boolean overCap = false;
+        boolean pausadoForaTela = false;
+        SegmentPlayer player;
+        // Relay direto (v0.68): player/socket proprios; o
+        // SegmentPlayer acima vira fallback.
+        volatile boolean relayDisponivel = false;
+        volatile boolean relayFalhou = false;
+        volatile boolean relayConectado = false;
+        volatile int relayFalhas = 0;
+        volatile int relaySessao = 0;
+        volatile LiveRelayPlayer relayPlayer;
+        volatile java.net.HttpURLConnection relayConn;
+        TextureView gridTexture;
+        Surface gridSurface;
+        TextView gridLabel;
+        TextView gridPlaceholder;
+        View gridCell;
+    }
+
+    private final java.util.List<LiveCelula> liveCelulas =
+            new java.util.ArrayList<LiveCelula>();
+
+    private LiveCelula liveCelula(int canal) {
+        synchronized (liveCelulas) {
+            for (LiveCelula c : liveCelulas)
+                if (c.canal == canal) return c;
+        }
+        return null;
+    }
+
+    // Libera player de segmento E relay da celula e fecha o
+    // socket do relay (a thread dele reconecta na superficie
+    // nova se a sessao continuar viva). Usado em grade/tela
+    // cheia/girar/sair -- nunca nas Gravacoes.
+    private void liveLiberarPlayer(LiveCelula c) {
+        if (c == null) return;
+        c.relaySessao++;
+        if (c.player != null) {
+            c.player.release();
+            c.player = null;
+        }
+        if (c.relayPlayer != null) {
+            c.relayPlayer.release();
+            c.relayPlayer = null;
+        }
+        java.net.HttpURLConnection conn = c.relayConn;
+        c.relayConn = null;
+        if (conn != null) {
+            try { conn.disconnect(); } catch (Exception ignored) {}
+        }
+        c.relayConectado = false;
+        c.tocando = false;
+    }
+
+    private String liveViewerId() {
+        android.content.SharedPreferences p =
+                getSharedPreferences("nvcat_viewer", MODE_PRIVATE);
+        String id = p.getString("live_viewer_id", "");
+        if (id.isEmpty()) {
+            id = "viewer-" + Long.toHexString(
+                    new java.security.SecureRandom().nextLong());
+            p.edit().putString("live_viewer_id", id).apply();
+        }
+        return id;
+    }
+
+    private String liveNow() {
+        return new java.text.SimpleDateFormat(
+                "yyyy-MM-dd HH:mm:ss", java.util.Locale.US)
+                .format(new java.util.Date());
+    }
+
+    // Estado honesto da celula p/ selo/status. Correcoes de
+    // campo 17/12/2026 mantidas: rotacao de segmento (404/
+    // 409 transitorio) nao vira "nao gravando" antes de
+    // ~25s confirmados; timeout de primeira imagem so vale
+    // ate a primeira imagem (jaTocou).
+    private String liveEstadoTexto(LiveCelula c) {
+        if (c.overCap && !liveFs)
+            return "pausada (limite do aparelho)";
+        if (!c.jaTocou && !"gravando".equals(c.estado))
+            return "desconectada".equals(c.estado)
+                    ? "desconectada" : "não gravando";
+        if (c.semSegDesde > 0) {
+            if (System.currentTimeMillis() - c.semSegDesde
+                    < 25000L)
+                return c.jaTocou ? "reconectando…"
+                        : "conectando…";
+            return "desconectada".equals(c.estado)
+                    ? "desconectada" : "não gravando";
+        }
+        if (c.tocando) return "ao vivo";
+        if ("gravando".equals(c.estado)) {
+            if (!c.jaTocou && c.limitePrimeiraImagem > 0
+                    && System.currentTimeMillis()
+                            > c.limitePrimeiraImagem)
+                return "sem imagem ainda";
+            return "conectando…";
+        }
+        if ("desconectada".equals(c.estado))
+            return "desconectada";
+        return "não gravando";
+    }
+
+    private String livePlaceholderTexto(LiveCelula c) {
+        String e = liveEstadoTexto(c);
+        if ("desconectada".equals(e))
+            return "Câmera desconectada"
+                    + (c.detalhe.isEmpty() ? ""
+                            : "\n" + c.detalhe);
+        if ("não gravando".equals(e))
+            return "Não está gravando no gravador";
+        if (e.startsWith("pausada"))
+            return "Pausada (limite do aparelho)\n"
+                    + "Toque para abrir";
+        if ("sem imagem ainda".equals(e))
+            return "Gravando, mas o vídeo\n"
+                    + "ainda não chegou";
+        return "Sincronizando…";
+    }
+
+    // ---------- Grade (aba Ao vivo) ----------
+    private void buildAoVivo(LinearLayout page) {
+        // Cabecalho igual ao buildLive do gravador: logo
+        // gato-camera, "Ao vivo" 26sp, subtitulo 14sp.
+        LinearLayout head = row();
+        ImageView logo = new ImageView(this);
+        logo.setImageResource(isDark()
+                ? R.drawable.splash_white
+                : R.drawable.splash_black);
+        logo.setAdjustViewBounds(true);
+        logo.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        head.addView(logo, new LinearLayout.LayoutParams(
+                dp(34), dp(52)));
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        texts.setPadding(dp(12), 0, 0, 0);
+        TextView title = text("Ao vivo", 26, INK, true);
+        title.setSingleLine(true);
+        texts.addView(title);
+        TextView sub = text(
+                "Grade no substream · toque para tela cheia",
+                14, MUTED, false);
+        sub.setMaxLines(2);
+        texts.addView(sub);
+        head.addView(texts, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        page.addView(head, matchWrap(0));
+        // Tutorial do Ao vivo de fora (ordem 17/12): aparece
+        // ao abrir a aba na primeira vez; depois fica no
+        // botao "Como funciona" abaixo da grade.
+        liveTutorialBox = buildTutorialAoVivo();
+        liveTutorialBox.setVisibility(View.GONE);
+        page.addView(liveTutorialBox, matchWrap(14));
+
+        // Caixa de sincronizacao: passos reais enquanto
+        // procura/acorda o gravador; some quando a grade
+        // tem video, volta se falhar (com Reconectar).
+        liveSyncBox = new LinearLayout(this);
+        liveSyncBox.setOrientation(LinearLayout.VERTICAL);
+        liveSyncBox.setGravity(Gravity.CENTER_HORIZONTAL);
+        liveSyncBox.setBackground(round(CARD, 26));
+        liveSyncBox.setPadding(dp(18), dp(16), dp(18), dp(16));
+        liveStatus = text("Sincronizando com NV-CAT NVR...",
+                15, INK, true);
+        liveStatus.setGravity(Gravity.CENTER);
+        liveSyncBox.addView(liveStatus, matchWrap(0));
+        liveSteps = text("", 13, MUTED, false);
+        liveSteps.setGravity(Gravity.CENTER);
+        liveSyncBox.addView(liveSteps, matchWrap(6));
+        // Autorizacao da rede privada (so 1a vez): tela
+        // explicativa no design do app antes de abrir a
+        // pagina oficial (Tailscale/Google) numa Custom Tab
+        // com a barra nas cores do NV-CAT -- a pagina em si
+        // nao e modificada. Ao concluir, o fluxo detecta a
+        // conexao e tenta voltar sozinho (notificacao de
+        // reserva se o Android segurar a volta).
+        liveAuthBox = new LinearLayout(this);
+        liveAuthBox.setOrientation(LinearLayout.VERTICAL);
+        liveAuthBox.setGravity(Gravity.CENTER_HORIZONTAL);
+        liveAuthBox.setBackground(round(
+                isDark() ? Color.rgb(24, 35, 58)
+                        : Color.rgb(226, 238, 250), 20));
+        liveAuthBox.setPadding(dp(16), dp(14), dp(16), dp(14));
+        TextView authTitulo = text(
+                "Autorizar a rede privada", 16, INK, true);
+        authTitulo.setGravity(Gravity.CENTER);
+        liveAuthBox.addView(authTitulo, matchWrap(0));
+        TextView authTexto = text(
+                "Só na primeira vez. Vai abrir a página oficial "
+                + "de autorização aqui dentro do app: entre com "
+                + "a mesma conta do gravador (ou a conta que "
+                + "recebeu o convite) e confirme. O NV-CAT não "
+                + "vê a sua senha. Ao concluir, voltamos "
+                + "sozinhos para o Ao vivo.", 13, MUTED, false);
+        authTexto.setGravity(Gravity.CENTER);
+        authTexto.setLineSpacing(0, 1.25f);
+        liveAuthBox.addView(authTexto, matchWrap(8));
+        liveAuthBtn = pill("Autorizar agora", BLUE, Color.WHITE);
+        liveAuthBtn.setOnClickListener(
+                new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                abrirAutorizacaoRedePrivada();
+            }
+        });
+        LinearLayout.LayoutParams alp =
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        dp(46));
+        alp.topMargin = dp(12);
+        alp.gravity = Gravity.CENTER_HORIZONTAL;
+        liveAuthBox.addView(liveAuthBtn, alp);
+        liveAuthBox.setVisibility(liveAuthUrl.isEmpty()
+                ? View.GONE : View.VISIBLE);
+        liveSyncBox.addView(liveAuthBox, matchWrap(12));
+        // Escolha simples quando a rede privada enxerga mais
+        // de um gravador online e o presence nao resolve.
+        liveChoiceBox = new LinearLayout(this);
+        liveChoiceBox.setOrientation(LinearLayout.VERTICAL);
+        liveChoiceBox.setGravity(Gravity.CENTER_HORIZONTAL);
+        liveChoiceBox.setVisibility(View.GONE);
+        liveSyncBox.addView(liveChoiceBox, matchWrap(10));
+        Button reconectar = pill("Reconectar",
+                isDark() ? Color.rgb(36, 50, 76)
+                        : Color.rgb(226, 235, 245), INK);
+        reconectar.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                abrirAoVivoForcado();
+            }
+        });
+        LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(42));
+        rp.topMargin = dp(10);
+        rp.gravity = Gravity.CENTER_HORIZONTAL;
+        liveSyncBox.addView(reconectar, rp);
+        page.addView(liveSyncBox, matchWrap(16));
+
+        liveGradeBox = new GridLayout(this);
+        page.addView(liveGradeBox, matchWrap(10));
+
+        liveGradeHint = text("Se uma câmera ficar preta, "
+                + "confira a gravação dela no gravador.",
+                13, MUTED, false);
+        page.addView(liveGradeHint, matchWrap(12));
+        Button comoFunciona = pill(
+                "Como funciona o Ao vivo de fora",
+                isDark() ? Color.rgb(36, 50, 76)
+                        : Color.rgb(226, 235, 245), INK);
+        comoFunciona.setOnClickListener(
+                new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                mostrarTutorialAoVivo(true);
+            }
+        });
+        LinearLayout.LayoutParams cfp =
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        dp(42));
+        cfp.topMargin = dp(10);
+        cfp.gravity = Gravity.CENTER_HORIZONTAL;
+        page.addView(comoFunciona, cfp);
+        pintarGrade();
+        iniciarLiveTicker();
+    }
+
+    private int liveColunasGrade() {
+        // Pedido do Christian 17/12/2026: celular 2 seletores
+        // lado a lado, tablet 3 -- sempre cartao 16:9.
+        return larguraDp() >= 600 ? 3 : 2;
+    }
+
+    // Fit-center 16:9 sem esticar (mesma solucao do LiveView
+    // do gravador): TextureView por padrao deforma o buffer
+    // para a view inteira. Rede de seguranca alem do layout
+    // 16:9 -- vale grade e tela cheia, com rotacao manual.
+    private void aplicarAspecto16x9(TextureView tex,
+                                    int rotacaoDeg) {
+        if (tex == null) return;
+        int vw = tex.getWidth(), vh = tex.getHeight();
+        if (vw <= 0 || vh <= 0) return;
+        float videoAspect = 16f / 9f;
+        float viewAspect = (float) vw / vh;
+        boolean sideways = rotacaoDeg == 90
+                || rotacaoDeg == 270;
+        float effAspect = sideways
+                ? 1f / videoAspect : videoAspect;
+        float sx = 1f, sy = 1f;
+        if (effAspect > viewAspect) sy = viewAspect / effAspect;
+        else sx = effAspect / viewAspect;
+        android.graphics.Matrix m = new android.graphics.Matrix();
+        m.setScale(sx, sy, vw / 2f, vh / 2f);
+        if (rotacaoDeg != 0) {
+            android.graphics.Matrix r =
+                    new android.graphics.Matrix();
+            r.setRotate(rotacaoDeg, vw / 2f, vh / 2f);
+            if (sideways) {
+                float fix = (float) vh / vw;
+                r.postScale(fix, 1f / fix, vw / 2f, vh / 2f);
+            }
+            m.postConcat(r);
+        }
+        tex.setTransform(m);
+    }
+
+    // (Re)monta os cartoes da grade a partir das celulas
+    // conhecidas. Chamado ao acordar, ao girar e quando um
+    // canal novo aparece no status do gravador.
+    private void pintarGrade() {
+        if (liveGradeBox == null) return;
+        final java.util.List<LiveCelula> copia;
+        synchronized (liveCelulas) {
+            copia = new java.util.ArrayList<LiveCelula>(
+                    liveCelulas);
+        }
+        int cols = liveColunasGrade();
+        liveGradeBox.removeAllViews();
+        liveGradeBox.setColumnCount(cols);
+        // Teto honesto de decoders: o segmento e o stream
+        // principal (nao o substream do gravador), entao no
+        // maximo 4 grades tocando juntas; acima disso o
+        // cartao mostra o estado e o toque abre a tela
+        // cheia (que sempre tem decoder).
+        int teto = Math.min(MemProfile.gridDecoders(), 4);
+        int tocandoGrade = 0;
+        int pad = larguraDp() >= 720 ? 24 : 16;
+        // Largura EXPLICITA por celula: com weight o
+        // GridLayout esticava a unica celula p/ a linha
+        // inteira mantendo a altura de meia largura
+        // (print tablet 17/12: cartao larguissimo e baixo,
+        // imagem deformada). Frame = (cellW-16) x 9/16.
+        int cellW = (larguraDp() - pad * 2 - cols * 10) / cols;
+        int frameH = Math.max(1, (cellW - 16) * 9 / 16);
+        for (final LiveCelula cel : copia) {
+            boolean querTocar = "gravando".equals(cel.estado)
+                    || cel.jaTocou;
+            cel.overCap = querTocar && tocandoGrade >= teto;
+            if (querTocar && !cel.overCap) tocandoGrade++;
+            LinearLayout cell = new LinearLayout(this);
+            cell.setOrientation(LinearLayout.VERTICAL);
+            cell.setBackground(round(CARD, 26));
+            cell.setPadding(dp(8), dp(8), dp(8), dp(8));
+            cel.gridCell = cell;
+            FrameLayout frame = new FrameLayout(this);
+            frame.setBackground(round(Color.BLACK, 18));
+            frame.setClipToOutline(true);
+            cel.gridTexture = new TextureView(this);
+            cel.gridSurface = null;
+            final TextureView texRef = cel.gridTexture;
+            cel.gridTexture.setSurfaceTextureListener(
+                    new TextureView.SurfaceTextureListener() {
+                @Override public void onSurfaceTextureAvailable(
+                        android.graphics.SurfaceTexture st,
+                        int w, int h) {
+                    if (cel.gridTexture != texRef) return;
+                    aplicarAspecto16x9(texRef, 0);
+                    cel.gridSurface = new Surface(st);
+                    if (abaAtual == 1 && !liveFs && !liveAtivo)
+                        abrirAoVivo();
+                    else talvezTocar(cel);
+                }
+                @Override public void onSurfaceTextureSizeChanged(
+                        android.graphics.SurfaceTexture st,
+                        int w, int h) {
+                    aplicarAspecto16x9(texRef, 0);
+                }
+                @Override public boolean onSurfaceTextureDestroyed(
+                        android.graphics.SurfaceTexture st) {
+                    if (cel.gridTexture == texRef)
+                        cel.gridSurface = null;
+                    return true;
+                }
+                @Override public void onSurfaceTextureUpdated(
+                        android.graphics.SurfaceTexture st) {}
+            });
+            frame.addView(cel.gridTexture,
+                    new FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            dp(frameH)));
+            cel.gridPlaceholder = text(
+                    livePlaceholderTexto(cel), 13,
+                    Color.rgb(200, 210, 224), false);
+            cel.gridPlaceholder.setGravity(Gravity.CENTER);
+            FrameLayout.LayoutParams php =
+                    new FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT);
+            frame.addView(cel.gridPlaceholder, php);
+            cel.gridLabel = text(" " + cel.nome + " · "
+                    + liveEstadoTexto(cel) + " ", 13,
+                    Color.WHITE, true);
+            cel.gridLabel.setSingleLine(true);
+            cel.gridLabel.setEllipsize(
+                    android.text.TextUtils.TruncateAt.END);
+            cel.gridLabel.setMaxWidth(dp(Math.max(120,
+                    cellW - 32)));
+            cel.gridLabel.setBackground(round(
+                    Color.argb(160, 0, 0, 0), 999));
+            FrameLayout.LayoutParams lp =
+                    new FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.gravity = Gravity.BOTTOM | Gravity.START;
+            lp.leftMargin = dp(8); lp.bottomMargin = dp(8);
+            frame.addView(cel.gridLabel, lp);
+            cell.addView(frame);
+            cell.setFocusable(true);
+            cell.setClickable(true);
+            cell.setContentDescription("Ao vivo " + cel.nome
+                    + ", canal " + cel.canal);
+            cell.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    entrarLiveFs(cel.canal);
+                }
+            });
+            GridLayout.LayoutParams p =
+                    new GridLayout.LayoutParams();
+            p.width = dp(cellW);
+            p.columnSpec = GridLayout.spec(
+                    GridLayout.UNDEFINED);
+            p.setMargins(dp(5), dp(5), dp(5), dp(5));
+            liveGradeBox.addView(cell, p);
+            // Player antigo estava na TextureView anterior:
+            // libera e recria na nova superficie.
+            if (!liveFs && (cel.player != null
+                    || cel.relayPlayer != null)) {
+                liveLiberarPlayer(cel);
+            }
+        }
+        atualizarLiveUi();
+    }
+
+    // Atualiza selos/placeholders/status sem remontar nada.
+    private void atualizarLiveUi() {
+        boolean algumTocando = false;
+        synchronized (liveCelulas) {
+            for (LiveCelula c : liveCelulas) {
+                if (c.tocando) algumTocando = true;
+                if (c.gridLabel != null)
+                    c.gridLabel.setText(" " + c.nome + " · "
+                            + liveEstadoTexto(c) + " ");
+                if (c.gridPlaceholder != null) {
+                    boolean mostra = !c.tocando;
+                    c.gridPlaceholder.setVisibility(mostra
+                            ? View.VISIBLE : View.GONE);
+                    if (mostra) c.gridPlaceholder.setText(
+                            livePlaceholderTexto(c));
+                }
+            }
+        }
+        if (liveSyncBox != null && !liveFs) {
+            boolean semGrade;
+            synchronized (liveCelulas) {
+                semGrade = liveCelulas.isEmpty();
+            }
+            liveSyncBox.setVisibility(
+                    liveFalhou || semGrade
+                            ? View.VISIBLE : View.GONE);
+        }
+        if (liveFs) {
+            LiveCelula c = liveCelula(liveCanal);
+            if (c != null) {
+                if (liveFsStatus != null
+                        && !livePtzHeld)
+                    liveFsStatus.setText(liveEstadoTexto(c));
+                if (liveFsPlaceholder != null) {
+                    boolean mostra = !c.tocando;
+                    liveFsPlaceholder.setVisibility(mostra
+                            ? View.VISIBLE : View.GONE);
+                    if (mostra) liveFsPlaceholder.setText(
+                            livePlaceholderTexto(c));
+                }
+            }
+            if (liveFsStamp != null)
+                liveFsStamp.setText(liveNow());
+        }
+    }
+
+    // Vigia leve (500ms) enquanto a aba/tela cheia esta
+    // aberta: selos honestos, relogio e pausa do decoder
+    // das celulas fora da tela (download continua, entao
+    // voltar nao perde o ao vivo; ao reaparecer busca a
+    // borda ao vivo de novo).
+    private void iniciarLiveTicker() {
+        final int token = ++liveTickerToken;
+        ui.postDelayed(new Runnable() {
+            @Override public void run() {
+                if (token != liveTickerToken) return;
+                if (abaAtual != 1 && !liveFs) return;
+                atualizarLiveUi();
+                if (!liveFs) {
+                    synchronized (liveCelulas) {
+                        for (LiveCelula c : liveCelulas) {
+                            if ((c.player == null
+                                    && c.relayPlayer == null)
+                                    || c.gridCell == null)
+                                continue;
+                            android.graphics.Rect r =
+                                    new android.graphics.Rect();
+                            boolean vis = c.gridCell
+                                    .getGlobalVisibleRect(r)
+                                    && r.height() > dp(40);
+                            if (!vis && !c.pausadoForaTela) {
+                                c.pausadoForaTela = true;
+                                if (c.relayPlayer != null) {
+                                    // Fora da tela nao consome
+                                    // rede/decoder: fecha o relay;
+                                    // voltar reconecta na borda.
+                                    liveLiberarPlayer(c);
+                                } else if (c.player != null) {
+                                    c.player.pause();
+                                }
+                            } else if (vis
+                                    && c.pausadoForaTela) {
+                                c.pausadoForaTela = false;
+                                if (c.relayDisponivel
+                                        && !c.relayFalhou) {
+                                    talvezTocar(c);
+                                } else if (c.player != null) {
+                                    c.player.resume();
+                                    if (c.inicioMs > 0)
+                                        c.player.seekToMs(
+                                                Math.max(0,
+                                                System.currentTimeMillis()
+                                                - c.inicioMs
+                                                - 4000L));
+                                }
+                            }
+                        }
+                    }
+                }
+                ui.postDelayed(this, 500);
+            }
+        }, 500);
+    }
+
+    // ---------- Tela cheia da camera ----------
+    private void entrarLiveFs(int canal) {
+        liveCanal = canal;
+        liveFs = true;
+        liveFsPainel = true;
+        liveAudioLigado = false;
+        liveRotacaoVideo = 0;
+        // Decoders da grade liberados: na tela cheia so a
+        // camera aberta decodifica.
+        synchronized (liveCelulas) {
+            for (LiveCelula c : liveCelulas) {
+                liveLiberarPlayer(c);
+                c.pausadoForaTela = false;
+            }
+        }
+        DiagLog.log("Ao vivo: tela cheia canal " + canal);
+        buildLiveFs();
+        iniciarLiveTicker();
+    }
+
+    private void sairLiveFs() {
+        livePtzStop();
+        liveFs = false;
+        LiveCelula c = liveCelula(liveCanal);
+        if (c != null) liveLiberarPlayer(c);
+        liveFsTexture = null;
+        liveFsSurface = null;
+        if (!isTv()) setRequestedOrientation(
+                ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+        DiagLog.log("Ao vivo: voltar -> grade");
+        buildUi();
+    }
+
+    private void zapearLiveFs(int direcao) {
+        java.util.List<LiveCelula> copia;
+        synchronized (liveCelulas) {
+            copia = new java.util.ArrayList<LiveCelula>(
+                    liveCelulas);
+        }
+        if (copia.size() < 2) return;
+        int idx = 0;
+        for (int i = 0; i < copia.size(); i++)
+            if (copia.get(i).canal == liveCanal) idx = i;
+        int novo = (idx + direcao + copia.size())
+                % copia.size();
+        livePtzStop();
+        LiveCelula atual = liveCelula(liveCanal);
+        if (atual != null) liveLiberarPlayer(atual);
+        liveCanal = copia.get(novo).canal;
+        liveRotacaoVideo = 0;
+        DiagLog.log("Ao vivo: zapeou p/ canal " + liveCanal);
+        buildLiveFs();
+    }
+
+    private android.widget.ImageButton liveCircleIconBtn(
+            int iconRes, int bg, int tint, int sizeDp,
+            String descricao) {
+        android.widget.ImageButton b =
+                new android.widget.ImageButton(this);
+        b.setImageResource(iconRes);
+        b.setColorFilter(tint);
+        b.setBackground(round(bg, 999));
+        b.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        int pad = Math.max(8, sizeDp / 4);
+        b.setPadding(dp(pad), dp(pad), dp(pad), dp(pad));
+        b.setContentDescription(descricao);
+        b.setLayoutParams(new LinearLayout.LayoutParams(
+                dp(sizeDp), dp(sizeDp)));
+        return b;
+    }
+
+    private void liveFsTextureNova() {
+        liveFsTexture = new TextureView(this);
+        liveFsSurface = null;
+        final TextureView texRef = liveFsTexture;
+        liveFsTexture.setSurfaceTextureListener(
+                new TextureView.SurfaceTextureListener() {
+            @Override public void onSurfaceTextureAvailable(
+                    android.graphics.SurfaceTexture st,
+                    int w, int h) {
+                if (liveFsTexture != texRef) return;
+                liveFsSurface = new Surface(st);
+                aplicarRotacaoVideo();
+                if (!liveAtivo) abrirAoVivo();
+                else {
+                    LiveCelula c = liveCelula(liveCanal);
+                    if (c != null) talvezTocar(c);
+                }
+            }
+            @Override public void onSurfaceTextureSizeChanged(
+                    android.graphics.SurfaceTexture st,
+                    int w, int h) { aplicarRotacaoVideo(); }
+            @Override public boolean onSurfaceTextureDestroyed(
+                    android.graphics.SurfaceTexture st) {
+                if (liveFsTexture == texRef)
+                    liveFsSurface = null;
+                return true;
+            }
+            @Override public void onSurfaceTextureUpdated(
+                    android.graphics.SurfaceTexture st) {}
+        });
+        // Zapear: arrastar p/ esquerda/direita troca de
+        // camera (toque simples nao alterna painel, igual
+        // ao gravador).
+        final android.view.GestureDetector gd =
+                new android.view.GestureDetector(this,
+                new android.view.GestureDetector
+                        .SimpleOnGestureListener() {
+            @Override public boolean onFling(MotionEvent e1,
+                    MotionEvent e2, float vx, float vy) {
+                if (e1 == null || e2 == null) return false;
+                float dx = e2.getX() - e1.getX();
+                if (Math.abs(dx) > dp(70)
+                        && Math.abs(vx) > 350
+                        && Math.abs(dx) > Math.abs(
+                                e2.getY() - e1.getY())) {
+                    zapearLiveFs(dx < 0 ? 1 : -1);
+                    return true;
+                }
+                return false;
+            }
+        });
+        liveFsTexture.setOnTouchListener(
+                new View.OnTouchListener() {
+            @Override public boolean onTouch(View v,
+                    MotionEvent e) {
+                gd.onTouchEvent(e);
+                return true;
+            }
+        });
+    }
+
+    private void aplicarRotacaoVideo() {
+        // Fit-center 16:9 + rotacao manual num transform so
+        // (igual LiveView do gravador); setRotation/scale
+        // antigos nao impediam a deformacao em tela 16:10.
+        aplicarAspecto16x9(liveFsTexture, liveRotacaoVideo);
+    }
+
+    private LinearLayout liveFotoGirarRow(final boolean land) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER);
+        int fotoColor = land ? (isDark()
+                ? Color.rgb(64, 110, 168)
+                : Color.rgb(106, 154, 205)) : SOFT_PEACH;
+        int fotoText = land ? Color.WHITE : INK;
+        Button snap = pill("Foto", fotoColor, fotoText);
+        snap.setTextSize(14);
+        pintarBotaoFerramenta(snap, R.drawable.ic_camera_foto,
+                fotoText, fotoColor, fotoText);
+        LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(
+                0, land ? dp(40) : dp(46), 1f);
+        sp.rightMargin = dp(6);
+        snap.setLayoutParams(sp);
+        snap.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                tirarFotoAoVivo();
+            }
+        });
+        row.addView(snap);
+        int girarColor = land ? Color.argb(190, 255, 255, 255)
+                : (isDark() ? Color.rgb(52, 64, 88)
+                        : Color.rgb(232, 236, 242));
+        int girarText = land ? PTZ_INK : INK;
+        Button rotate = pill("Girar", girarColor, girarText);
+        rotate.setTextSize(14);
+        pintarBotaoFerramenta(rotate, R.drawable.ic_rotate,
+                girarText, girarColor, girarText);
+        LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(
+                0, land ? dp(40) : dp(46), 1f);
+        rp.leftMargin = dp(6);
+        rotate.setLayoutParams(rp);
+        // Toque gira a interface inteira (igual gravador);
+        // segurar gira so a imagem do video.
+        rotate.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                boolean landAgora = larguraDp() > alturaDp();
+                if (!isTv()) setRequestedOrientation(landAgora
+                        ? ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                        : ActivityInfo
+                                .SCREEN_ORIENTATION_LANDSCAPE);
+                DiagLog.log("Ao vivo Girar: interface -> "
+                        + (landAgora ? "vertical" : "horizontal"));
+            }
+        });
+        rotate.setOnLongClickListener(
+                new View.OnLongClickListener() {
+            @Override public boolean onLongClick(View v) {
+                liveRotacaoVideo = (liveRotacaoVideo + 90) % 360;
+                aplicarRotacaoVideo();
+                toast("Imagem girada " + liveRotacaoVideo + "°");
+                return true;
+            }
+        });
+        row.addView(rotate);
+        return row;
+    }
+
+    private LinearLayout liveAudioCol(final boolean land) {
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setGravity(Gravity.CENTER_HORIZONTAL);
+        int size = land ? 48 : 54;
+        final int offColor = land
+                ? Color.argb(190, 255, 255, 255)
+                : (isDark() ? Color.rgb(52, 64, 88)
+                        : Color.rgb(232, 236, 242));
+        final int offText = land ? PTZ_INK : INK;
+        final int onColor = isDark() || land
+                ? Color.rgb(64, 110, 168)
+                : Color.rgb(106, 154, 205);
+        final android.widget.ImageButton btn = liveCircleIconBtn(
+                R.drawable.ic_volume_off, offColor, offText,
+                size, "Áudio");
+        final Runnable paint = new Runnable() {
+            @Override public void run() {
+                btn.setImageResource(liveAudioLigado
+                        ? R.drawable.ic_volume_on
+                        : R.drawable.ic_volume_off);
+                btn.setColorFilter(liveAudioLigado
+                        ? Color.WHITE : offText);
+                btn.setBackground(round(liveAudioLigado
+                        ? onColor : offColor, 999));
+                btn.setContentDescription(liveAudioLigado
+                        ? "Áudio ligado. Toque para mutar"
+                        : "Áudio mutado. Toque para ouvir");
+            }
+        };
+        paint.run();
+        btn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                liveAudioLigado = !liveAudioLigado;
+                LiveCelula c = liveCelula(liveCanal);
+                if (c != null && c.player != null)
+                    c.player.setMuted(!liveAudioLigado);
+                if (c != null && c.relayPlayer != null)
+                    c.relayPlayer.setMuted(!liveAudioLigado);
+                paint.run();
+                toast(liveAudioLigado
+                        ? "Áudio ligado" : "Áudio mutado");
+            }
+        });
+        col.addView(btn);
+        TextView label = text("Áudio", 12,
+                land ? PTZ_INK : INK, false);
+        label.setGravity(Gravity.CENTER);
+        col.addView(label);
+        return col;
+    }
+
+    private void tirarFotoAoVivo() {
+        LiveCelula c = liveCelula(liveCanal);
+        Bitmap bmp = liveFsTexture == null ? null
+                : liveFsTexture.getBitmap();
+        if (bmp != null && bmp.getHeight() > 0) {
+            float asp = (float) bmp.getWidth()
+                    / bmp.getHeight();
+            if (Math.abs(asp - 16f / 9f) > 0.02f) {
+                int cw = bmp.getWidth(), ch = bmp.getHeight();
+                if (asp > 16f / 9f) cw = ch * 16 / 9;
+                else ch = cw * 9 / 16;
+                bmp = Bitmap.createBitmap(bmp,
+                        (bmp.getWidth() - cw) / 2,
+                        (bmp.getHeight() - ch) / 2, cw, ch);
+            }
+        }
+        if (bmp == null || c == null || !c.tocando) {
+            toast("Sem imagem ao vivo para fotografar ainda.");
+            return;
+        }
+        somFoto();
+        final PolaroidSave polaroidFoto =
+                mostrarPolaroid(new Runnable() {
+            @Override public void run() {
+                liveFs = false;
+                if (!isTv()) setRequestedOrientation(
+                        ActivityInfo
+                                .SCREEN_ORIENTATION_UNSPECIFIED);
+                abaAtual = 3;
+                buildUi();
+            }
+        });
+        final Bitmap foto = Watermark.applyToPhoto(bmp, this);
+        final int canal = liveCanal;
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    String nome = "foto_canal" + canal + "_"
+                            + new SimpleDateFormat(
+                                    "yyyy-MM-dd_HH-mm-ss",
+                                    Locale.US)
+                                    .format(new Date()) + ".jpg";
+                    File tmp = new File(getCacheDir(), nome);
+                    FileOutputStream os =
+                            new FileOutputStream(tmp);
+                    foto.compress(Bitmap.CompressFormat.JPEG,
+                            92, os);
+                    os.close();
+                    final PublicStorage.GalleryItem item =
+                            PublicStorage.publishToGallery(
+                                    ViewerActivity.this, tmp,
+                                    false);
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            concluirPolaroid(polaroidFoto,
+                                    item != null);
+                            toast(item != null
+                                    ? "Foto salva na Galeria NV-CAT."
+                                    : "Não consegui salvar a foto.");
+                        }
+                    });
+                } catch (final Exception e) {
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            concluirPolaroid(polaroidFoto, false);
+                            toast("Erro na foto: "
+                                    + e.getMessage());
+                        }
+                    });
+                }
+            }
+        }, "viewer-foto-aovivo").start();
+    }
+
+    private void buildLiveFs() {
+        aplicarPaleta();
+        boolean land = larguraDp() > alturaDp();
+        LiveCelula cel = liveCelula(liveCanal);
+        String nome = cel == null
+                ? "Câmera " + liveCanal : cel.nome;
+        // Player da celula estava na superficie anterior.
+        if (cel != null) liveLiberarPlayer(cel);
+        liveFsTextureNova();
+        if (land) buildLiveFsLandscape(nome);
+        else buildLiveFsPortrait(nome);
+        atualizarLiveUi();
+    }
+
+    private void buildLiveFsPortrait(String nome) {
+        aplicarImersivo(false);
+        final FrameLayout root = new FrameLayout(this);
+        int rootColor = isDark() ? BG
+                : Color.rgb(238, 244, 250);
+        root.setBackgroundColor(rootColor);
+        root.setOnApplyWindowInsetsListener(
+                new View.OnApplyWindowInsetsListener() {
+            @Override public android.view.WindowInsets
+                    onApplyWindowInsets(View v,
+                            android.view.WindowInsets in) {
+                v.setPadding(in.getSystemWindowInsetLeft(),
+                        in.getSystemWindowInsetTop(),
+                        in.getSystemWindowInsetRight(),
+                        in.getSystemWindowInsetBottom());
+                return in;
+            }
+        });
+        ScrollView scroll = new ScrollView(this);
+        scroll.setClipToPadding(false);
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setGravity(Gravity.CENTER_HORIZONTAL);
+        int sidePad = Math.max(16,
+                Math.min(24, larguraDp() / 18));
+        content.setPadding(dp(sidePad), dp(16), dp(sidePad),
+                dp(72));
+        scroll.addView(content);
+        root.addView(scroll, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+
+        final LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        android.widget.ImageButton back = liveCircleIconBtn(
+                R.drawable.ic_back, Color.BLACK, Color.WHITE,
+                48, "Voltar");
+        back.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                sairLiveFs();
+            }
+        });
+        top.addView(back, new LinearLayout.LayoutParams(
+                dp(48), dp(48)));
+        TextView title = text(nome, 20, INK, true);
+        title.setGravity(Gravity.CENTER);
+        title.setSingleLine(true);
+        title.setEllipsize(android.text.TextUtils
+                .TruncateAt.END);
+        top.addView(title, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        top.addView(new View(this),
+                new LinearLayout.LayoutParams(dp(48), dp(48)));
+        content.addView(top, matchWrap(0));
+
+        final LinearLayout stampRow = new LinearLayout(this);
+        stampRow.setOrientation(LinearLayout.HORIZONTAL);
+        stampRow.setGravity(Gravity.CENTER);
+        View stampDot = new View(this);
+        stampDot.setBackground(round(
+                Color.rgb(239, 68, 68), 999));
+        LinearLayout.LayoutParams sdp =
+                new LinearLayout.LayoutParams(dp(9), dp(9));
+        sdp.rightMargin = dp(7);
+        stampRow.addView(stampDot, sdp);
+        liveFsStamp = text(liveNow(), 13, MUTED, false);
+        stampRow.addView(liveFsStamp);
+        content.addView(stampRow, matchWrap(2));
+
+        FrameLayout videoCard = new FrameLayout(this);
+        videoCard.setBackground(round(Color.BLACK, 20));
+        videoCard.setClipToOutline(true);
+        int videoWdp = Math.min(larguraDp() - sidePad * 2,
+                460);
+        int maxHdp = Math.round(alturaDp() * 0.34f);
+        if (videoWdp * 9 / 16 > maxHdp)
+            videoWdp = maxHdp * 16 / 9;
+        LinearLayout.LayoutParams vcp =
+                new LinearLayout.LayoutParams(
+                        dp(videoWdp), dp(videoWdp * 9 / 16));
+        vcp.gravity = Gravity.CENTER_HORIZONTAL;
+        vcp.topMargin = dp(12);
+        content.addView(videoCard, vcp);
+        videoCard.addView(liveFsTexture,
+                new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT));
+        liveFsPlaceholder = text("Sincronizando…", 13,
+                Color.rgb(200, 210, 224), false);
+        liveFsPlaceholder.setGravity(Gravity.CENTER);
+        videoCard.addView(liveFsPlaceholder,
+                new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT));
+        LinearLayout livePill = new LinearLayout(this);
+        livePill.setOrientation(LinearLayout.HORIZONTAL);
+        livePill.setGravity(Gravity.CENTER_VERTICAL);
+        livePill.setBackground(round(
+                Color.argb(140, 0, 0, 0), 999));
+        livePill.setPadding(dp(10), dp(4), dp(10), dp(4));
+        View liveDot = new View(this);
+        liveDot.setBackground(round(
+                Color.rgb(239, 68, 68), 999));
+        LinearLayout.LayoutParams ldp =
+                new LinearLayout.LayoutParams(dp(8), dp(8));
+        ldp.rightMargin = dp(6);
+        livePill.addView(liveDot, ldp);
+        livePill.addView(text("Live", 12, Color.WHITE, true));
+        FrameLayout.LayoutParams lp =
+                new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.gravity = Gravity.BOTTOM | Gravity.END;
+        lp.rightMargin = dp(10); lp.bottomMargin = dp(10);
+        videoCard.addView(livePill, lp);
+
+        final TextView fsStatusRef;
+        liveFsStatus = text("conectando…", 13, MUTED, false);
+        fsStatusRef = liveFsStatus;
+        liveFsStatus.setGravity(Gravity.CENTER);
+        liveFsStatus.setSingleLine(true);
+        liveFsStatus.setEllipsize(android.text.TextUtils
+                .TruncateAt.END);
+        liveFsStatus.setBackground(round(isDark()
+                ? Color.rgb(36, 50, 76)
+                : Color.rgb(240, 243, 247), 12));
+        liveFsStatus.setPadding(dp(12), dp(7), dp(12), dp(7));
+        content.addView(liveFsStatus, matchWrap(8));
+
+        final LinearLayout controls = new LinearLayout(this);
+        controls.setOrientation(LinearLayout.VERTICAL);
+        controls.setGravity(Gravity.CENTER_HORIZONTAL);
+        content.addView(controls, matchWrap(14));
+        int padSize = Math.max(124, Math.min(160,
+                Math.min(Math.round(alturaDp() * 0.20f),
+                        larguraDp() - sidePad * 2 - 90)));
+        controls.addView(livePtzPad(padSize));
+        LinearLayout.LayoutParams ap = matchWrap(12);
+        ap.width = ViewGroup.LayoutParams.WRAP_CONTENT;
+        ap.gravity = Gravity.CENTER_HORIZONTAL;
+        controls.addView(liveAudioCol(false), ap);
+        LinearLayout.LayoutParams fgp = matchWrap(12);
+        fgp.height = dp(52);
+        controls.addView(liveFotoGirarRow(false), fgp);
+        TextView hint = text(
+                "Segure para mover · solte para parar",
+                12, MUTED, false);
+        hint.setGravity(Gravity.CENTER);
+        hint.setPadding(dp(8), dp(6), dp(8), dp(6));
+        controls.addView(hint, matchWrap(16));
+        int hideColor = isDark() ? Color.rgb(36, 50, 76)
+                : Color.rgb(226, 235, 245);
+        final Button hidePanel = pill("Ocultar painel",
+                hideColor, INK);
+        hidePanel.setTextSize(13);
+        LinearLayout.LayoutParams hpp = matchWrap(10);
+        hpp.height = dp(46);
+        controls.addView(hidePanel, hpp);
+
+        final Button showPanel = pill("Controles",
+                Color.BLACK, Color.WHITE);
+        showPanel.setTextSize(13);
+        FrameLayout.LayoutParams shp =
+                new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        dp(46));
+        shp.gravity = Gravity.BOTTOM | Gravity.END;
+        shp.rightMargin = dp(16); shp.bottomMargin = dp(28);
+        root.addView(showPanel, shp);
+        final Runnable applyVis = new Runnable() {
+            @Override public void run() {
+                // Ocultar esconde TUDO menos video e o botao
+                // Controles: controles, voltar, nome,
+                // relogio e status (correcao 17/12/2026,
+                // igual ao gravador).
+                controls.setVisibility(liveFsPainel
+                        ? View.VISIBLE : View.GONE);
+                top.setVisibility(liveFsPainel
+                        ? View.VISIBLE : View.GONE);
+                stampRow.setVisibility(liveFsPainel
+                        ? View.VISIBLE : View.GONE);
+                fsStatusRef.setVisibility(liveFsPainel
+                        ? View.VISIBLE : View.GONE);
+                showPanel.setVisibility(liveFsPainel
+                        ? View.GONE : View.VISIBLE);
+            }
+        };
+        hidePanel.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                liveFsPainel = false; applyVis.run();
+            }
+        });
+        showPanel.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                liveFsPainel = true; applyVis.run();
+            }
+        });
+        applyVis.run();
+        setContentView(root);
+    }
+
+    private void buildLiveFsLandscape(String nome) {
+        aplicarImersivo(true);
+        final FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(Color.BLACK);
+        // Caixa 16:9 centrada com letterbox: em tela 16:10
+        // (tablet) preencher a tela inteira deformava a
+        // imagem (print 17/12). Painel/pilula seguem por
+        // cima, igual ao gravador.
+        int videoWdp = Math.min(larguraDp(),
+                alturaDp() * 16 / 9);
+        int videoHdp = videoWdp * 9 / 16;
+        FrameLayout.LayoutParams vtp =
+                new FrameLayout.LayoutParams(
+                        dp(videoWdp), dp(videoHdp));
+        vtp.gravity = Gravity.CENTER;
+        root.addView(liveFsTexture, vtp);
+        liveFsPlaceholder = text("Sincronizando…", 14,
+                Color.rgb(200, 210, 224), false);
+        liveFsPlaceholder.setGravity(Gravity.CENTER);
+        FrameLayout.LayoutParams php =
+                new FrameLayout.LayoutParams(
+                        dp(videoWdp), dp(videoHdp));
+        php.gravity = Gravity.CENTER;
+        root.addView(liveFsPlaceholder, php);
+
+        // Pilula translucida topo esquerdo: voltar + nome +
+        // relogio.
+        final FrameLayout topPill = new FrameLayout(this);
+        topPill.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
+        topPill.setBackground(round(
+                Color.argb(165, 28, 36, 48), 999));
+        android.widget.ImageButton back = liveCircleIconBtn(
+                R.drawable.ic_back, Color.BLACK, Color.WHITE,
+                44, "Voltar");
+        back.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                sairLiveFs();
+            }
+        });
+        FrameLayout.LayoutParams bpp =
+                new FrameLayout.LayoutParams(dp(44), dp(44));
+        bpp.gravity = Gravity.START | Gravity.CENTER_VERTICAL;
+        bpp.leftMargin = dp(8);
+        topPill.addView(back, bpp);
+        LinearLayout names = new LinearLayout(this);
+        names.setOrientation(LinearLayout.VERTICAL);
+        names.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title = text(nome, 16, Color.WHITE, true);
+        title.setSingleLine(true);
+        title.setEllipsize(android.text.TextUtils
+                .TruncateAt.END);
+        names.addView(title);
+        liveFsStamp = text(liveNow(), 12,
+                Color.argb(220, 255, 255, 255), false);
+        liveFsStamp.setSingleLine(true);
+        names.addView(liveFsStamp);
+        FrameLayout.LayoutParams npp =
+                new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT);
+        npp.gravity = Gravity.START | Gravity.CENTER_VERTICAL;
+        npp.leftMargin = dp(64); npp.rightMargin = dp(18);
+        topPill.addView(names, npp);
+        int panelReserve = Math.max(218, Math.min(252,
+                Math.round(larguraDp() * 0.31f)));
+        int pillWdp = Math.max(240, Math.min(340,
+                larguraDp() - panelReserve - 64));
+        final FrameLayout.LayoutParams tpp =
+                new FrameLayout.LayoutParams(dp(pillWdp), dp(60));
+        tpp.gravity = Gravity.TOP | Gravity.START;
+        tpp.leftMargin = dp(16); tpp.topMargin = dp(14);
+        root.addView(topPill, tpp);
+
+        // Selo de estado embaixo a esquerda (print).
+        final TextView fsStatusRef;
+        liveFsStatus = text("conectando…", 13, Color.WHITE,
+                false);
+        fsStatusRef = liveFsStatus;
+        liveFsStatus.setSingleLine(true);
+        liveFsStatus.setEllipsize(android.text.TextUtils
+                .TruncateAt.END);
+        liveFsStatus.setMaxWidth(dp(Math.max(180,
+                larguraDp() - 320)));
+        liveFsStatus.setBackground(round(
+                Color.argb(140, 40, 48, 60), 999));
+        liveFsStatus.setPadding(dp(14), dp(6), dp(14), dp(6));
+        final FrameLayout.LayoutParams stp =
+                new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT);
+        stp.gravity = Gravity.BOTTOM | Gravity.START;
+        stp.leftMargin = dp(16); stp.bottomMargin = dp(14);
+        root.addView(liveFsStatus, stp);
+
+        // Painel de vidro a direita.
+        final LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setGravity(Gravity.CENTER_HORIZONTAL);
+        panel.setPadding(dp(12), dp(12), dp(12), dp(10));
+        panel.setBackground(round(
+                Color.argb(120, 235, 240, 246), 28));
+        int padSize = Math.max(96, Math.min(138,
+                alturaDp() - 176));
+        panel.addView(livePtzPad(padSize));
+        LinearLayout.LayoutParams ap = matchWrap(8);
+        ap.width = ViewGroup.LayoutParams.WRAP_CONTENT;
+        ap.gravity = Gravity.CENTER_HORIZONTAL;
+        panel.addView(liveAudioCol(true), ap);
+        panel.addView(liveFotoGirarRow(true), matchWrap(8));
+        int hideColor = Color.argb(190, 255, 255, 255);
+        final Button hidePanel = pill("Ocultar painel",
+                hideColor, PTZ_INK);
+        hidePanel.setTextSize(12);
+        LinearLayout.LayoutParams hlp = matchWrap(8);
+        hlp.height = dp(38);
+        panel.addView(hidePanel, hlp);
+        int panelWdp = panelReserve;
+        final FrameLayout.LayoutParams pp =
+                new FrameLayout.LayoutParams(dp(panelWdp),
+                        ViewGroup.LayoutParams.WRAP_CONTENT);
+        pp.gravity = Gravity.CENTER_VERTICAL | Gravity.END;
+        pp.rightMargin = dp(12);
+        pp.topMargin = dp(8); pp.bottomMargin = dp(8);
+        root.addView(panel, pp);
+
+        final Button showPanel = pill("Controles",
+                Color.argb(170, 0, 0, 0), Color.WHITE);
+        showPanel.setTextSize(13);
+        final FrameLayout.LayoutParams shp =
+                new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT);
+        shp.gravity = Gravity.BOTTOM | Gravity.END;
+        shp.rightMargin = dp(14); shp.bottomMargin = dp(14);
+        root.addView(showPanel, shp);
+        final Runnable applyVis = new Runnable() {
+            @Override public void run() {
+                // Ocultar esconde TUDO menos video e o botao
+                // Controles: painel, pilula voltar/nome/
+                // relogio e selo de estado (correcao
+                // 17/12/2026, igual ao gravador).
+                panel.setVisibility(liveFsPainel
+                        ? View.VISIBLE : View.GONE);
+                topPill.setVisibility(liveFsPainel
+                        ? View.VISIBLE : View.GONE);
+                fsStatusRef.setVisibility(liveFsPainel
+                        ? View.VISIBLE : View.GONE);
+                showPanel.setVisibility(liveFsPainel
+                        ? View.GONE : View.VISIBLE);
+            }
+        };
+        hidePanel.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                liveFsPainel = false; applyVis.run();
+            }
+        });
+        showPanel.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                liveFsPainel = true; applyVis.run();
+            }
+        });
+        applyVis.run();
+        root.setOnApplyWindowInsetsListener(
+                new View.OnApplyWindowInsetsListener() {
+            @Override public android.view.WindowInsets
+                    onApplyWindowInsets(View v,
+                            android.view.WindowInsets in) {
+                tpp.leftMargin = dp(16)
+                        + in.getSystemWindowInsetLeft();
+                tpp.topMargin = dp(14)
+                        + in.getSystemWindowInsetTop();
+                pp.rightMargin = dp(12)
+                        + in.getSystemWindowInsetRight();
+                pp.topMargin = dp(8)
+                        + in.getSystemWindowInsetTop();
+                pp.bottomMargin = dp(8)
+                        + in.getSystemWindowInsetBottom();
+                shp.rightMargin = dp(14)
+                        + in.getSystemWindowInsetRight();
+                shp.bottomMargin = dp(14)
+                        + in.getSystemWindowInsetBottom();
+                stp.leftMargin = dp(16)
+                        + in.getSystemWindowInsetLeft();
+                stp.bottomMargin = dp(14)
+                        + in.getSystemWindowInsetBottom();
+                topPill.setLayoutParams(tpp);
+                panel.setLayoutParams(pp);
+                showPanel.setLayoutParams(shp);
+                liveFsStatus.setLayoutParams(stp);
+                return in;
+            }
+        });
+        panel.bringToFront();
+        showPanel.bringToFront();
+        topPill.bringToFront();
+        setContentView(root);
+    }
+
+    // Pad PTZ circular azul, igual ao ptzPad do gravador:
+    // setas nas bordas, anel central com ponto.
+    private FrameLayout livePtzPad(int sizeDp) {
+        FrameLayout pad = new FrameLayout(this);
+        int blue = isDark() ? Color.rgb(64, 110, 168)
+                : Color.rgb(106, 154, 205);
+        pad.setBackground(round(blue, 999));
+        pad.setLayoutParams(new LinearLayout.LayoutParams(
+                dp(sizeDp), dp(sizeDp)));
+        int arrow = Math.max(38, sizeDp / 3);
+        addLivePadArrow(pad, R.drawable.ic_arrow_up, 0f, 1f,
+                Gravity.TOP | Gravity.CENTER_HORIZONTAL, arrow);
+        addLivePadArrow(pad, R.drawable.ic_arrow_down, 0f, -1f,
+                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL, arrow);
+        addLivePadArrow(pad, R.drawable.ic_arrow_left, -1f, 0f,
+                Gravity.START | Gravity.CENTER_VERTICAL, arrow);
+        addLivePadArrow(pad, R.drawable.ic_arrow_right, 1f, 0f,
+                Gravity.END | Gravity.CENTER_VERTICAL, arrow);
+        View ring = new View(this);
+        android.graphics.drawable.GradientDrawable ringBg =
+                new android.graphics.drawable.GradientDrawable();
+        ringBg.setShape(android.graphics.drawable
+                .GradientDrawable.OVAL);
+        ringBg.setColor(Color.TRANSPARENT);
+        ringBg.setStroke(dp(3), Color.argb(220, 255, 255, 255));
+        ring.setBackground(ringBg);
+        int ringSize = sizeDp * 3 / 10;
+        FrameLayout.LayoutParams rp = new FrameLayout.LayoutParams(
+                dp(ringSize), dp(ringSize));
+        rp.gravity = Gravity.CENTER;
+        pad.addView(ring, rp);
+        View dot = new View(this);
+        dot.setBackground(round(Color.WHITE, 999));
+        FrameLayout.LayoutParams dp2 = new FrameLayout.LayoutParams(
+                dp(12), dp(12));
+        dp2.gravity = Gravity.CENTER;
+        pad.addView(dot, dp2);
+        return pad;
+    }
+
+    private void addLivePadArrow(FrameLayout pad, int iconRes,
+                                 final float pan, final float tilt,
+                                 int gravity, int sizeDp) {
+        final android.widget.ImageButton b =
+                new android.widget.ImageButton(this);
+        b.setImageResource(iconRes);
+        b.setColorFilter(Color.WHITE);
+        b.setBackgroundColor(Color.TRANSPARENT);
+        b.setScaleType(android.widget.ImageView
+                .ScaleType.FIT_CENTER);
+        b.setPadding(dp(8), dp(8), dp(8), dp(8));
+        b.setContentDescription("Mover câmera");
+        b.setOnTouchListener(new View.OnTouchListener() {
+            @Override public boolean onTouch(View v,
+                                             MotionEvent e) {
+                int action = e.getActionMasked();
+                if (action == MotionEvent.ACTION_DOWN) {
+                    // Indicador de pressionado igual ao gravador
+                    // (pressedStyle): circulo vermelho solido
+                    // atras da seta branca + leve encolhida,
+                    // enquanto segura (print 17/12/2026).
+                    b.setBackground(round(
+                            Color.rgb(239, 68, 68), 999));
+                    b.setScaleX(0.96f);
+                    b.setScaleY(0.96f);
+                    b.performHapticFeedback(android.view
+                            .HapticFeedbackConstants
+                            .VIRTUAL_KEY);
+                    livePtzStart(pan, tilt);
+                    return true;
+                }
+                if (action == MotionEvent.ACTION_UP
+                        || action == MotionEvent.ACTION_CANCEL) {
+                    b.setBackgroundColor(Color.TRANSPARENT);
+                    b.setScaleX(1f);
+                    b.setScaleY(1f);
+                    livePtzStop();
+                    return true;
+                }
+                return true;
+            }
+        });
+        FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(
+                dp(sizeDp), dp(sizeDp));
+        p.gravity = gravity;
+        p.leftMargin = dp(6); p.rightMargin = dp(6);
+        p.topMargin = dp(6); p.bottomMargin = dp(6);
+        pad.addView(b, p);
+    }
+
+    // PTZ pelo gravador: start ao apertar, renovacao a cada
+    // 2s enquanto segura (vigia do gravador para se sumir),
+    // stop ao soltar. Senha de camera nunca vem pro Viewer.
+    private void livePtzStart(final float pan, final float tilt) {
+        if (liveBase.isEmpty() || !liveAtivo) {
+            liveUi(null, "PTZ: conecte o ao vivo primeiro.");
+            return;
+        }
+        livePtzHeld = true;
+        final int gen = ++livePtzGen;
+        final long seq = ++livePtzSeq;
+        if (liveFsStatus != null)
+            liveFsStatus.setText("Girando na velocidade máxima…");
+        DiagLog.log("Ao vivo: PTZ start pan=" + pan
+                + " tilt=" + tilt + " seq=" + seq);
+        new Thread(new Runnable() {
+            @Override public void run() {
+                while (livePtzHeld && liveAtivo
+                        && gen == livePtzGen) {
+                    try {
+                        livePtzPost(liveBase, pan, tilt,
+                                "start", seq);
+                    } catch (Exception e) {
+                        if (gen != livePtzGen) return;
+                        DiagLog.log("Ao vivo: PTZ falhou: "
+                                + e.getMessage());
+                        liveUi(null, "PTZ nao respondeu ("
+                                + e.getMessage() + ").");
+                        return;
+                    }
+                    try { Thread.sleep(2000); }
+                    catch (InterruptedException e) { return; }
+                }
+            }
+        }, "viewer-aovivo-ptz").start();
+    }
+
+    private void livePtzStop() {
+        if (!livePtzHeld) return;
+        livePtzHeld = false;
+        livePtzGen++;
+        final long seq = ++livePtzSeq;
+        final String base = liveBase;
+        if (base.isEmpty()) return;
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    livePtzPost(base, 0, 0, "stop", seq);
+                } catch (Exception ignored) {}
+            }
+        }, "viewer-aovivo-ptz-stop").start();
+    }
+
+    private void livePtzPost(float pan, float tilt, String acao)
+            throws Exception {
+        livePtzPost(liveBase, pan, tilt, acao, ++livePtzSeq);
+    }
+
+    private void livePtzPost(String base, float pan, float tilt,
+            String acao) throws Exception {
+        livePtzPost(base, pan, tilt, acao, ++livePtzSeq);
+    }
+
+    private void livePtzPost(String base, float pan, float tilt,
+            String acao, long seq) throws Exception {
+        java.net.HttpURLConnection c = (java.net
+                .HttpURLConnection) new java.net.URL(
+                        base + "/live/ptz").openConnection();
+        c.setConnectTimeout(4000);
+        c.setReadTimeout(6000);
+        c.setRequestMethod("POST");
+        c.setDoOutput(true);
+        c.setRequestProperty("Content-Type", "application/json");
+        String body = "{\"viewerId\":\"" + liveViewerId()
+                + "\",\"canal\":" + liveCanal
+                + ",\"pan\":" + pan + ",\"tilt\":" + tilt
+                + ",\"zoom\":0,\"acao\":\"" + acao
+                + "\",\"seq\":" + seq + "}";
+        java.io.OutputStream os = c.getOutputStream();
+        os.write(body.getBytes("UTF-8"));
+        os.close();
+        int code = c.getResponseCode();
+        java.io.InputStream in = code >= 400
+                ? c.getErrorStream() : c.getInputStream();
+        if (in != null) lerTudo(in);
+        if (code < 200 || code >= 300)
+            throw new Exception("HTTP " + code);
+    }
+
+
+    // ---------- Tutorial Ao vivo de fora (17/12) ----------
+    // Passo a passo no design do app. Cada passo tem um
+    // painel de ilustracao nativa (icone + legenda); quando
+    // os prints oficiais do site chegarem, troca-se o icone
+    // do painel pela imagem (tutorialPainel) sem mexer no
+    // resto da tela.
+    private LinearLayout buildTutorialAoVivo() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackground(round(CARD, 26));
+        box.setPadding(dp(18), dp(16), dp(18), dp(16));
+        LinearLayout head = row();
+        ImageView logo = new ImageView(this);
+        logo.setImageResource(isDark()
+                ? R.drawable.splash_white
+                : R.drawable.splash_black);
+        logo.setAdjustViewBounds(true);
+        logo.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        head.addView(logo, new LinearLayout.LayoutParams(
+                dp(30), dp(46)));
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        texts.setPadding(dp(12), 0, 0, 0);
+        texts.addView(text("Ao vivo de fora de casa",
+                18, INK, true));
+        TextView sub = text("Veja as câmeras de qualquer "
+                + "lugar, sem abrir portas no roteador.",
+                13, MUTED, false);
+        sub.setLineSpacing(0, 1.25f);
+        texts.addView(sub);
+        head.addView(texts, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        box.addView(head, matchWrap(0));
+        box.addView(tutorialPasso(1, R.drawable.ic_wifi,
+                "No aparelho gravador",
+                "Em Ajustes, ligue \"Ao vivo de fora\" e "
+                + "autorize a rede privada (só na primeira "
+                + "vez). Deixe a gravação ligada.",
+                "Gravador: Ajustes → Ao vivo de fora"),
+                matchWrap(14));
+        box.addView(tutorialPasso(2, R.drawable.ic_nav_live,
+                "Neste aparelho",
+                "Abra a aba Ao vivo. Na mesma Wi-Fi do "
+                + "gravador, conecta direto. Fora de casa, "
+                + "ligamos a rede privada automaticamente.",
+                "Viewer: aba Ao vivo"),
+                matchWrap(12));
+        box.addView(tutorialPasso(3, R.drawable.ic_person_add,
+                "Autorize (só na primeira vez)",
+                "Se pedir, toque em Autorizar agora e entre "
+                + "com a mesma conta do gravador — ou a conta "
+                + "que recebeu o convite da família. A página "
+                + "oficial abre aqui dentro do app e o NV-CAT "
+                + "não vê a sua senha.",
+                "Autorização oficial dentro do app"),
+                matchWrap(12));
+        box.addView(tutorialPasso(4, R.drawable.ic_play_circle,
+                "Pronto",
+                "A grade aparece sozinha. Ao sair da aba, a "
+                + "transmissão desliga aqui e o gravador volta "
+                + "a dormir sem espectadores.",
+                "Grade ao vivo"),
+                matchWrap(12));
+        TextView nota = text("Segurança: só quem você "
+                + "convidar enxerga o gravador. Nunca "
+                + "compartilhe a sua conta com estranhos.",
+                12, MUTED, false);
+        nota.setLineSpacing(0, 1.25f);
+        box.addView(nota, matchWrap(12));
+        Button entendi = pill("Entendi, abrir o Ao vivo",
+                BLUE, Color.WHITE);
+        entendi.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                getSharedPreferences("nvcat_viewer",
+                        MODE_PRIVATE).edit().putBoolean(
+                        "tutorial_aovivo_visto", true).apply();
+                if (liveTutorialBox != null)
+                    liveTutorialBox.setVisibility(View.GONE);
+                DiagLog.log("Ao vivo: tutorial concluido, "
+                        + "abrindo.");
+                abrirAoVivo();
+            }
+        });
+        LinearLayout.LayoutParams ep =
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        dp(46));
+        ep.topMargin = dp(14);
+        ep.gravity = Gravity.CENTER_HORIZONTAL;
+        box.addView(entendi, ep);
+        return box;
+    }
+
+    private View tutorialPasso(int numero, int icone,
+            String titulo, String texto, String legenda) {
+        LinearLayout passo = new LinearLayout(this);
+        passo.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout linha = row();
+        TextView num = text(String.valueOf(numero), 14,
+                Color.WHITE, true);
+        num.setGravity(Gravity.CENTER);
+        num.setBackground(round(BLUE, 999));
+        linha.addView(num, new LinearLayout.LayoutParams(
+                dp(28), dp(28)));
+        TextView tit = text(titulo, 15, INK, true);
+        tit.setPadding(dp(10), 0, 0, 0);
+        linha.addView(tit, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        passo.addView(linha, matchWrap(0));
+        TextView txt = text(texto, 13, MUTED, false);
+        txt.setLineSpacing(0, 1.25f);
+        txt.setPadding(dp(38), dp(4), 0, 0);
+        passo.addView(txt, matchWrap(0));
+        passo.addView(tutorialPainel(icone, legenda),
+                matchWrap(8));
+        return passo;
+    }
+
+    // Painel visual do passo: ilustracao nativa por
+    // enquanto; com os prints oficiais, a imagem entra
+    // aqui (mesmo cartao arredondado, 16:9).
+    private View tutorialPainel(int icone, String legenda) {
+        LinearLayout painel = new LinearLayout(this);
+        painel.setOrientation(LinearLayout.VERTICAL);
+        painel.setGravity(Gravity.CENTER);
+        painel.setBackground(round(
+                isDark() ? Color.rgb(24, 35, 58)
+                        : Color.rgb(226, 238, 250), 18));
+        painel.setPadding(dp(16), dp(18), dp(16), dp(14));
+        ImageView img = new ImageView(this);
+        img.setImageResource(icone);
+        img.setColorFilter(BLUE);
+        painel.addView(img, new LinearLayout.LayoutParams(
+                dp(44), dp(44)));
+        TextView leg = text(legenda, 12, MUTED, true);
+        leg.setGravity(Gravity.CENTER);
+        painel.addView(leg, matchWrap(8));
+        LinearLayout.LayoutParams lp = matchWrap(8);
+        lp.leftMargin = dp(38);
+        painel.setLayoutParams(lp);
+        return painel;
+    }
+
+    private void mostrarTutorialAoVivo(boolean manual) {
+        if (liveTutorialBox == null) return;
+        liveTutorialBox.setVisibility(View.VISIBLE);
+        if (!manual && liveSyncBox != null)
+            liveSyncBox.setVisibility(View.GONE);
+        DiagLog.log("Ao vivo: tutorial exibido"
+                + (manual ? " (manual)" : " (primeira vez)"));
+    }
+
+    // ---------- Autorizacao dentro do app (17/12) ----------
+    // Custom Tab com a barra nas cores do NV-CAT; a pagina
+    // oficial (Tailscale/Google) nao e modificada. Sem
+    // navegador com Custom Tabs, abre o navegador comum.
+    private void abrirAutorizacaoRedePrivada() {
+        String url = liveAuthUrl;
+        if (url == null || url.isEmpty()) return;
+        liveAguardandoAuth = true;
+        DiagLog.log("Ao vivo: abrindo autorizacao da rede "
+                + "privada dentro do app (Custom Tab).");
+        try {
+            Intent i = new Intent(Intent.ACTION_VIEW,
+                    Uri.parse(url));
+            String pacote = pacoteCustomTabs();
+            if (pacote != null) {
+                i.setPackage(pacote);
+                Bundle sessao = new Bundle();
+                sessao.putBinder("android.support.customtabs"
+                        + ".extra.SESSION", null);
+                i.putExtras(sessao);
+                i.putExtra("android.support.customtabs.extra"
+                        + ".TOOLBAR_COLOR", BLUE);
+                i.putExtra("android.support.customtabs.extra"
+                        + ".SECONDARY_TOOLBAR_COLOR", BLUE);
+                i.putExtra("android.support.customtabs.extra"
+                        + ".NAVIGATION_BAR_COLOR", BLUE);
+                i.putExtra("android.support.customtabs.extra"
+                        + ".SHOW_TITLE", 1);
+                i.putExtra("android.support.customtabs.extra"
+                        + ".ENABLE_URLBAR_HIDING", true);
+                i.putExtra("android.support.customtabs.extra"
+                        + ".COLOR_SCHEME", isDark() ? 2 : 1);
+            }
+            startActivity(i);
+        } catch (Exception e) {
+            liveAguardandoAuth = false;
+            DiagLog.log("Ao vivo: Custom Tab falhou: " + e);
+            toast("Não consegui abrir a autorização.");
+        }
+    }
+
+    private String pacoteCustomTabs() {
+        try {
+            Intent svc = new Intent(
+                    "android.support.customtabs.action"
+                    + ".CustomTabsService");
+            java.util.List<ResolveInfo> lista =
+                    getPackageManager().queryIntentServices(
+                            svc, 0);
+            if (lista != null && !lista.isEmpty())
+                return lista.get(0).serviceInfo.packageName;
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    // Autorizacao concluida com a Custom Tab na frente:
+    // tenta trazer o Viewer de volta sozinho; se o
+    // Android segurar, a notificacao leva de volta com
+    // um toque. O fluxo do Ao vivo continua na thread.
+    private void liveVoltarDaAutorizacao() {
+        DiagLog.log("Ao vivo: autorizacao concluida, "
+                + "voltando ao app.");
+        try {
+            String canal = "nvcat-viewer-aovivo";
+            android.app.NotificationManager nm =
+                    (android.app.NotificationManager)
+                    getSystemService(NOTIFICATION_SERVICE);
+            if (nm != null && Build.VERSION.SDK_INT >= 26
+                    && nm.getNotificationChannel(canal) == null) {
+                android.app.NotificationChannel ch =
+                        new android.app.NotificationChannel(
+                                canal, "Ao vivo de fora",
+                                android.app.NotificationManager
+                                        .IMPORTANCE_HIGH);
+                nm.createNotificationChannel(ch);
+            }
+            Intent abrir = new Intent(this,
+                    ViewerActivity.class);
+            abrir.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                    | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                    | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            int flags = android.app.PendingIntent
+                    .FLAG_UPDATE_CURRENT
+                    | (Build.VERSION.SDK_INT >= 23
+                            ? android.app.PendingIntent
+                                    .FLAG_IMMUTABLE : 0);
+            android.app.PendingIntent pi = android.app
+                    .PendingIntent.getActivity(this, 18767,
+                            abrir, flags);
+            android.app.Notification.Builder b =
+                    Build.VERSION.SDK_INT >= 26
+                            ? new android.app.Notification
+                                    .Builder(this, canal)
+                            : new android.app.Notification
+                                    .Builder(this);
+            android.app.Notification n = b
+                    .setSmallIcon(android.R.drawable
+                            .stat_sys_upload_done)
+                    .setContentTitle("NV-CAT Viewer")
+                    .setContentText("Autorização concluída "
+                            + "— voltando ao Ao vivo")
+                    .setContentIntent(pi)
+                    .setAutoCancel(true)
+                    .build();
+            if (nm != null) nm.notify(18767, n);
+            startActivity(abrir);
+        } catch (Exception e) {
+            DiagLog.log("Ao vivo: volta automatica falhou: "
+                    + e.getClass().getSimpleName());
+        }
+    }
+
+    private void liveLimparEscolha() {
+        liveEscolhaIp = "";
+        java.util.concurrent.CountDownLatch l = liveEscolhaLatch;
+        if (l != null) l.countDown();
+        ui.post(new Runnable() {
+            @Override public void run() {
+                if (liveChoiceBox != null) {
+                    liveChoiceBox.removeAllViews();
+                    liveChoiceBox.setVisibility(View.GONE);
+                }
+            }
+        });
+    }
+
+    private static class LiveParGravador {
+        String host = "";
+        String ip = "";
+        boolean online = false;
+    }
+
+    // Pares da rede privada vindos do status do motor
+    // (processo :vpn empurra a cada 2s). O gravador se
+    // anuncia como nvcat-gravador (sufixo -N se houver
+    // duplicado na conta). Nao depende do Drive.
+    private java.util.List<LiveParGravador> liveParesGravador() {
+        java.util.List<LiveParGravador> out =
+                new java.util.ArrayList<LiveParGravador>();
+        String st = VpnEngine.status();
+        if (st == null) return out;
+        java.util.regex.Pattern linha = java.util.regex.Pattern
+                .compile("^- (\\S+) \\[([^\\]]*)\\] \\(("
+                        + "online|offline)\\)$");
+        java.util.regex.Pattern hostOk = java.util.regex.Pattern
+                .compile("(?i)^nvcat-gravador(-\\d+)?$");
+        java.util.regex.Pattern ipv4 = java.util.regex.Pattern
+                .compile("\\b(\\d{1,3}(?:\\.\\d{1,3}){3})\\b");
+        for (String l : st.split("\n")) {
+            java.util.regex.Matcher m = linha.matcher(l.trim());
+            if (!m.matches() || !hostOk.matcher(m.group(1)).matches())
+                continue;
+            java.util.regex.Matcher ip = ipv4.matcher(m.group(2));
+            if (!ip.find()) continue;
+            LiveParGravador par = new LiveParGravador();
+            par.host = m.group(1);
+            par.ip = ip.group(1);
+            par.online = "online".equals(m.group(3));
+            boolean dup = false;
+            for (LiveParGravador q : out)
+                if (q.ip.equals(par.ip)) dup = true;
+            if (!dup) out.add(par);
+        }
+        java.util.Collections.sort(out,
+                new java.util.Comparator<LiveParGravador>() {
+            @Override public int compare(LiveParGravador a,
+                    LiveParGravador b) {
+                if (a.online != b.online) return a.online ? -1 : 1;
+                return a.host.compareToIgnoreCase(b.host);
+            }
+        });
+        return out;
+    }
+
+    // Mais de um gravador online e nenhuma dica resolve:
+    // botoes simples na caixa de sincronizacao (mesmo
+    // design), fluxo espera a escolha ou a aba fechar.
+    private String liveEscolherGravador(final int gen,
+            final java.util.List<LiveParGravador> candidatos) {
+        liveEscolhaIp = "";
+        final java.util.concurrent.CountDownLatch latch =
+                new java.util.concurrent.CountDownLatch(1);
+        liveEscolhaLatch = latch;
+        ui.post(new Runnable() {
+            @Override public void run() {
+                if (gen != liveGen || liveChoiceBox == null) return;
+                liveChoiceBox.removeAllViews();
+                for (final LiveParGravador par : candidatos) {
+                    Button b = pill(par.host + " · " + par.ip
+                            + (par.online ? " · online"
+                                    : " · offline"),
+                            BLUE, Color.WHITE);
+                    b.setOnClickListener(new View.OnClickListener() {
+                        @Override public void onClick(View v) {
+                            liveEscolhaIp = par.ip;
+                            DiagLog.log("Ao vivo: gravador "
+                                    + "escolhido " + par.host
+                                    + " " + par.ip);
+                            latch.countDown();
+                        }
+                    });
+                    LinearLayout.LayoutParams lp =
+                            new LinearLayout.LayoutParams(
+                                    ViewGroup.LayoutParams
+                                            .WRAP_CONTENT,
+                                    dp(42));
+                    lp.topMargin = dp(8);
+                    lp.gravity = Gravity.CENTER_HORIZONTAL;
+                    liveChoiceBox.addView(b, lp);
+                }
+                liveChoiceBox.setVisibility(View.VISIBLE);
+                if (liveSyncBox != null && !liveFs)
+                    liveSyncBox.setVisibility(View.VISIBLE);
+            }
+        });
+        liveUi(null, "• Rede privada ligada ✓\n"
+                + "• Achei mais de um gravador online. "
+                + "Toque no seu:");
+        long fim = System.currentTimeMillis() + 600000L;
+        while (gen == liveGen && liveAtivo
+                && liveEscolhaIp.isEmpty()
+                && System.currentTimeMillis() < fim) {
+            try { latch.await(2, java.util.concurrent
+                    .TimeUnit.SECONDS); }
+            catch (InterruptedException e) { break; }
+        }
+        ui.post(new Runnable() {
+            @Override public void run() {
+                if (liveChoiceBox != null) {
+                    liveChoiceBox.removeAllViews();
+                    liveChoiceBox.setVisibility(View.GONE);
+                }
+            }
+        });
+        return liveEscolhaIp;
+    }
+
+    private void liveMostrarAuth(final String url) {
+        liveAuthUrl = url == null ? "" : url;
+        ui.post(new Runnable() {
+            @Override public void run() {
+                if (liveAuthBox != null)
+                    liveAuthBox.setVisibility(
+                            liveAuthUrl.isEmpty()
+                                    ? View.GONE : View.VISIBLE);
+                if (liveSyncBox != null && !liveFs
+                        && !liveAuthUrl.isEmpty())
+                    liveSyncBox.setVisibility(View.VISIBLE);
+            }
+        });
+    }
+
+    private void liveUi(final String status, final String steps) {
+        ui.post(new Runnable() {
+            @Override public void run() {
+                if (liveStatus != null && status != null)
+                    liveStatus.setText(status);
+                if (liveSteps != null && steps != null)
+                    liveSteps.setText(steps);
+                if (liveSyncBox != null && steps != null
+                        && !liveFs)
+                    liveSyncBox.setVisibility(View.VISIBLE);
+            }
+        });
+    }
+
+    private void abrirAoVivo() {
+        // Primeira abertura da aba: tutorial antes de
+        // conectar (ordem 17/12). O botao do tutorial
+        // marca como visto e abre o Ao vivo de verdade.
+        if (!liveAtivo && !getSharedPreferences(
+                "nvcat_viewer", MODE_PRIVATE).getBoolean(
+                "tutorial_aovivo_visto", false)) {
+            mostrarTutorialAoVivo(false);
+            return;
+        }
+        // Sessao ja viva (girar a tela, voltar da tela
+        // cheia): so reanexa a grade, sem reacordar.
+        if (liveAtivo && !liveBase.isEmpty()) {
+            synchronized (liveCelulas) {
+                if (!liveCelulas.isEmpty()) {
+                    if (!liveFs) pintarGrade();
+                    return;
+                }
+            }
+        }
+        abrirAoVivoForcado();
+    }
+
+    private void abrirAoVivoForcado() {
+        livePtzStop();
+        synchronized (liveCelulas) {
+            for (LiveCelula c : liveCelulas) {
+                liveLiberarPlayer(c);
+            }
+            liveCelulas.clear();
+        }
+        final int gen = ++liveGen;
+        liveAtivo = true;
+        liveFalhou = false;
+        liveViaVpn = false;
+        liveBase = "";
+        liveMostrarAuth("");
+        liveLimparEscolha();
+        // Proxy de uma tentativa anterior nao fica aberto;
+        // o motor em si fica (autorizacao/conexao reaproveita
+        // no Reconectar; desliga ao sair da aba ou ao achar
+        // o gravador na rede local).
+        if (VpnEngine.isStarted()) VpnEngine.closeProxies();
+        liveUi("Sincronizando com NV-CAT NVR...",
+                "• Procurando gravador na rede local...");
+        if (!liveFs) pintarGrade();
+        new Thread(new Runnable() {
+            @Override public void run() { liveFluxo(gen); }
+        }, "viewer-aovivo").start();
+    }
+
+    private void fecharAoVivo() {
+        final boolean ptzSegurado = livePtzHeld;
+        livePtzHeld = false;
+        if (!liveAtivo && !VpnEngine.isStarted()) return;
+        liveGen++;
+        liveAtivo = false;
+        liveAguardandoAuth = false;
+        liveMostrarAuth("");
+        liveLimparEscolha();
+        synchronized (liveCelulas) {
+            for (LiveCelula c : liveCelulas) {
+                liveLiberarPlayer(c);
+                c.baixando = false;
+            }
+        }
+        final String base = liveBase;
+        liveBase = "";
+        liveViaVpn = false;
+        // Bye primeiro (pela rede privada ele precisa do
+        // proxy vivo); so depois fecha proxies e desliga
+        // o motor.
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    if (ptzSegurado && !base.isEmpty()) {
+                        try { livePtzPost(base, 0, 0, "stop"); }
+                        catch (Exception ignored) {}
+                    }
+                    if (!base.isEmpty())
+                        livePost(base + "/live/bye");
+                } catch (Exception ignored) {
+                } finally {
+                    if (VpnEngine.isStarted()) {
+                        VpnEngine.closeProxies();
+                        VpnEngine.stop();
+                    }
+                }
+            }
+        }, "viewer-aovivo-bye").start();
+        DiagLog.log("Ao vivo: aba fechada, bye enviado.");
+    }
+
+    private String livePost(String url) throws Exception {
+        java.net.HttpURLConnection c = (java.net.HttpURLConnection)
+                new java.net.URL(url).openConnection();
+        c.setConnectTimeout(6000);
+        c.setReadTimeout(8000);
+        c.setRequestMethod("POST");
+        c.setDoOutput(true);
+        c.setRequestProperty("Content-Type", "application/json");
+        java.io.OutputStream os = c.getOutputStream();
+        os.write(("{\"viewerId\":\"" + liveViewerId() + "\"}")
+                .getBytes("UTF-8"));
+        os.close();
+        int code = c.getResponseCode();
+        java.io.InputStream in = code >= 400
+                ? c.getErrorStream() : c.getInputStream();
+        String body = in == null ? "" : lerTudo(in);
+        if (code < 200 || code >= 300)
+            throw new Exception("HTTP " + code);
+        return body;
+    }
+
+    private String lerTudo(java.io.InputStream in) throws Exception {
+        java.io.ByteArrayOutputStream bos =
+                new java.io.ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int n;
+        while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+        in.close();
+        return new String(bos.toByteArray(), "UTF-8");
+    }
+
+    // Le canais/nomes/estados do status do gravador e
+    // atualiza as celulas (cria as novas). Retorna true se
+    // a grade precisa ser remontada.
+    private boolean liveAplicarStatus(String statusJson,
+                                      final int gen) {
+        boolean remontar = false;
+        try {
+            org.json.JSONObject st =
+                    new org.json.JSONObject(statusJson);
+            org.json.JSONArray canais =
+                    st.optJSONArray("canais");
+            if (canais == null) return false;
+            boolean relayQuadros =
+                    st.optBoolean("relayQuadros", false);
+            for (int i = 0; i < canais.length(); i++) {
+                org.json.JSONObject c = canais.getJSONObject(i);
+                int canal = c.optInt("canal", i + 1);
+                LiveCelula cel = liveCelula(canal);
+                if (cel == null) {
+                    cel = new LiveCelula();
+                    cel.canal = canal;
+                    synchronized (liveCelulas) {
+                        liveCelulas.add(cel);
+                        java.util.Collections.sort(liveCelulas,
+                                new java.util.Comparator
+                                        <LiveCelula>() {
+                            @Override public int compare(
+                                    LiveCelula a, LiveCelula b) {
+                                return a.canal - b.canal;
+                            }
+                        });
+                    }
+                    remontar = true;
+                }
+                cel.nome = c.optString("nome",
+                        "Câmera " + canal);
+                String estado = c.optString("estado", "");
+                if (estado.isEmpty())
+                    estado = c.optBoolean("gravando", false)
+                            ? "gravando" : "nao_gravando";
+                cel.estado = estado;
+                cel.detalhe = c.optString("detalhe", "");
+                cel.relayDisponivel = relayQuadros;
+                if (!cel.baixando && gen == liveGen
+                        && liveAtivo) {
+                    cel.baixando = true;
+                    final LiveCelula fcel = cel;
+                    new Thread(new Runnable() {
+                        @Override public void run() {
+                            if (fcel.relayDisponivel
+                                    && !fcel.relayFalhou)
+                                liveRelayCelula(gen, fcel);
+                            else
+                                liveBaixarCelula(gen, fcel);
+                        }
+                    }, "viewer-aovivo-canal" + canal).start();
+                }
+            }
+        } catch (Exception e) {
+            DiagLog.log("Ao vivo: status ilegivel: "
+                    + e.getClass().getSimpleName());
+        }
+        return remontar;
+    }
+
+    private void liveFluxo(final int gen) {
+        try {
+            // 1) Onde esta o gravador? presence.json no Drive.
+            ViewerDrive.Presenca p = null;
+            try { p = ViewerDrive.lerPresenca(this); }
+            catch (Exception e) {
+                DiagLog.log("Ao vivo: ler presenca falhou: "
+                        + e.getClass().getSimpleName());
+            }
+            String ip = p == null ? "" : p.liveIp;
+            int porta = p == null || p.livePort <= 0
+                    ? 8766 : p.livePort;
+            // presence.json e so um atalho: se ele faltar ou o
+            // endereco nao responder (campo 17/12/2026: Drive
+            // do gravador em 403, presence nunca subiu), o
+            // Viewer procura o gravador na propria rede --
+            // varredura da sub-rede /24 na porta 8766 com
+            // handshake /live/status identificando NV-CAT.
+            // O teste local NAO depende do Drive.
+            String origem = "rede local";
+            if (ip == null || ip.isEmpty()
+                    || !liveHandshake(ip, porta)) {
+                liveUi(null, "• Procurando gravador na rede "
+                        + "local...");
+                String achado = liveDescobrirNaRede(gen, porta);
+                if (gen != liveGen) return;
+                if (achado != null && !achado.isEmpty()) {
+                    ip = achado;
+                } else {
+                    // 2) Fora de casa: rede privada embutida.
+                    //    O gravador mantem o motor em espera
+                    //    v0.67: descobre o gravador na
+                    //    lista de pares; presence e so dica.
+                    String baseVpn = liveConectarViaVpn(gen, p);
+                    if (gen != liveGen) return;
+                    if (baseVpn == null) return; // falha ja dita
+                    liveBase = baseVpn;
+                    liveViaVpn = true;
+                    origem = "rede privada";
+                }
+            }
+            if (!liveViaVpn) {
+                // Achou na rede local: motor nao liga (e se
+                // uma tentativa anterior deixou ligado,
+                // desliga agora).
+                if (VpnEngine.isStarted()) {
+                    VpnEngine.closeProxies();
+                    VpnEngine.stop();
+                }
+                liveBase = "http://" + ip + ":" + porta;
+            }
+            DiagLog.log("Ao vivo: gravador via " + origem
+                    + " base=" + liveBase);
+            liveUi(null, "• Pedindo ao gravador...\n"
+                    + "• Aguardando o gravador acordar...");
+            String status = livePost(liveBase + "/live/wake");
+            if (gen != liveGen) return;
+            boolean remontar = liveAplicarStatus(status, gen);
+            final boolean fRemontar = remontar;
+            ui.post(new Runnable() {
+                @Override public void run() {
+                    if (gen != liveGen) return;
+                    if (!liveFs) pintarGrade();
+                    else if (fRemontar) atualizarLiveUi();
+                }
+            });
+            boolean algumGravando = false;
+            synchronized (liveCelulas) {
+                for (LiveCelula c : liveCelulas)
+                    if ("gravando".equals(c.estado))
+                        algumGravando = true;
+            }
+            if (liveCelulas.isEmpty()) {
+                liveFalha(gen, "O gravador acordou, mas não "
+                        + "tem nenhuma câmera configurada.");
+                return;
+            }
+            if (!algumGravando) {
+                liveUi("Nenhuma câmera gravando agora",
+                        "O gravador acordou, mas nenhum canal "
+                        + "está gravando. Ligue a gravação no "
+                        + "gravador; a grade atualiza sozinha.");
+            } else {
+                liveUi(null, "• Pedindo ao gravador... ✓\n"
+                        + "• Gravador acordou a transmissão ✓\n"
+                        + "• Conectando nas câmeras...");
+            }
+            // 3) Heartbeat mantem a transmissao e traz o
+            //    estado fresco dos canais; cada celula baixa
+            //    e toca o seu segmento em crescimento.
+            liveHeartbeatLoop(gen);
+        } catch (Exception e) {
+            DiagLog.log("Ao vivo: fluxo falhou: "
+                    + e.getClass().getSimpleName() + " "
+                    + e.getMessage());
+            if (gen == liveGen)
+                liveFalha(gen, "Não consegui conectar no "
+                        + "gravador (" + e.getMessage() + "). "
+                        + "Confira se ele está ligado, com a "
+                        + "função Ao vivo ativa e a gravação "
+                        + "ligada. Veja as gravações na aba "
+                        + "Gravações ou toque em Reconectar.");
+        }
+    }
+
+    // Ao vivo de fora (v0.64/v0.67): liga o motor VPN
+    // embutido, espera conectar (autorizacao no navegador
+    // so na 1a vez), descobre o gravador na lista de pares
+    // (presence.json so como dica) e abre o proxy local
+    // 127.0.0.1:18766 discando pro IP privado dele na
+    // porta 8766. Retorna
+    // a base HTTP local, ou null com a falha ja mostrada
+    // (passo honesto + Reconectar, sem fingir).
+    private String liveConectarViaVpn(final int gen,
+            ViewerDrive.Presenca presencaInicial) {
+        if (Build.VERSION.SDK_INT < 26) {
+            liveFalha(gen, "Não encontrei o gravador na rede "
+                    + "local, e este aparelho é antigo demais "
+                    + "para o Ao vivo de fora (precisa Android "
+                    + "8 ou mais novo). Na mesma Wi-Fi do "
+                    + "gravador o Ao vivo funciona.");
+            return null;
+        }
+        liveUi(null, "• Não achei na rede local\n"
+                + "• Ligando rede privada...");
+        String r = VpnEngine.start(this, "nvcat-viewer");
+        DiagLog.log("Ao vivo: motor VPN start -> " + r);
+        if (r != null && r.startsWith("erro")) {
+            liveFalha(gen, "Não consegui ligar a rede "
+                    + "privada neste aparelho (" + r + "). "
+                    + "Toque em Reconectar para tentar de novo.");
+            return null;
+        }
+        // Espera conectar: sem autorizacao pendente, ~90s;
+        // com URL de autorizacao na tela, ate 10 min (a
+        // pessoa conclui no navegador e volta sozinha).
+        long inicio = System.currentTimeMillis();
+        boolean authMostrada = false;
+        while (gen == liveGen && liveAtivo) {
+            if (VpnEngine.conectado()) break;
+            String fatal = VpnEngine.falhaFatal();
+            if (!fatal.isEmpty()) {
+                liveFalha(gen, fatal);
+                return null;
+            }
+            String url = VpnEngine.authURL();
+            if (url != null && !url.isEmpty()) {
+                if (!authMostrada) {
+                    authMostrada = true;
+                    liveMostrarAuth(url);
+                    liveUi(null, "• Não achei na rede local\n"
+                            + "• Ligando rede privada...\n"
+                            + "• Falta autorizar esta rede "
+                            + "privada (só na primeira vez). "
+                            + "Toque em Autorizar rede privada, "
+                            + "conclua no navegador e volte "
+                            + "pra cá: continuo sozinho.");
+                }
+            }
+            long limite = authMostrada ? 600000L : 90000L;
+            if (System.currentTimeMillis() - inicio > limite) {
+                liveFalha(gen, authMostrada
+                        ? "A autorização da rede privada não "
+                                + "foi concluída. Toque em "
+                                + "Reconectar e autorize no "
+                                + "navegador para ver de fora."
+                        : "A rede privada não conectou a tempo. "
+                                + "Confira a internet deste "
+                                + "aparelho e toque em "
+                                + "Reconectar.");
+                return null;
+            }
+            try { Thread.sleep(2000); }
+            catch (InterruptedException e) { return null; }
+        }
+        if (gen != liveGen || !liveAtivo) return null;
+        liveMostrarAuth("");
+        if (authMostrada && liveAguardandoAuth)
+            liveVoltarDaAutorizacao();
+        DiagLog.log("Ao vivo: rede privada conectada, meu IP "
+                + VpnEngine.meuIp());
+        liveUi(null, "• Rede privada ligada ✓\n"
+                + "• Pedindo pro gravador acordar...");
+        // Descoberta principal (v0.67): lista de pares da
+        // rede privada (hostname nvcat-gravador), sem
+        // depender do presence.json/Drive -- campo 17/12
+        // 15:07 o motor ligou/autorizou, mas o presence
+        // estava bloqueado pelo 403 de escopo da conta de
+        // teste. Presence vira so dica/fallback.
+        ViewerDrive.Presenca p = presencaInicial;
+        try {
+            ViewerDrive.Presenca fresca =
+                    ViewerDrive.lerPresenca(this);
+            if (fresca != null) p = fresca;
+        } catch (Exception e) {
+            DiagLog.log("Ao vivo: reler presenca falhou: "
+                    + e.getClass().getSimpleName());
+        }
+        if (gen != liveGen) return null;
+        String dicaIp = p == null ? "" : p.vpnIp;
+        int vpnPorta = p != null && p.vpnPort > 0
+                ? p.vpnPort : 8766;
+        // O mapa de pares pode levar alguns segundos apos
+        // conectar; espera ate 30s por um candidato (ou
+        // usa a dica do presence se ela existir).
+        java.util.List<LiveParGravador> pares =
+                liveParesGravador();
+        long esperaFim = System.currentTimeMillis() + 30000L;
+        while (pares.isEmpty()
+                && (dicaIp == null || dicaIp.isEmpty())
+                && gen == liveGen && liveAtivo
+                && System.currentTimeMillis() < esperaFim) {
+            try { Thread.sleep(2000); }
+            catch (InterruptedException e) { return null; }
+            pares = liveParesGravador();
+        }
+        if (gen != liveGen || !liveAtivo) return null;
+        StringBuilder lista = new StringBuilder();
+        for (LiveParGravador par : pares) {
+            if (lista.length() > 0) lista.append(", ");
+            lista.append(par.host).append("=").append(par.ip)
+                    .append(par.online ? "(online)"
+                            : "(offline)");
+        }
+        DiagLog.log("Ao vivo: pares gravador=["
+                + lista + "] dicaPresence="
+                + (dicaIp == null ? "" : dicaIp));
+        // Ordem de tentativa: dica que confere com um par,
+        // depois online, depois offline. Varios online sem
+        // dica: escolha simples na tela (nunca chuta casa).
+        java.util.List<LiveParGravador> ordem =
+                new java.util.ArrayList<LiveParGravador>();
+        LiveParGravador daDica = null;
+        int online = 0;
+        for (LiveParGravador par : pares) {
+            if (par.online) online++;
+            if (dicaIp != null && dicaIp.equals(par.ip))
+                daDica = par;
+        }
+        if (daDica != null) {
+            ordem.add(daDica);
+            for (LiveParGravador par : pares)
+                if (par != daDica) ordem.add(par);
+        } else if (online > 1) {
+            java.util.List<LiveParGravador> onlines =
+                    new java.util.ArrayList<LiveParGravador>();
+            for (LiveParGravador par : pares)
+                if (par.online) onlines.add(par);
+            String escolhido = liveEscolherGravador(gen, onlines);
+            if (gen != liveGen || !liveAtivo) return null;
+            if (escolhido == null || escolhido.isEmpty()) {
+                liveFalha(gen, "Achei mais de um gravador "
+                        + "online na rede privada e nenhum foi "
+                        + "escolhido. Toque em Reconectar e "
+                        + "escolha o seu na lista.");
+                return null;
+            }
+            for (LiveParGravador par : onlines)
+                if (par.ip.equals(escolhido)) ordem.add(par);
+        } else {
+            ordem.addAll(pares);
+        }
+        if (ordem.isEmpty() && dicaIp != null
+                && !dicaIp.isEmpty()) {
+            LiveParGravador dica = new LiveParGravador();
+            dica.host = "nvcat-gravador (presence)";
+            dica.ip = dicaIp;
+            dica.online = false;
+            ordem.add(dica);
+        }
+        if (ordem.isEmpty()) {
+            liveFalha(gen, "A rede privada ligou, mas não "
+                    + "enxerguei nenhum gravador (nvcat-"
+                    + "gravador) nela. Confira no gravador se "
+                    + "o Ao vivo de fora está ativo e se os "
+                    + "dois usam a mesma conta da rede privada "
+                    + "(ou se o gravador foi compartilhado "
+                    + "com esta conta), depois toque em "
+                    + "Reconectar.");
+            return null;
+        }
+        liveUi(null, "• Rede privada ligada ✓\n"
+                + "• Gravador localizado ✓\n"
+                + "• Conectando...");
+        for (LiveParGravador par : ordem) {
+            if (gen != liveGen || !liveAtivo) return null;
+            VpnEngine.closeProxies();
+            String rp = VpnEngine.dialProxy(18766, par.ip,
+                    vpnPorta);
+            DiagLog.log("Ao vivo: dialProxy 18766 -> "
+                    + par.host + " " + par.ip + ":"
+                    + vpnPorta + " = " + rp);
+            if (rp == null || !rp.startsWith("ok")) continue;
+            // Handshake no proxy local: o par pode levar
+            // alguns segundos na primeira conexao. Com
+            // varios candidatos, menos tempo por um.
+            int tentativas = ordem.size() > 1 ? 6 : 15;
+            for (int i = 0; i < tentativas; i++) {
+                if (gen != liveGen || !liveAtivo) return null;
+                if (liveHandshake("127.0.0.1", 18766)) {
+                    DiagLog.log("Ao vivo: gravador respondeu "
+                            + "pela rede privada: " + par.host
+                            + " " + par.ip);
+                    return "http://127.0.0.1:18766";
+                }
+                try { Thread.sleep(2000); }
+                catch (InterruptedException e) {
+                    return null;
+                }
+            }
+            DiagLog.log("Ao vivo: " + par.host + " " + par.ip
+                    + " nao respondeu ao handshake");
+        }
+        VpnEngine.closeProxies();
+        liveFalha(gen, "A rede privada ligou e enxerguei o "
+                + "gravador nela, mas ele não respondeu. Ele "
+                + "pode estar desligado, sem internet ou com "
+                + "o Ao vivo de fora desligado. Toque em "
+                + "Reconectar para tentar de novo.");
+        return null;
+    }
+
+    // Handshake: GET /live/status precisa se identificar
+    // como NV-CAT ao vivo (nao basta a porta estar aberta).
+    private boolean liveHandshake(String ip, int porta) {
+        try {
+            java.net.HttpURLConnection c =
+                    (java.net.HttpURLConnection) new java.net.URL(
+                            "http://" + ip
+                                    + ":" + porta
+                                    + "/live/status")
+                            .openConnection();
+            c.setConnectTimeout(1200);
+            c.setReadTimeout(2000);
+            if (c.getResponseCode() != 200) return false;
+            String body = lerTudo(c.getInputStream());
+            org.json.JSONObject o = new org.json.JSONObject(body);
+            return "NV-CAT".equals(o.optString("app", ""))
+                    || o.optBoolean("prototipo", false);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private String liveIpProprio() {
+        try {
+            java.util.Enumeration<java.net.NetworkInterface> ifs =
+                    java.net.NetworkInterface
+                            .getNetworkInterfaces();
+            while (ifs.hasMoreElements()) {
+                java.net.NetworkInterface ni = ifs.nextElement();
+                if (!ni.isUp() || ni.isLoopback()) continue;
+                java.util.Enumeration<java.net.InetAddress> ads =
+                        ni.getInetAddresses();
+                while (ads.hasMoreElements()) {
+                    java.net.InetAddress a = ads.nextElement();
+                    if (a instanceof java.net.Inet4Address
+                            && a.isSiteLocalAddress())
+                        return a.getHostAddress();
+                }
+            }
+        } catch (Exception ignored) {}
+        return "";
+    }
+
+    // Varredura /24 da propria sub-rede: connect curto na
+    // porta do ao vivo (32 em paralelo), handshake so em
+    // quem abriu. Retorna o IP do gravador ou "".
+    private String liveDescobrirNaRede(final int gen,
+                                       final int porta) {
+        String meu = liveIpProprio();
+        if (meu.isEmpty()) {
+            DiagLog.log("Ao vivo: sem IP local p/ varredura.");
+            return "";
+        }
+        String prefixo = meu.substring(0, meu.lastIndexOf('.') + 1);
+        DiagLog.log("Ao vivo: procurando gravador em "
+                + prefixo + "0/24 porta " + porta + "...");
+        final java.util.concurrent.atomic.AtomicReference<String>
+                achado =
+                new java.util.concurrent.atomic
+                        .AtomicReference<String>("");
+        java.util.concurrent.ExecutorService pool =
+                java.util.concurrent.Executors
+                        .newFixedThreadPool(32);
+        final java.util.concurrent.CountDownLatch fim =
+                new java.util.concurrent.CountDownLatch(254);
+        for (int i = 1; i <= 254; i++) {
+            final String ip = prefixo + i;
+            pool.execute(new Runnable() {
+                @Override public void run() {
+                    try {
+                        if (gen != liveGen
+                                || !achado.get().isEmpty()) return;
+                        java.net.Socket so = new java.net.Socket();
+                        try {
+                            so.connect(new java.net
+                                    .InetSocketAddress(ip, porta),
+                                    350);
+                        } catch (Exception e) {
+                            return;
+                        } finally {
+                            try { so.close(); }
+                            catch (Exception ignored) {}
+                        }
+                        if (liveHandshake(ip, porta))
+                            achado.compareAndSet("", ip);
+                    } finally {
+                        fim.countDown();
+                    }
+                }
+            });
+        }
+        try {
+            fim.await(20, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (Exception ignored) {}
+        pool.shutdownNow();
+        String ip = achado.get();
+        DiagLog.log("Ao vivo: varredura terminou, gravador="
+                + (ip.isEmpty() ? "(nao achado)" : ip));
+        return ip;
+    }
+
+    private void liveHeartbeatLoop(final int gen) {
+        new Thread(new Runnable() {
+            @Override public void run() {
+                while (gen == liveGen && liveAtivo) {
+                    try { Thread.sleep(10000); }
+                    catch (InterruptedException e) { return; }
+                    if (gen != liveGen || !liveAtivo) return;
+                    try {
+                        String status = livePost(
+                                liveBase + "/live/heartbeat");
+                        final boolean remontar =
+                                liveAplicarStatus(status, gen);
+                        ui.post(new Runnable() {
+                            @Override public void run() {
+                                if (gen != liveGen) return;
+                                if (remontar && !liveFs)
+                                    pintarGrade();
+                                else atualizarLiveUi();
+                            }
+                        });
+                    } catch (Exception e) {
+                        DiagLog.log("Ao vivo: heartbeat falhou: "
+                                + e.getClass().getSimpleName());
+                    }
+                }
+            }
+        }, "viewer-aovivo-heartbeat").start();
+    }
+
+
+    private static byte[] liveB64(String v) {
+        if (v == null || v.isEmpty()) return null;
+        try {
+            return android.util.Base64.decode(v,
+                    android.util.Base64.NO_WRAP);
+        } catch (Exception e) { return null; }
+    }
+
+    // Relay direto de quadros (v0.68): uma conexao HTTP longa
+    // por celula visivel, mensagens binarias quadro a quadro
+    // (ver LiveServer.handleQuadros). Reconecta sozinho em
+    // queda/virada de superficie; duas falhas seguidas com a
+    // camera gravando caem p/ o caminho por segmento nesta
+    // sessao (fallback honesto, registrado no log).
+    private void liveRelayCelula(final int gen,
+                                 final LiveCelula cel) {
+        DiagLog.log("Ao vivo relay canal " + cel.canal
+                + ": thread iniciada (relay direto).");
+        while (gen == liveGen && liveAtivo && !cel.relayFalhou) {
+            java.net.HttpURLConnection conn = null;
+            LiveRelayPlayer player = null;
+            int sessao = cel.relaySessao;
+            try {
+                if (!"gravando".equals(cel.estado)) {
+                    if (cel.tocando || cel.relayPlayer != null) {
+                        ui.post(new Runnable() {
+                            @Override public void run() {
+                                liveLiberarPlayer(cel);
+                                atualizarLiveUi();
+                            }
+                        });
+                    }
+                    Thread.sleep(2000);
+                    continue;
+                }
+                if (liveFs && cel.canal != liveCanal) {
+                    Thread.sleep(500);
+                    continue;
+                }
+                if (!liveFs && cel.overCap) {
+                    Thread.sleep(1000);
+                    continue;
+                }
+                if (!liveFs && cel.pausadoForaTela) {
+                    Thread.sleep(500);
+                    continue;
+                }
+                Surface surface = liveFs
+                        ? liveFsSurface : cel.gridSurface;
+                if (surface == null) {
+                    Thread.sleep(300);
+                    continue;
+                }
+                sessao = cel.relaySessao;
+                boolean comAudio = liveFs
+                        && cel.canal == liveCanal;
+                String url = liveBase + "/live/quadros?canal="
+                        + cel.canal + "&viewerId="
+                        + java.net.URLEncoder.encode(
+                                liveViewerId(), "UTF-8")
+                        + "&audio=" + (comAudio ? "1" : "0");
+                conn = (java.net.HttpURLConnection)
+                        new java.net.URL(url).openConnection();
+                cel.relayConn = conn;
+                conn.setConnectTimeout(6000);
+                conn.setReadTimeout(15000);
+                conn.setRequestProperty("Accept",
+                        "application/octet-stream");
+                int code = conn.getResponseCode();
+                if (code == 404) {
+                    DiagLog.log("Ao vivo relay canal " + cel.canal
+                            + ": gravador sem /live/quadros "
+                            + "(HTTP 404); usando segmento.");
+                    cel.relayFalhou = true;
+                    break;
+                }
+                if (code == 409) {
+                    Thread.sleep(2000);
+                    continue;
+                }
+                if (code < 200 || code >= 300)
+                    throw new Exception("relay HTTP " + code);
+                if (sessao != cel.relaySessao
+                        || gen != liveGen || !liveAtivo) {
+                    conn.disconnect();
+                    continue;
+                }
+                final LiveRelayPlayer novo = new LiveRelayPlayer(
+                        cel.canal, surface,
+                        new LiveRelayPlayer.Listener() {
+                    @Override public void onFirstFrame() {
+                        cel.tocando = true;
+                        cel.jaTocou = true;
+                        cel.relayFalhas = 0;
+                        cel.semSegDesde = 0;
+                        ui.post(new Runnable() {
+                            @Override public void run() {
+                                atualizarLiveUi();
+                            }
+                        });
+                    }
+                    @Override public void onError(String friendly) {
+                        DiagLog.log("Ao vivo relay canal "
+                                + cel.canal + ": player erro: "
+                                + friendly);
+                    }
+                });
+                player = novo;
+                cel.relayPlayer = novo;
+                cel.relayConectado = true;
+                cel.semSegDesde = 0;
+                if (!cel.jaTocou && cel.limitePrimeiraImagem == 0)
+                    cel.limitePrimeiraImagem =
+                            System.currentTimeMillis() + 40000L;
+                novo.setMuted(!(liveFs && liveAudioLigado));
+                DiagLog.log("Ao vivo relay canal " + cel.canal
+                        + ": conectado (audio=" + comAudio
+                        + ", via " + (liveViaVpn
+                                ? "rede privada" : "rede local")
+                        + ").");
+                java.io.DataInputStream in =
+                        new java.io.DataInputStream(
+                                new java.io.BufferedInputStream(
+                                        conn.getInputStream(),
+                                        65536));
+                long conectadoEm = System.currentTimeMillis();
+                long ultimoVideo = conectadoEm;
+                long ultimoLog = conectadoEm;
+                while (gen == liveGen && liveAtivo
+                        && sessao == cel.relaySessao
+                        && !cel.relayFalhou) {
+                    int tipo = in.readUnsignedByte();
+                    int flags = in.readUnsignedByte();
+                    in.readUnsignedShort();
+                    long ptsUs = in.readLong();
+                    long captureMs = in.readLong();
+                    int len = in.readInt();
+                    if (len < 0 || len > 2097152)
+                        throw new Exception(
+                                "relay tamanho invalido " + len);
+                    byte[] payload = new byte[len];
+                    if (len > 0) in.readFully(payload);
+                    if (tipo == 1) {
+                        org.json.JSONObject o =
+                                new org.json.JSONObject(
+                                        new String(payload,
+                                                "UTF-8"));
+                        novo.onConfig(
+                                o.optBoolean("hevc", false),
+                                liveB64(o.optString("vps", "")),
+                                liveB64(o.optString("sps", "")),
+                                liveB64(o.optString("pps", "")),
+                                o.optInt("largura", 0),
+                                o.optInt("altura", 0),
+                                o.optBoolean("semIdr", false),
+                                o.optInt("audioRate", 0),
+                                o.optInt("audioChannels", 0),
+                                liveB64(o.optString(
+                                        "audioAsc", "")));
+                    } else if (tipo == 2) {
+                        ultimoVideo = System.currentTimeMillis();
+                        novo.onFrame(payload, (flags & 1) != 0,
+                                ptsUs, captureMs);
+                    } else if (tipo == 3) {
+                        novo.onAudio(payload, captureMs);
+                    }
+                    long agora = System.currentTimeMillis();
+                    if (novo.framesOut == 0
+                            && agora - conectadoEm > 12000L
+                            && "gravando".equals(cel.estado))
+                        throw new Exception(
+                                "relay sem primeira imagem em 12s");
+                    if (agora - ultimoVideo > 15000L
+                            && "gravando".equals(cel.estado))
+                        throw new Exception(
+                                "relay sem video ha 15s");
+                    if (agora - ultimoLog >= 10000L) {
+                        ultimoLog = agora;
+                        DiagLog.log("Ao vivo relay canal "
+                                + cel.canal + ": quadros="
+                                + novo.framesIn + " decodificados="
+                                + novo.framesOut
+                                + " descartados="
+                                + novo.framesDropped
+                                + " fila=" + novo.queueSize()
+                                + " idadeChegada="
+                                + novo.lastArrivalAgeMs
+                                + "ms audio=" + novo.audioIn
+                                + ".");
+                    }
+                }
+                try { in.close(); } catch (Exception ignored) {}
+            } catch (InterruptedException e) {
+                break;
+            } catch (Exception e) {
+                if (gen != liveGen || !liveAtivo) break;
+                if (sessao != cel.relaySessao) {
+                    // Superficie trocou (girar/grade/tela
+                    // cheia): reconecta sem contar falha.
+                    continue;
+                }
+                DiagLog.log("Ao vivo relay canal " + cel.canal
+                        + ": conexao falhou: "
+                        + e.getClass().getSimpleName() + " "
+                        + e.getMessage());
+                if ("gravando".equals(cel.estado)) {
+                    cel.relayFalhas++;
+                    if (cel.relayFalhas >= 2) {
+                        cel.relayFalhou = true;
+                        DiagLog.log("Ao vivo relay canal "
+                                + cel.canal + ": duas falhas "
+                                + "seguidas; caindo p/ o "
+                                + "segmento nesta sessao.");
+                        break;
+                    }
+                }
+                try {
+                    Thread.sleep(Math.min(5000L,
+                            1500L * Math.max(1, cel.relayFalhas)));
+                } catch (InterruptedException ie) {
+                    break;
+                }
+            } finally {
+                if (cel.relayConn == conn) cel.relayConn = null;
+                if (conn != null) {
+                    try { conn.disconnect(); }
+                    catch (Exception ignored) {}
+                }
+                if (player != null && cel.relayPlayer == player) {
+                    player.release();
+                    cel.relayPlayer = null;
+                    cel.tocando = false;
+                }
+                cel.relayConectado = false;
+            }
+        }
+        cel.baixando = false;
+        if (cel.relayFalhou && gen == liveGen && liveAtivo) {
+            cel.baixando = true;
+            liveBaixarCelula(gen, cel);
+        }
+    }
+
+    // Baixa (tail) o segmento aberto da celula e mantem o
+    // arquivo local crescendo; rotacao de segmento troca o
+    // arquivo e recria o player (pausa breve). Canal parado
+    // continua sondando devagar: se a camera voltar, a
+    // grade acende sozinha.
+    private void liveBaixarCelula(final int gen,
+                                  final LiveCelula cel) {
+        cel.arquivo = "";
+        cel.bytes = 0;
+        cel.semSegDesde = 0;
+        cel.limitePrimeiraImagem = 0;
+        while (gen == liveGen && liveAtivo) {
+            try {
+                String url = liveBase + "/live/segmento?canal="
+                        + cel.canal + "&desde=" + cel.bytes
+                        + "&arquivo=" + java.net.URLEncoder.encode(
+                                cel.arquivo, "UTF-8");
+                java.net.HttpURLConnection c =
+                        (java.net.HttpURLConnection)
+                                new java.net.URL(url)
+                                        .openConnection();
+                c.setConnectTimeout(6000);
+                c.setReadTimeout(15000);
+                int code = c.getResponseCode();
+                if (code == 404 || code == 409) {
+                    // Virada de segmento: por instantes nao ha
+                    // .part aberto (404/409 transitorio). Nao
+                    // declarar "nao gravando" numa resposta
+                    // so: confirma por ~25s seguidos (campo
+                    // 17/12/2026); o selo mostra
+                    // "reconectando..." nesse meio-tempo.
+                    long agora = System.currentTimeMillis();
+                    if (cel.semSegDesde == 0)
+                        cel.semSegDesde = agora;
+                    boolean confirmado = agora
+                            - cel.semSegDesde >= 25000L;
+                    if (confirmado && cel.tocando) {
+                        ui.post(new Runnable() {
+                            @Override public void run() {
+                                if (cel.player != null) {
+                                    cel.player.release();
+                                    cel.player = null;
+                                }
+                                cel.tocando = false;
+                                atualizarLiveUi();
+                            }
+                        });
+                    }
+                    try {
+                        Thread.sleep(confirmado ? 5000 : 1500);
+                    } catch (InterruptedException e) { return; }
+                    continue;
+                }
+                cel.semSegDesde = 0;
+                if (code < 200 || code >= 300)
+                    throw new Exception("segmento HTTP " + code);
+                if (cel.limitePrimeiraImagem == 0 && !cel.jaTocou)
+                    cel.limitePrimeiraImagem =
+                            System.currentTimeMillis() + 40000L;
+                cel.estado = "gravando";
+                String arquivo = c.getHeaderField("X-Arquivo");
+                long inicio = 0;
+                try {
+                    inicio = Long.parseLong(
+                            c.getHeaderField("X-Inicio-EpochMs"));
+                } catch (Exception ignored) {}
+                boolean novoArquivo = arquivo != null
+                        && !arquivo.equals(cel.arquivo);
+                File dir = new File(getCacheDir(), "aovivo");
+                if (!dir.exists()) dir.mkdirs();
+                if (novoArquivo) {
+                    cel.arquivo = arquivo;
+                    cel.inicioMs = inicio;
+                    cel.bytes = 0;
+                    cel.file = new File(dir, "canal" + cel.canal
+                            + "_" + arquivo.replace(".part", ""));
+                    if (cel.file.exists()) cel.file.delete();
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            if (cel.player != null) {
+                                cel.player.release();
+                                cel.player = null;
+                            }
+                            cel.tocando = false;
+                            atualizarLiveUi();
+                        }
+                    });
+                }
+                java.io.InputStream in = c.getInputStream();
+                java.io.FileOutputStream fos =
+                        new java.io.FileOutputStream(cel.file,
+                                true);
+                byte[] buf = new byte[65536];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    fos.write(buf, 0, n);
+                    cel.bytes += n;
+                }
+                fos.close();
+                in.close();
+                if (!cel.tocando && cel.bytes > 200000) {
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            if (gen == liveGen)
+                                talvezTocar(cel);
+                        }
+                    });
+                }
+                try { Thread.sleep(1500); }
+                catch (InterruptedException e) { return; }
+            } catch (Exception e) {
+                if (gen != liveGen || !liveAtivo) return;
+                DiagLog.log("Ao vivo canal " + cel.canal
+                        + ": download falhou: "
+                        + e.getClass().getSimpleName() + " "
+                        + e.getMessage());
+                try { Thread.sleep(4000); }
+                catch (InterruptedException ie) { return; }
+            }
+        }
+        cel.baixando = false;
+    }
+
+    // Cria o player da celula na superficie certa (grade ou
+    // tela cheia) quando ja ha bytes suficientes. Grade
+    // sempre muda; tela cheia segue o botao Audio.
+    private void talvezTocar(final LiveCelula cel) {
+        if (!liveAtivo) return;
+        if (cel.relayDisponivel && !cel.relayFalhou) {
+            // Relay: a thread da celula conecta/reconecta na
+            // superficie atual; aqui so garante que ela existe.
+            if (!cel.baixando) {
+                cel.baixando = true;
+                final int gen = liveGen;
+                new Thread(new Runnable() {
+                    @Override public void run() {
+                        liveRelayCelula(gen, cel);
+                    }
+                }, "viewer-aovivo-canal" + cel.canal).start();
+            }
+            return;
+        }
+        if (cel.file == null || cel.bytes <= 200000
+                || cel.tocando)
+            return;
+        Surface surface;
+        if (liveFs) {
+            if (cel.canal != liveCanal) return;
+            surface = liveFsSurface;
+        } else {
+            int teto = Math.min(MemProfile.gridDecoders(), 4);
+            int tocandoGrade = 0;
+            synchronized (liveCelulas) {
+                for (LiveCelula c : liveCelulas)
+                    if (c != cel && c.tocando) tocandoGrade++;
+            }
+            cel.overCap = tocandoGrade >= teto;
+            if (cel.overCap) return;
+            surface = cel.gridSurface;
+        }
+        if (surface == null) return;
+        if (cel.player != null) cel.player.release();
+        final long seekMs = cel.inicioMs > 0
+                ? Math.max(0, System.currentTimeMillis()
+                        - cel.inicioMs - 4000L)
+                : 0;
+        cel.player = new SegmentPlayer(cel.file, surface,
+                new SegmentPlayer.Listener() {
+            @Override public void onPrepared(long dur, int w,
+                    int h) {
+                atualizarLiveUi();
+            }
+            @Override public void onPreparing(boolean p) {}
+            @Override public void onError(String friendly) {
+                DiagLog.log("Ao vivo canal " + cel.canal
+                        + ": player erro: " + friendly);
+                cel.tocando = false;
+                atualizarLiveUi();
+            }
+            @Override public void onCompletion() {
+                DiagLog.log("Ao vivo canal " + cel.canal
+                        + ": segmento terminou (rotacao troca"
+                        + " o arquivo).");
+            }
+        });
+        cel.player.setFollowGrow(true);
+        cel.player.setMuted(!(liveFs && liveAudioLigado));
+        if (seekMs > 0) cel.player.seekToMs(seekMs);
+        cel.player.start();
+        cel.tocando = true;
+        cel.jaTocou = true;
+        cel.pausadoForaTela = false;
+        atualizarLiveUi();
+    }
+
+    private void liveFalha(final int gen, final String msg) {
+        if (gen != liveGen) return;
+        liveFalhou = true;
+        liveMostrarAuth("");
+        liveLimparEscolha();
+        DiagLog.log("Ao vivo: " + msg);
+        liveUi("Ao vivo indisponível", msg);
     }
 
     // ---------- Home em cards (referencia 15/12) ----------
@@ -1148,7 +4252,7 @@ public class ViewerActivity extends Activity {
         verUlt.setMinHeight(dp(52));
         verUlt.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                if (estadoSyncHome == 2) mostrarAba(1);
+                if (estadoSyncHome == 2) mostrarAba(2);
             }
         });
         ultCol.addView(verUlt, matchWrap(0));
@@ -1222,7 +4326,7 @@ public class ViewerActivity extends Activity {
                 new LinearLayout.LayoutParams(0,
                         ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         fonte.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { mostrarAba(1); }
+            @Override public void onClick(View v) { mostrarAba(2); }
         });
         arm.addView(fonte, matchWrap(14));
         // Linha do site local (presenca real do gravador)
@@ -1755,7 +4859,7 @@ public class ViewerActivity extends Activity {
                 else if (ViewerDrive.loggedIn(ViewerActivity.this))
                     carregarNuvem(false);
                 else carregarLocal(false);
-                mostrarAba(1);
+                mostrarAba(2);
             }
         });
         sinc.addView(refresh, matchWrap(14));
@@ -1835,7 +4939,7 @@ public class ViewerActivity extends Activity {
         ajustesTitulo(sobre, R.drawable.ic_info,
                 "Sobre o NV-CAT Viewer");
         TextView sobreTxt = text("NV-CAT Viewer · By @thianmatos\n"
-                + "Só assistir: sem ao vivo, sem gravar câmeras. "
+                + "Assista às gravações e ao ao vivo, sem gravar câmeras. "
                 + "As gravações ficam no seu aparelho ou no seu "
                 + "Google Drive.\nVersão " + appVersion(),
                 14, MUTED, false);
@@ -1845,21 +4949,36 @@ public class ViewerActivity extends Activity {
         atualizarAjustes();
     }
 
-    // Tela preta honesta antes do play: cobre o ultimo
+    // Cartao honesto antes do play (referencia Christian
+    // 17/12/2026, substitui a tela preta): cobre o ultimo
     // quadro que a TextureView guarda (ex.: imagem da
     // camera anterior ao trocar de canal) ate reproduzir.
-    private TextView criarPlaceholderVideo(boolean telaCheia) {
-        TextView ph = text("\u25b6  Clique em Reproduzir\nOu arraste a Timeline", 17,
-                Color.WHITE, true);
-        ph.setGravity(Gravity.CENTER);
-        ph.setLineSpacing(0, 1.3f);
-        ph.setBackgroundColor(Color.BLACK);
-        ph.setPadding(dp(16), dp(16), dp(16), dp(16));
-        ph.setText(carregandoImagem ? "..."
-                : "\u25b6  Clique em Reproduzir\nOu arraste a Timeline");
-        ph.setVisibility(aguardandoPlay || carregandoImagem
-                ? View.VISIBLE : View.GONE);
-        ph.setOnClickListener(new View.OnClickListener() {
+    // Carregando: logo gato-camera com anel azul girando,
+    // titulo, subtitulo de estado, barra indeterminada
+    // (sem % inventado) e texto de espera. Pronto: logo,
+    // pilula Reproduzir/Timeline e textos de ajuda.
+    // Mesmo design system, claro/escuro, tamanhos pela
+    // largura do video (celular/tablet/tela cheia).
+    private View criarPlaceholderVideo(final boolean telaCheia) {
+        boolean dark = isDark();
+        int videoWdp = Math.min(larguraDp(),
+                alturaDp() * 16 / 9);
+        // Caixa de video e 16:9: no celular sobram ~185dp
+        // de altura, entao o cartao compacta p/ nao cortar.
+        boolean compacto = videoWdp < 520;
+        // logoDp = altura do logo (asset 523x713, retrato).
+        int logoDp = compacto ? 56
+                : Math.max(72, Math.min(100, videoWdp / 6));
+        FrameLayout card = new FrameLayout(this);
+        card.setBackground(round(dark
+                ? Color.rgb(27, 39, 64)
+                : Color.rgb(238, 244, 250), 20));
+        card.setClickable(true);
+        card.setFocusable(true);
+        card.setContentDescription(carregandoImagem
+                ? "Carregando gravação"
+                : "Clique em Reproduzir ou arraste a Timeline");
+        card.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (telaCheia) {
                     if (fsPanel != null && fsPanel.getVisibility()
@@ -1870,17 +4989,174 @@ public class ViewerActivity extends Activity {
                 }
             }
         });
-        videoPlaceholder = ph;
-        return ph;
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setGravity(Gravity.CENTER);
+        col.setPadding(dp(18), dp(compacto ? 6 : 12), dp(18), dp(compacto ? 6 : 12));
+        FrameLayout.LayoutParams colp =
+                new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT);
+        colp.gravity = Gravity.CENTER;
+        card.addView(col, colp);
+
+        // Logo com anel de progresso ao redor (carregando).
+        FrameLayout logoWrap = new FrameLayout(this);
+        int wrapDp = logoDp + (compacto ? 20 : 26);
+        phRing = new View(this) {
+            @Override protected void onDraw(
+                    android.graphics.Canvas c) {
+                super.onDraw(c);
+                float sw = dp(6);
+                android.graphics.Paint p =
+                        new android.graphics.Paint(
+                                android.graphics.Paint
+                                        .ANTI_ALIAS_FLAG);
+                p.setStyle(android.graphics.Paint.Style.STROKE);
+                p.setStrokeWidth(sw);
+                p.setStrokeCap(android.graphics.Paint.Cap.ROUND);
+                // Trilho claro do anel.
+                p.setColor(isDark()
+                        ? Color.rgb(52, 84, 128)
+                        : Color.rgb(203, 220, 240));
+                android.graphics.RectF r =
+                        new android.graphics.RectF(sw / 2, sw / 2,
+                                getWidth() - sw / 2,
+                                getHeight() - sw / 2);
+                c.drawArc(r, 0, 360, false, p);
+                // Arco azul->ciano girando (indeterminado).
+                android.graphics.SweepGradient grad =
+                        new android.graphics.SweepGradient(
+                                getWidth() / 2f, getHeight() / 2f,
+                                new int[]{Color.rgb(37, 99, 235),
+                                        Color.rgb(34, 197, 235),
+                                        Color.rgb(37, 99, 235)},
+                                new float[]{0f, 0.75f, 1f});
+                p.setShader(grad);
+                float rot = (System.currentTimeMillis()
+                        % 1200L) * 360f / 1200f;
+                c.save();
+                c.rotate(rot, getWidth() / 2f, getHeight() / 2f);
+                c.drawArc(r, -90, 270, false, p);
+                c.restore();
+                if (carregandoImagem && isShown())
+                    postInvalidateDelayed(33);
+            }
+        };
+        logoWrap.addView(phRing, new FrameLayout.LayoutParams(
+                dp(wrapDp), dp(wrapDp)));
+        ImageView logo = new ImageView(this);
+        // Logo oficial do Christian (asset transparente,
+        // sem deformar: FIT_CENTER em caixa quadrada).
+        logo.setImageResource(R.drawable.logo_placeholder);
+        logo.setAdjustViewBounds(true);
+        logo.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        FrameLayout.LayoutParams logop =
+                new FrameLayout.LayoutParams(
+                        dp(logoDp * 523 / 713), dp(logoDp));
+        logop.gravity = Gravity.CENTER;
+        logoWrap.addView(logo, logop);
+        LinearLayout.LayoutParams lwp =
+                new LinearLayout.LayoutParams(
+                        dp(wrapDp), dp(wrapDp));
+        lwp.gravity = Gravity.CENTER_HORIZONTAL;
+        col.addView(logoWrap, lwp);
+
+        phTitle = text("Carregando gravação...",
+                videoWdp >= 600 ? 24 : 18, INK, true);
+        phTitle.setGravity(Gravity.CENTER);
+        col.addView(phTitle, matchWrap(compacto ? 5 : 9));
+        phSub = text("", compacto ? 13 : 14, MUTED, false);
+        phSub.setGravity(Gravity.CENTER);
+        phSub.setMaxLines(2);
+        col.addView(phSub, matchWrap(4));
+        phBar = new android.widget.ProgressBar(this, null,
+                android.R.attr.progressBarStyleHorizontal);
+        phBar.setIndeterminate(true);
+        phBar.setIndeterminateTintList(
+                android.content.res.ColorStateList.valueOf(
+                        Color.rgb(53, 94, 140)));
+        phBar.setBackground(round(dark
+                ? Color.rgb(52, 84, 128)
+                : Color.rgb(203, 220, 240), 999));
+        LinearLayout.LayoutParams barp = matchWrap(compacto ? 7 : 11);
+        barp.height = dp(6);
+        barp.leftMargin = dp(6);
+        barp.rightMargin = dp(6);
+        col.addView(phBar, barp);
+        phWait = text("Carregando vídeo... Por favor, aguarde",
+                compacto ? 12 : 13, MUTED, false);
+        phWait.setGravity(Gravity.CENTER);
+        col.addView(phWait, matchWrap(compacto ? 5 : 8));
+
+        phPill = text("▶  Clique em Reproduzir ou arraste "
+                + "a Timeline", compacto ? 14 : 15,
+                dark ? Color.WHITE : Color.rgb(23, 32, 48),
+                true);
+        phPill.setGravity(Gravity.CENTER);
+        phPill.setBackground(round(dark
+                ? Color.rgb(36, 50, 76) : Color.WHITE, 999));
+        phPill.setPadding(dp(16), dp(compacto ? 7 : 10), dp(16), dp(compacto ? 7 : 10));
+        phPill.setMaxLines(2);
+        LinearLayout.LayoutParams pillp =
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT);
+        pillp.topMargin = dp(compacto ? 7 : 11);
+        pillp.gravity = Gravity.CENTER_HORIZONTAL;
+        col.addView(phPill, pillp);
+        phHelp = text("Clique no botão abaixo ou arraste a "
+                + "linha do tempo para carregar as gravações",
+                compacto ? 13 : 14, MUTED, false);
+        phHelp.setGravity(Gravity.CENTER);
+        phHelp.setMaxLines(3);
+        col.addView(phHelp, matchWrap(compacto ? 6 : 10));
+        phPronto = text("Pronto para iniciar a reprodução",
+                13, MUTED, false);
+        phPronto.setGravity(Gravity.CENTER);
+        col.addView(phPronto, matchWrap(compacto ? 3 : 6));
+
+        videoPlaceholder = card;
+        atualizarPlaceholderVideo();
+        return card;
     }
 
     private void atualizarPlaceholderVideo() {
         if (videoPlaceholder == null) return;
-        videoPlaceholder.setText(carregandoImagem ? "..."
-                : "\u25b6  Clique em Reproduzir\nOu arraste a Timeline");
-        videoPlaceholder.setVisibility(
-                aguardandoPlay || carregandoImagem
-                        ? View.VISIBLE : View.GONE);
+        boolean mostra = aguardandoPlay || carregandoImagem;
+        videoPlaceholder.setVisibility(mostra
+                ? View.VISIBLE : View.GONE);
+        if (!mostra) return;
+        int carregando = carregandoImagem
+                ? View.VISIBLE : View.GONE;
+        int pronto = carregandoImagem
+                ? View.GONE : View.VISIBLE;
+        if (phRing != null) {
+            phRing.setVisibility(carregando);
+            if (carregandoImagem) phRing.invalidate();
+        }
+        if (phTitle != null) phTitle.setVisibility(carregando);
+        if (phBar != null) phBar.setVisibility(carregando);
+        if (phWait != null) phWait.setVisibility(carregando);
+        if (phPill != null) phPill.setVisibility(pronto);
+        if (phHelp != null) phHelp.setVisibility(pronto);
+        if (phPronto != null) phPronto.setVisibility(pronto);
+        if (phSub != null) {
+            phSub.setVisibility(carregando);
+            if (carregandoImagem) {
+                int canal = atual != null
+                        ? atual.canal : canalAtual;
+                String nome = "";
+                for (ViewerDrive.Canal c : canais)
+                    if (c.canal == canal) nome = c.nome;
+                phSub.setText("Conectando ao gravador • Canal "
+                        + canal + (nome == null || nome.isEmpty()
+                                ? "" : " (" + nome + ")"));
+            }
+        }
+        videoPlaceholder.setContentDescription(carregandoImagem
+                ? "Carregando gravação"
+                : "Clique em Reproduzir ou arraste a Timeline");
     }
 
     private void buildGravacoes(LinearLayout page) {
@@ -2733,7 +6009,7 @@ public class ViewerActivity extends Activity {
             toast("Pasta da família guardada.");
             atualizarHome();
             carregarFamilia(false);
-            mostrarAba(1);
+            mostrarAba(2);
         } catch (Exception e) {
             DiagLog.log("Viewer SAF guardar pasta: " + e);
             toast("Não consegui guardar essa pasta. "
@@ -2850,6 +6126,18 @@ public class ViewerActivity extends Activity {
         }, "viewer-familia").start();
     }
 
+    // Troca/saida de conta: nada da conta anterior pode
+    // continuar na tela (timeline/canais em memoria).
+    // Estado vazio honesto ate a conta atual sincronizar.
+    private void limparEstadoConta(String msg) {
+        segmentos.clear();
+        canais.clear();
+        invalidarPreload("troca de conta");
+        pararPlayer();
+        if (status != null) status.setText(msg);
+        prepararSelecao();
+    }
+
     private void loginClick() {
         if (!ViewerDrive.loginConfigurado()) {
             new AlertDialog.Builder(this)
@@ -2875,6 +6163,8 @@ public class ViewerActivity extends Activity {
                                 android.content.DialogInterface d,
                                 int w) {
                             ViewerDrive.logout(ViewerActivity.this);
+                            limparEstadoConta("Trocando de conta"
+                                    + " Google...");
                             refreshLoginButtons();
                             refreshStatus();
                             if (!ViewerDrive.iniciarLogin(
@@ -2889,6 +6179,9 @@ public class ViewerActivity extends Activity {
                                 android.content.DialogInterface d,
                                 int w) {
                             ViewerDrive.logout(ViewerActivity.this);
+                            limparEstadoConta("Saiu do Google. "
+                                    + "Nenhuma gravação da conta "
+                                    + "anterior é exibida.");
                             toast("Saiu do Google.");
                             refreshLoginButtons();
                             refreshStatus();
@@ -2933,6 +6226,11 @@ public class ViewerActivity extends Activity {
                         @Override public void run() {
                             cargasEmVoo--;
                             if (idx == null) {
+                                // Sem indice nesta conta: nao
+                                // manter timeline de outra.
+                                segmentos.clear();
+                                canais.clear();
+                                prepararSelecao();
                                 if (ViewerSaf.temPasta(
                                         ViewerActivity.this)) {
                                     carregarFamilia(silencioso);
@@ -3726,6 +7024,7 @@ public class ViewerActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        try { fecharAoVivo(); } catch (Throwable ignored) {}
         ui.removeCallbacks(autoRefreshRunnable);
         autoRefreshAgendado = false;
         if (shutter != null) {
@@ -3860,10 +7159,10 @@ public class ViewerActivity extends Activity {
 
     private void abrirGaleriaAposSalvar() {
         if (telaCheia) {
-            abaAtual = 2;
+            abaAtual = 3;
             sairTelaCheia();
         } else {
-            mostrarAba(2);
+            mostrarAba(3);
         }
     }
 
@@ -4188,6 +7487,7 @@ public class ViewerActivity extends Activity {
         galeriaBox.removeAllViews();
         LinearLayout box = galeriaBox;
         LinearLayout head = row();
+        headBox = head;
         ImageView icon = new ImageView(this);
         icon.setImageResource(R.drawable.ic_galeria);
         head.addView(icon, new LinearLayout.LayoutParams(dp(40), dp(40)));
@@ -5182,6 +8482,7 @@ public class ViewerActivity extends Activity {
         galeriaBox.removeAllViews();
         LinearLayout box = galeriaBox;
         LinearLayout head = row();
+        headBox = head;
         ImageView icon = new ImageView(this);
         icon.setImageResource(R.drawable.ic_galeria);
         head.addView(icon, new LinearLayout.LayoutParams(dp(40), dp(40)));

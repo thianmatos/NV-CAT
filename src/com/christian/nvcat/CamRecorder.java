@@ -113,6 +113,10 @@ public class CamRecorder {
         public volatile boolean audioAvailable = false;
         public volatile String audioCodec = "";
         volatile AudioPipe audioPipe = null;
+        // Config AAC p/ relay direto (Viewer fora de casa).
+        volatile int relayAudioRate = 0;
+        volatile int relayAudioChannels = 0;
+        volatile byte[] relayAudioAsc = null;
         volatile int generation = 0;
         public volatile long lastFrameAt = 0;
         public volatile long framesReceived = 0;
@@ -460,6 +464,101 @@ public class CamRecorder {
     }
 
     private static final FrameListener[] LISTENERS = new FrameListener[MAX_CHANNELS];
+
+    // Relay direto de quadros (17/12/2026, ordem do Christian
+    // apos atraso grande vs Yoosee): tap SEPARADO do listener
+    // da interface. Quem assina recebe os mesmos quadros
+    // Annex-B que a sessao ja montou + AAC ja codificado,
+    // sem nova conexao com a camera e sem tocar gravacao,
+    // identidade, muxer ou player local. Callback roda na
+    // thread da sessao: implementacao TEM que ser nao
+    // bloqueante (fila limitada + descarte no LiveServer).
+    public interface RelayListener {
+        void onRelayConfig(boolean hevc, byte[] vps, byte[] sps,
+                           byte[] pps, int width, int height,
+                           boolean noIdrKnown, int audioRate,
+                           int audioChannels, byte[] audioAsc);
+        void onRelayFrame(byte[] frame, boolean keyFrame,
+                          long ptsUs, long captureMs);
+        void onRelayAudio(byte[] frame, long captureMs);
+    }
+
+    private static final java.util.List<RelayListener>[]
+            RELAY_LISTENERS = new java.util.List[MAX_CHANNELS];
+    static {
+        for (int i = 0; i < MAX_CHANNELS; i++)
+            RELAY_LISTENERS[i] =
+                    new java.util.concurrent.CopyOnWriteArrayList
+                            <RelayListener>();
+    }
+
+    public static void addRelayListener(int channel,
+                                        RelayListener listener) {
+        int ch = Math.max(0, Math.min(MAX_CHANNELS - 1, channel));
+        if (listener == null) return;
+        if (!RELAY_LISTENERS[ch].contains(listener))
+            RELAY_LISTENERS[ch].add(listener);
+        Session session = session(ch);
+        if (session.hasConfig) {
+            try {
+                listener.onRelayConfig(session.cfgHevc,
+                        session.cfgVps, session.cfgSps,
+                        session.cfgPps, session.cfgW,
+                        session.cfgH,
+                        session.cfgNoIdr
+                                || (!session.cfgHevc
+                                        && manualLegacy(session)),
+                        session.relayAudioRate,
+                        session.relayAudioChannels,
+                        session.relayAudioAsc);
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    public static void removeRelayListener(int channel,
+                                           RelayListener listener) {
+        int ch = Math.max(0, Math.min(MAX_CHANNELS - 1, channel));
+        RELAY_LISTENERS[ch].remove(listener);
+    }
+
+    public static int relayListenerCount(int channel) {
+        int ch = Math.max(0, Math.min(MAX_CHANNELS - 1, channel));
+        return RELAY_LISTENERS[ch].size();
+    }
+
+    private static void notifyRelayConfig(Session session,
+            boolean hevc, byte[] vps, byte[] sps, byte[] pps,
+            int w, int h, boolean noIdrKnown) {
+        for (RelayListener l : RELAY_LISTENERS[session.channel]) {
+            try {
+                l.onRelayConfig(hevc, vps, sps, pps, w, h,
+                        noIdrKnown, session.relayAudioRate,
+                        session.relayAudioChannels,
+                        session.relayAudioAsc);
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private static void notifyRelayFrame(Session session,
+            byte[] frame, boolean keyFrame, long ptsUs) {
+        if (RELAY_LISTENERS[session.channel].isEmpty()) return;
+        long captureMs = System.currentTimeMillis();
+        for (RelayListener l : RELAY_LISTENERS[session.channel]) {
+            try {
+                l.onRelayFrame(frame, keyFrame, ptsUs, captureMs);
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private static void notifyRelayAudio(Session session,
+                                         byte[] frame) {
+        if (RELAY_LISTENERS[session.channel].isEmpty()) return;
+        long captureMs = System.currentTimeMillis();
+        for (RelayListener l : RELAY_LISTENERS[session.channel]) {
+            try { l.onRelayAudio(frame, captureMs); }
+            catch (Throwable ignored) {}
+        }
+    }
 
     // v0.41: cache de config por canal+IP+perfil (memoria + prefs).
     // A tela cheia da camera 4 nascia com a config velha do
@@ -2905,6 +3004,7 @@ public class CamRecorder {
                     audioAsc, new AudioPipe.AacSink() {
                         @Override public void onAac(byte[] frame, long nano) {
                             pendingAac.add(new Object[]{frame, nano});
+                            notifyRelayAudio(session, frame);
                             while (pendingAac.size() > 300) {
                                 pendingAac.poll();
                                 aacCapDropped[0]++;
@@ -2913,6 +3013,10 @@ public class CamRecorder {
                     });
             audioPipe.setMuted(session.audioMuted);
             session.audioPipe = audioPipe;
+            session.relayAudioRate = audioPipe.sampleRate;
+            session.relayAudioChannels = audioPipe.channels;
+            session.relayAudioAsc = audioPipe.asc == null
+                    ? null : audioPipe.asc.clone();
             log(session, "Audio no SDP: " + audioSdpDesc + " -> "
                     + audioPipe.codecName() + " " + audioPipe.sampleRate
                     + "Hz x" + audioPipe.channels
@@ -2920,6 +3024,9 @@ public class CamRecorder {
         } else {
             session.audioAvailable = false;
             session.audioCodec = "";
+            session.relayAudioRate = 0;
+            session.relayAudioChannels = 0;
+            session.relayAudioAsc = null;
             log(session, "Audio: camera sem trilha de audio suportada"
                     + (audioSdpDesc.isEmpty() ? " no SDP."
                             : " (" + audioSdpDesc + ").")
@@ -3096,6 +3203,8 @@ public class CamRecorder {
                 wh[0], wh[1], session.cfgNoIdr ? Boolean.TRUE : null);
         FrameListener listener0 = LISTENERS[session.channel];
         if (listener0 != null) listener0.onConfig(hevc, vps, sps, pps,
+                wh[0], wh[1], legacyLive);
+        notifyRelayConfig(session, hevc, vps, sps, pps,
                 wh[0], wh[1], legacyLive);
 
         Fmp4.Writer muxer = null;
@@ -3387,6 +3496,8 @@ public class CamRecorder {
                 FrameListener l0 = LISTENERS[session.channel];
                 if (l0 != null) l0.onConfig(hevc, vps, sps, pps,
                         wh[0], wh[1], legacyLive);
+                notifyRelayConfig(session, hevc, vps, sps, pps,
+                        wh[0], wh[1], legacyLive);
             }
 
             if (hevc && nalType == 48) { // AP (aggregation)
@@ -3531,9 +3642,12 @@ public class CamRecorder {
                 FrameListener lk = LISTENERS[session.channel];
                 if (lk != null) lk.onConfig(hevc, vps, sps, pps,
                         wh[0], wh[1], true);
+                notifyRelayConfig(session, hevc, vps, sps, pps,
+                        wh[0], wh[1], true);
             }
             FrameListener listener = LISTENERS[session.channel];
             if (listener != null) listener.onFrame(frameBytes, keyFrame, ptsUs);
+            notifyRelayFrame(session, frameBytes, keyFrame, ptsUs);
             session.running = true;
             session.starting = false;
             // v0.31: o desejo manda a cada quadro. Se a gravacao foi
@@ -3976,6 +4090,9 @@ public class CamRecorder {
                 if (session.audioPipe == audioPipeF) session.audioPipe = null;
             }
             session.audioAvailable = false;
+            session.relayAudioRate = 0;
+            session.relayAudioChannels = 0;
+            session.relayAudioAsc = null;
             teardownRtsp(session, rtsp, udp, url, ip);
         }
     }

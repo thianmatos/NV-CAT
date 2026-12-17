@@ -187,6 +187,19 @@ public class SegmentPlayer {
     public long positionMs() { return Math.max(0, positionUs - ptsOffsetUs) / 1000; }
     public void seekToMs(long ms) { seekToUs = Math.max(0, ms * 1000); }
     public void setFollowGrow(boolean follow) { followGrow = follow; }
+    // Mudo do ao vivo (grade sempre muda; tela cheia segue
+    // o botao Audio). Padrao ligado: gravacoes intactas.
+    private volatile boolean muted = false;
+    private volatile AudioTrack audioTrackRef;
+    public void setMuted(boolean m) {
+        muted = m;
+        AudioTrack t = audioTrackRef;
+        if (t != null) {
+            try { t.setVolume(m ? 0f : 1f); }
+            catch (Exception ignored) {}
+        }
+    }
+    public boolean isMuted() { return muted; }
     public void setLegacyCamera(boolean legacy) { legacyManual = legacy; }
     public boolean isFollowingGrow() { return followGrow; }
 
@@ -274,6 +287,48 @@ public class SegmentPlayer {
                 c.offset = sm.offset; c.size = sm.size;
                 c.ptsUs = sm.ptsUs + offsetUs; c.key = sm.key;
                 audioChain.add(new AudioEntry(c, data));
+            }
+        }
+    }
+    // Ao vivo (followGrow): o segmento aberto cresceu e foi
+    // relido -- as amostras de audio NOVAS precisam entrar na
+    // cadeia, senao a thread de audio consome so as do parse
+    // inicial e a transmissao fica muda ate a virada de
+    // segmento (campo 17/12/2026: fila=0ms por dezenas de
+    // segundos com o video seguindo). So o trecho novo entra
+    // (sem duplicar) e o ja tocado e podado para nao segurar
+    // uma copia do arquivo por crescimento.
+    private void appendGrownAudio(Fmp4.Info info, byte[] data,
+                                  int prevAudioCount, long offsetUs) {
+        if (info.audioSamples == null || info.audioSamples.isEmpty())
+            return;
+        if (audioThread == null) {
+            appendAudio(info, data, offsetUs);
+            return;
+        }
+        synchronized (audioChain) {
+            long lastPts = audioChain.isEmpty() ? Long.MIN_VALUE
+                    : audioChain.get(audioChain.size() - 1).sm.ptsUs;
+            int from = Math.max(0, Math.min(prevAudioCount,
+                    info.audioSamples.size()));
+            for (int i = from; i < info.audioSamples.size(); i++) {
+                Fmp4.Sample sm = info.audioSamples.get(i);
+                long pts = sm.ptsUs + offsetUs;
+                if (pts <= lastPts) continue;
+                Fmp4.Sample c = new Fmp4.Sample();
+                c.offset = sm.offset; c.size = sm.size;
+                c.ptsUs = pts; c.key = sm.key;
+                audioChain.add(new AudioEntry(c, data));
+                lastPts = pts;
+            }
+            long pruneBefore = positionUs - 10000000L;
+            int podadas = 0;
+            while (podadas < audioChain.size() - 1
+                    && audioChain.get(podadas).sm.ptsUs < pruneBefore)
+                podadas++;
+            if (podadas > 0) {
+                audioChain.subList(0, podadas).clear();
+                audioChainBase += podadas;
             }
         }
     }
@@ -371,6 +426,9 @@ public class SegmentPlayer {
                             AudioTrack.MODE_STREAM,
                             AudioManager.AUDIO_SESSION_ID_GENERATE);
                     track.play();
+                    audioTrackRef = track;
+                    try { track.setVolume(muted ? 0f : 1f); }
+                    catch (Exception ignored) {}
                     MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
                     int idx = 0;
                     long lastPos = -1;
@@ -761,6 +819,7 @@ public class SegmentPlayer {
                                 + " latenciaEstFinal="
                                 + (latencyEstUs / 1000)
                                 + "ms filaFinal=" + syncLastQueuedMs + "ms");
+                    audioTrackRef = null;
                     try { if (track != null) { track.stop(); track.release(); } }
                     catch (Exception ignored) {}
                     try { if (dec != null) { dec.stop(); dec.release(); } }
@@ -1523,8 +1582,12 @@ public class SegmentPlayer {
                                     && gi.samples.size() > info.samples.size()) {
                                 Fmp4.fixBrokenTiming(gi);
                                 if (!gi.hevc) normalizeIndexTiming(gi);
+                                int prevAudioCount = info.audioSamples == null
+                                        ? 0 : info.audioSamples.size();
                                 data = grown;
                                 info = gi;
+                                appendGrownAudio(info, data,
+                                        prevAudioCount, ptsOffsetUs);
                                 durationUs = info.durationUs;
                                 // v0.40: IDR recalculado no segmento
                                 // que cresceu (a decisao inicial era

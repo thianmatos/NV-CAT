@@ -1,12 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.christian.nvcat.viewer"
-    android:versionCode="56"
-    android:versionName="0.56">
+    android:versionCode="69"
+    android:versionName="0.69">
     <uses-sdk android:minSdkVersion="23" android:targetSdkVersion="34" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <!-- So existe na API 34+; ignorada nas anteriores. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
     <queries>
@@ -22,6 +26,7 @@
         android:banner="@drawable/banner"
         android:theme="@android:style/Theme.Material.NoActionBar"
         android:usesCleartextTraffic="true"
+        android:extractNativeLibs="true"
         android:allowBackup="true">
         <activity android:name=".ViewerActivity" android:exported="true" android:launchMode="singleTop"
             android:configChanges="orientation|screenSize|keyboardHidden|uiMode">
@@ -41,6 +46,13 @@
                 <data android:scheme="com.googleusercontent.apps.355967520448-qke1rp4kug2mv904f08464nitpb858eb" android:path="/oauth2redirect" />
             </intent-filter>
         </activity>
+        <!-- v0.65: motor VPN isolado em processo separado; se ele
+             morrer, o app sobrevive. dataSync existe desde API 29;
+             abaixo disso o servico nao e iniciado (gate SDK>=26
+             no cliente, tipo so pedido na API>=29). -->
+        <service android:name=".VpnMotorService" android:exported="false"
+            android:process=":vpn"
+            android:foregroundServiceType="dataSync" />
         <provider android:name=".UpdateFileProvider"
             android:authorities="com.christian.nvcat.viewer.updatefiles"
             android:exported="true" android:grantUriPermissions="true" />

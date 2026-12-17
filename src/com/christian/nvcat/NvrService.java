@@ -318,6 +318,15 @@ public class NvrService extends Service {
         // v1.12-teste: com o servico vivo, o site local e a
         // presenca continuam mesmo com a tela do app fechada.
         LocalSiteServer.sync(this);
+        LiveServer.ensureListening(this);
+        // Fase 2: com o servico vivo (tela fechada), o motor
+        // da rede privada continua em espera se o interruptor
+        // "Ao vivo de fora" estiver ligado nos Ajustes.
+        try { LiveVpn.sync(this); }
+        catch (Throwable t) {
+            DiagLog.log("Ao vivo de fora: sync no servico "
+                    + "falhou sem afetar a gravacao: " + t);
+        }
         // Alarme de camera desconectada: monitora junto com a
         // gravacao, mesmo com a tela do app fechada.
         CameraAlarm.start(this);
@@ -335,6 +344,17 @@ public class NvrService extends Service {
                         + "para o alarme de desconexao.");
                 return START_STICKY;
             }
+            // v1.71: "Ao vivo de fora" ligado precisa do
+            // processo principal vivo (LiveServer + presence)
+            // mesmo sem gravacao e com a tela desligada; o
+            // motor em si vive isolado no processo :vpn.
+            try {
+                if (LiveVpn.supported() && LiveVpn.enabled(this)) {
+                    DiagLog.log("NvrService: sem gravacao, vivo "
+                            + "p/ Ao vivo de fora em espera.");
+                    return START_STICKY;
+                }
+            } catch (Throwable ignored) {}
             // v0.31: servico sem nenhum canal nao fica vivo nem
             // sticky -- era caminho para "desliguei e continua".
             CamRecorder.stopAllRecording();
@@ -365,10 +385,17 @@ public class NvrService extends Service {
         SharedPreferences prefs = getSharedPreferences("nvcat", MODE_PRIVATE);
         for (int ch = 0; ch < CamRecorder.MAX_CHANNELS; ch++)
             if (prefs.getBoolean("ch" + ch + "_record", false)) gravando = true;
+        boolean aoVivoFora = false;
+        try {
+            aoVivoFora = LiveVpn.supported()
+                    && LiveVpn.enabled(this);
+        } catch (Throwable ignored) {}
         return b.setContentTitle(gravando ? "NV-CAT gravando"
                         : "NV-CAT monitorando câmeras")
                 .setContentText(gravando ? "Servidor NVR ativo"
-                        : "Alarme de câmera desconectada ativo (sem gravar)")
+                        : aoVivoFora
+                                ? "Ao vivo de fora em espera (sem gravar)"
+                                : "Alarme de câmera desconectada ativo (sem gravar)")
                 .setSmallIcon(R.mipmap.ic_launcher)
                 .setContentIntent(pi)
                 .setOngoing(true)

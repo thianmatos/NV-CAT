@@ -1,7 +1,13 @@
+# v1.74-teste (17/12/2026, campo 14:50): motor morria sig11+sig6 ao ligar "Ao vivo de fora" mesmo isolado. Causa: corrida -- workerLoop chamava VpnStatus logo apos start; VpnStatus->TailscaleIPs()->s.lb.NetMap() com lb nil (init nao rodado) = panic em export cgo. No VPN Teste o 1o status vinha segundos depois. Correcao no motor: s.Start() sincrono no VpnStart + guard initDone/recover em VpnStatus/proxies + crumbs/stderr do Go no registro-vpn.txt. Isolamento :vpn, guarda e auditoria da v1.71 mantidos. Nada publicado.
+# v1.71-teste (17/12/2026, URGENTE campo 14:40): v1.70 fechava desde ligar "Ao vivo de fora" e nao abria mais (motor tsnet no processo do app + opcao ligada persistida = loop de abertura). Correcao: motor SO no processo separado :vpn (LiveVpnService foreground, como VPN Teste v1.3), processo principal vira cliente leve que nunca carrega lib nativa; guarda de atualizacao desliga o interruptor na 1a abertura e mostra "desligado apos atualizacao, toque para ligar" (nada religa sozinho, app abre sempre); vigia com batimento por arquivo de estado, 2 quedas em 10min desligam o interruptor e avisam; breadcrumbs fsync registro-vpn.txt. Gravacao/identidade/alarme/cap/PTZ intactos, dados/config preservados (instala por cima), nada publicado.
 #!/usr/bin/env bash
+# v1.70-teste (17/12/2026): AO VIVO DE FORA fase 2 -- motor VPN embutido (nvcat-vpn-engine, provado em campo) no gravador: Ajustes painel "Ao vivo de fora" no design do app (interruptor padrao desligado, estado honesto desligado/aguardando autorizacao/aguardando pedido/transmitindo, botao Autorizar rede privada abre navegador, Compartilhar com a familia abre painel Tailscale com passo a passo, custo de bateria da espera leve dito na tela); motor em espera leve (hostname nvcat-gravador) com proxy rede privada 8766 -> LiveServer local, transmissao acorda no pedido e desliga ~5min sem espectador como na fase 1; presence.json ganha vpnIp/vpnOnline/vpnPort so com motor online (some ao desligar); API<26 nao carrega libs, estado "requer Android 8+"; libs arm64 comprimidas no APK (extractNativeLibs). Correcao final: grade do gravador com preview recortado pelos cantos arredondados + moldura por cima. Gravacao/identidade/alarme/cap/PTZ intactos, OAuth sem ampliar escopo, nada publicado.
+# v1.69-teste (17/12/2026): proporcao 16:9 na grade do ao vivo (pedido Christian, mesmo bug do Viewer) -- celular 2 seletores/tablet 3 (TV 2), celula largura explicita sem weight, frame 16:9 exato (antes altura fixa 150dp), selo acompanha celula; tela cheia vertical cartao 16:9 explicito centrado. Imagem ja nao deformava (transform fit-center LiveView). Gravacao/identidade/alarme/cap/PTZ intactos.
+# v1.68-teste (17/12/2026): LiveServer /live/status ganha estado honesto por canal (gravando/desconectada/nao_gravando + detalhe + configurado) p/ a grade do Viewer Teste v0.61. Nada mais muda.
 # Variante de TESTE: mesmo codigo-fonte, pacote/nome separados para
 # nao atrapalhar o NV-CAT instalado. O build oficial (GitHub) usa
 # build.sh com pacote com.christian.nvcat e nome NV-CAT.
+# v1.66-teste (17/12/2026): PROTOTIPO ao vivo de fora fase 1 (aprovado pelo Christian) -- LiveServer.java isolado porta 8766: Viewer pede (Drive pedido-ao-vivo.json sondado 30s + direto na rede local, pois Viewer drive.readonly nao escreve no Drive), gravador acorda transmissao servindo segmento aberto .mp4.part em crescimento (tail por bytes), heartbeat de espectadores, desliga sozinho ~5min sem ninguem, presence.json ganha liveEnabled/liveOnline/liveViewers/livePort/liveIp, Ajustes painel honesto (rede local, sem tunel VPN ainda = fase 2). Gravacao/identidade/cap/alarme intactos.
 # v1.63-teste (14/12/2026): site local SOB DEMANDA + presenca (fase 1 do site companheiro aprovado, ajuste do Christian) -- servidor local so liga quando o site principal (login Google) pede: site grava request-local.json {requestedAtEpochMs, nonce} na pasta NV-CAT do Drive, app confere a cada ~60s (so Drive conectado + ativacao permitida, ligada por padrao nos Ajustes; falha = backoff ate 15min), pedido fresco (<5min, nonce novo) liga e presence.json sai {online, localUrl, expiresAtEpochMs, nonce ecoado, mode}; desliga sozinho apos 30min sem acesso local (teto 2h) com presence offline final; sem senha nao liga e presenca avisa needsPassword (criar a senha ativa pedido pendente fresco); interruptor manual continua como override/teste sem expiracao; heartbeat de presenca so com servidor ligado. LocalSiteServer.java isolado, porta 8765, pagina embutida com timeline do dia (zoom 24h/6h/1h/10min, barra puxadora relativa, velocidades 0.5/1/2/4, aviso H.265) servindo SO gravacoes locais (senha so hash com sal, sessao 12h, limite de tentativas; manifesto JSON inicio/fim real epoch ms; segmento por id opaco com HTTP Range e protecao contra traversal; nunca nuvem/Drive no servidor local). index.json com fileId/canal/inicio/fim/bytes/codec dos segmentos enviados da v1.12 em diante (upload guarda fileId; teto remove do manifesto). Polling/heartbeat isolados: nao tocam fila/gravacao, falha so loga. Gravacao/Drive/PTZ/galeria/timeline/identidade intactos.
 # v1.11-teste (14/12/2026): reproducao horizontal tinha DOIS botoes de minimizar -- o de verdade no canto superior direito (fsBtn, ic_fullscreen_exit) e um redondo sem simbolo ao lado (Girar da v1.09, mesma funcao) -- campo 13:29 "tem dois botoes de minimizar... mais um no lado dele sem simbolos". Girar removido da horizontal (so existe na vertical), Ocultar encostou no minimizar (margem 124->68), layout resto intacto (o preto era a borda do video, nada cortado). Ao vivo horizontal conferido: sem duplicado. Scroll puxador v1.10, vertical, recEnd, Drive, PTZ intactos.
 # v1.10-teste (14/12/2026): scroll da timeline vira PUXADOR relativo (campo 13:24 "muito sensivel... puxadas a puxadas") -- deslocamento do dedo move a janela (~3 janelas por puxada cheia: 10min->30min, 1h->3h, 6h->6h), soltou/puxou continua; toque no trilho nao teleporta (passo de meia janela); marcador no meio do trilho (meio do dia, branco quando polegar sobre ele); polegar segue indicando posicao no dia. Dicas atualizadas. Gravacoes so-exibicao + Reproduzir Gravacao, vertical/horizontal, recEnd, Drive, PTZ vel50 intactos.
@@ -49,21 +55,22 @@ BT="$HOME/workspace/android-build/sdk-manual/build-tools/android-14"
 AJAR="$HOME/workspace/android-build/sdk-manual/platforms/android-34/android.jar"
 APP="$HOME/workspace/android-build/nv-cat"
 OUT="$APP/build-teste"
-APK="$HOME/workspace/your_files/NV-CAT Teste v1.63.apk"
+APK="$HOME/workspace/your_files/NV-CAT Teste v1.74.apk"
 rm -rf "$OUT"; mkdir -p "$OUT/classes" "$OUT/dex" "$OUT/gen"
 # Manifesto da variante: pacote .teste, rotulo NV-CAT Teste,
-# versao 1.63-teste/112, esquema OAuth do client de teste.
+# versao 1.74-teste/174, esquema OAuth do client de teste.
 # Desde a v1.12 oficial o manifesto base ja e target 34 (min 23)
 # com servico specialUse + permissao, entao aqui so troca
 # pacote/rotulo/versao/autoridade/esquema e poe nome completo
 # nas classes (continuam em com.christian.nvcat).
 sed -E -e 's/package="com.christian.nvcat"/package="com.christian.nvcat.teste"/' \
-    -e 's/android:versionCode="[0-9]+"/android:versionCode="163"/' \
-    -e 's/android:versionName="[^"]+"/android:versionName="1.63-teste"/' \
+    -e 's/android:versionCode="[0-9]+"/android:versionCode="174"/' \
+    -e 's/android:versionName="[^"]+"/android:versionName="1.74-teste"/' \
     -e 's/android:label="NV-CAT"/android:label="NV-CAT Teste"/' \
     -e 's/android:name=".MainActivity"/android:name="com.christian.nvcat.MainActivity"/' \
     -e 's/android:name=".NvrService"/android:name="com.christian.nvcat.NvrService"/' \
     -e 's/android:name=".BootReceiver"/android:name="com.christian.nvcat.BootReceiver"/' \
+    -e 's/android:name=".LiveVpnService"/android:name="com.christian.nvcat.LiveVpnService"/' \
     -e 's/android:name=".UpdateFileProvider"/android:name="com.christian.nvcat.UpdateFileProvider"/' \
     -e 's/android:authorities="com.christian.nvcat.updatefiles"/android:authorities="com.christian.nvcat.teste.updatefiles"/' \
     -e 's/355967520448-sfevb6vnnlch4rscgpanobfdnunt0g98/355967520448-vva632jitrurefvbv3rfm8cs02utfqd5/' \
@@ -73,12 +80,15 @@ if grep -qF '355967520448-sfevb6vnnlch4rscgpanobfdnunt0g98' "$OUT/AndroidManifes
   echo "ERRO: manifesto teste com esquema OAuth oficial" >&2; exit 1
 fi
 # Falha alto se alguma substituicao nao aconteceu.
-for esperado in 'package="com.christian.nvcat.teste"' 'android:versionCode="163"' \
-    'android:versionName="1.63-teste"' 'android:label="NV-CAT Teste"' \
+for esperado in 'package="com.christian.nvcat.teste"' 'android:versionCode="174"' \
+    'android:versionName="1.74-teste"' 'android:label="NV-CAT Teste"' \
     'android:minSdkVersion="23"' 'android:targetSdkVersion="34"' \
     'android.permission.FOREGROUND_SERVICE_SPECIAL_USE' \
     'android:foregroundServiceType="specialUse"' \
+    'android:process=":vpn"' \
+    'com.christian.nvcat.LiveVpnService' \
     'android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE' \
+    'android:extractNativeLibs="true"' \
     'android:authorities="com.christian.nvcat.teste.updatefiles"' \
     'com.googleusercontent.apps.355967520448-vva632jitrurefvbv3rfm8cs02utfqd5' \
     '/oauth2redirect'; do
@@ -95,6 +105,17 @@ javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$AJAR" \
 "$BT/d8" --lib "$AJAR" --min-api 23 --output "$OUT/dex" \
   $(find "$OUT/classes" -name '*.class')
 (cd "$OUT/dex" && zip -q "$OUT/app-unsigned.apk" classes.dex)
+# Motor VPN embutido (fase 2): compila libnvcatvpn_go.so +
+# libnvcatvpn_jni.so p/ as classes com.christian.nvcat e
+# empacota comprimido, como no VPN Teste (zipalign 4 abaixo).
+bash "$HOME/workspace/android-build/nvcat-vpn-engine/build-engine.sh" \
+  com_christian_nvcat "$OUT/lib/arm64-v8a"
+(cd "$OUT" && zip -q -r "$OUT/app-unsigned.apk" lib)
+for lib in lib/arm64-v8a/libnvcatvpn_go.so \
+    lib/arm64-v8a/libnvcatvpn_jni.so; do
+  unzip -l "$OUT/app-unsigned.apk" "$lib" >/dev/null \
+    || { echo "ERRO: APK sem $lib" >&2; exit 1; }
+done
 "$BT/zipalign" -f 4 "$OUT/app-unsigned.apk" "$OUT/app-aligned.apk"
 "$BT/apksigner" sign \
   --ks "${KS:?defina KS}" \

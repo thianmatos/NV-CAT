@@ -23,7 +23,17 @@ public class BootReceiver extends BroadcastReceiver {
         DiagLog.log("BootReceiver " + acao + ": gravacao estava "
                 + (algum ? "LIGADA, religando servico." : "desligada.")
                 + (alarme ? " Alarme de camera ativo." : ""));
-        if (!algum && !alarme) return;
+        boolean aoVivoFora = false;
+        try {
+            // enabled() roda a guarda v1.71: apos atualizar,
+            // nada religa sozinho na primeira vez.
+            aoVivoFora = LiveVpn.supported()
+                    && LiveVpn.enabled(ctx);
+        } catch (Throwable ignored) {}
+        if (aoVivoFora)
+            DiagLog.log("BootReceiver: Ao vivo de fora ligado, "
+                    + "religando espera.");
+        if (!algum && !alarme && !aoVivoFora) return;
         try {
             NvrService.startAll(ctx);
         } catch (Exception e) {

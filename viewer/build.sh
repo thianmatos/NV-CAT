@@ -1,4 +1,46 @@
+# Build NV-CAT Viewer v0.69 OFICIAL (17/12/2026, ordem do Christian): promove a linha Teste v0.57-v0.69 -- aba Ao vivo (grade/tela cheia espelhando o gravador, PTZ remoto sem senha de camera, Foto/Girar/Audio), ao vivo de fora pela rede privada embutida com descoberta do gravador, autorizacao dentro do app + tutorial na primeira abertura, RELAY DIRETO DE QUADROS aprovado em campo, correcao da reversao do PTZ, placeholder novo das Gravacoes, cache por conta. Rotulo oficial sem "Teste".
+# Build NV-CAT Viewer Teste v0.69 (17/12/2026): PTZ REVERSAO DE DIRECAO -- gesto PTZ ganha geracao/seq: thread de renovacao antiga morre ao trocar de direcao (antes acordava com held=true do gesto novo e mandava a direcao anterior), Stop carrega seq p/ o gravador ignorar Stop atrasado. Relay direto v0.68 aprovado em campo pelo Christian ("funcionando perfeitamente"); resto intacto.
+# Build NV-CAT Viewer Teste v0.68 (17/12/2026): RELAY DIRETO DE QUADROS -- grade/tela cheia decodificam Annex-B/AAC quadro a quadro do /live/quadros do gravador Teste v1.73 (LiveRelayPlayer, fila curta com descarte ate keyframe, audio AAC so na tela cheia, log de idade/fila/descartes a cada 10s); gravador antigo ou duas falhas seguidas caem p/ o segmento followGrow nesta sessao. Descoberta local/rede privada, tutorial, autorizacao, PTZ, Foto/Girar/Ocultar e design intactos.
 #!/usr/bin/env bash
+# Build NV-CAT Viewer Teste v0.67 (ordens 17/12 15:11/15:13):
+# autorizacao da rede privada dentro do app (tela explicativa no
+# design NV-CAT + Custom Tab com barra azul, pagina oficial sem
+# modificacao, volta automatica ao concluir com notificacao de
+# reserva) e tutorial do Ao vivo de fora ao abrir a aba na 1a vez
+# (passo a passo com paineis de ilustracao nativa; prints oficiais
+# entram nos paineis quando chegarem) + botao Como funciona.
+# Descobre o gravador direto na
+# lista de pares da rede privada (hostname nvcat-gravador), sem
+# depender do presence.json/Drive (campo 17/12 15:07: motor ligou e
+# autorizou, mas presence bloqueado pelo 403 de escopo). Presence
+# vira so dica/fallback; varios candidatos online sem dica mostram
+# escolha simples na caixa de sincronizacao. Log de abertura usa o
+# versionName real (antes dizia v0.65 com APK 0.66) e o Sobre nao
+# diz mais "sem ao vivo". Isolamento/auditoria/design intactos.
+# Build NV-CAT Viewer Teste v0.66: mesma correcao de causa da v1.72 do
+# gravador (campo 17/12) -- corrida de timing: VpnStatus logo apos o
+# start acessava s.lb nil (initOnce do tsnet nao rodado, Up em
+# goroutine) = panic nil deref em funcao cgo exportada = sig11+sig6.
+# Motor compartilhado: s.Start() sincrono no VpnStart antes da
+# goroutine Up, guard initDone + recover em VpnStatus e proxies
+# exportados, crumbs/stderr do Go no registro-vpn.txt. Isolamento
+# :vpn, auditoria, aba Ao vivo, placeholder e design intactos.
+# Build NV-CAT Viewer Teste v0.65: URGENTE campo 17/12 14:43 -- motor
+# VPN isolado em processo separado :vpn (VpnMotorService foreground,
+# Messenger IPC, estado em cache), processo principal nao carrega lib
+# nativa; morte do motor nao derruba o app, religa 1x, 2a morte desliga
+# e avisa honesto (protecao de loop persistida 10min). Auditoria:
+# captura de crash+breadcrumb de abertura, onDestroy fecha Ao vivo,
+# PTZ stop sequenciado antes do bye com base capturada, gate arm64
+# honesto, onTaskRemoved/onTrimMemory no servico. Aba Ao vivo,
+# placeholder novo, grade/PTZ/16:9/cache intactos.
+# Build NV-CAT Viewer Teste v0.64: motor VPN embutido (tsnet, provado em campo 17/12/2026) -- aba Ao vivo procura na rede local primeiro; sem achar, liga a rede privada (autorizacao 1a vez no navegador), le vpnIp do presence.json (Drive somente leitura, sem escrever pedido) e disca direto pro gravador via proxy local 127.0.0.1:18766. Sair da aba: bye + fecha proxies + desliga motor. API<26 nao carrega o motor (estado honesto). Ocultar painel na tela cheia agora esconde tambem voltar e pilula nome/relogio (vertical e horizontal), ficando video + Controles. Grade/PTZ/audio/16:9/cache/heartbeat intactos. Placeholder das Gravacoes vira cartao claro arredondado (referencia 17/12): logo com anel azul girando + Carregando gravacao... + subtitulo de estado + barra indeterminada no carregamento; logo + pilula Clique em Reproduzir ou arraste a Timeline + ajuda no pronto; claro/escuro responsivo. Libs arm64 comprimidas no APK.
+# Build NV-CAT Viewer Teste v0.63: proporcao 16:9 no ao vivo (prints tablet 17/12/2026) -- grade celular 2 colunas/tablet 3, celula largura explicita (weight esticava celula unica), frame 16:9 exato; tela cheia horizontal caixa 16:9 centrada letterbox, vertical cartao 16:9 explicito; transform fit-center 16:9 igual LiveView do gravador como rede de seguranca (grade+fullscreen+rotacao manual); foto recorta letterbox. PTZ/indicador/audio v0.62/estados/descoberta/cache intactos.
+# Build NV-CAT Viewer Teste v0.62: corrige ao vivo ficando mudo (campo 17/12/2026) -- na releitura do segmento em crescimento (followGrow) as amostras de audio novas nao entravam na cadeia; a thread consumia so as do parse inicial e a fila zerava ate a virada de segmento. appendGrownAudio anexa so o trecho novo com poda do ja tocado; playback de gravacoes intocado. Pad PTZ ganha indicador de pressionado igual ao gravador (circulo vermelho solido atras da seta + encolhida 0.96 enquanto segura), vertical e horizontal.
+# Build NV-CAT Viewer Teste v0.61: aba Ao vivo refeita espelhando o gravador (prints 17/12/2026) -- GRADE com cabecalho logo+Ao vivo+subtitulo, cartoes arredondados selo nome-estado honesto (ao vivo/desconectada/nao gravando via estado do LiveServer v1.68), 1 col celular / 2-3 tablet-horizontal, teto 4 decoders, celula fora da tela pausa; toque abre TELA CHEIA igual prints (vertical voltar/nome/relogio/cartao Live/status/pad/Audio/Foto pessego+Girar/dica/Ocultar; horizontal video protagonista/pilula topo esquerdo/selo embaixo esquerda/painel vidro direita Foto azul), Ocultar mantem voltar, zapear arrastando, Foto polaroid Galeria, Girar interface (segurar gira imagem), Audio liga/desliga (grade muda). Sincronizando/descoberta/heartbeat/bye/correcoes v0.60/cache por conta mantidos.
+# Build NV-CAT Viewer Teste v0.60: corrige estados falsos do Ao vivo (campo 17/12/2026) -- timeout 40s so p/ primeira imagem (rotacao nao redispara), 404/409 de segmento confirmado por ~25s antes de declarar nao gravando. Base v0.59: aba Ao vivo no estilo do gravador (ordem Christian 17/12/2026) -- nome central, carimbo, cartao video selo Live, seletor Canal N pilulas, pad PTZ circular azul (POST /live/ptz no gravador Teste v1.66, senha nunca sai do gravador), tablet video+controles lado a lado.
+# Build NV-CAT Viewer Teste v0.58: descoberta local do gravador (varredura /24 porta 8766 + handshake) quando presence.json faltar/nao responder -- teste local nao depende do Drive (campo 17/12/2026, 403 no Drive do gravador).
+# Build NV-CAT Viewer Teste v0.57: aba Ao vivo prototipo fase 1 (17/12/2026) -- Sincronizando com NV-CAT NVR, pedido Drive (readonly recusa, registrado) + direto rede local via presence.json, segmento aberto em crescimento followGrow, heartbeat/bye, fallback quase ao vivo. Pacote oficial mantido p/ OAuth (rotulo Teste nao afeta login), instala por cima.
 # Build NV-CAT Viewer v0.56: pacote proprio, instala
 # ao lado do NV-CAT. Mesma assinatura (servidor-tablet.keystore).
 export LANG=C.UTF-8 LC_ALL=C.UTF-8
@@ -9,9 +51,10 @@ BT="$HOME/workspace/android-build/sdk-manual/build-tools/android-14"
 AJAR="$HOME/workspace/android-build/sdk-manual/platforms/android-34/android.jar"
 APP="$HOME/workspace/android-build/nv-cat-viewer"
 OUT="$APP/build"
-APK="$HOME/workspace/your_files/NV-CAT Viewer v0.56.apk"
+APK="$HOME/workspace/your_files/NV-CAT Viewer v0.69.apk"
 grep -E 'package=|versionCode|versionName|label=' "$APP/AndroidManifest.xml"
 VER=$(grep -o 'versionName="[^"]*"' "$APP/AndroidManifest.xml" | cut -d'"' -f2)
+VER="${VER%-teste}"
 case "$APK" in *"v$VER.apk") ;; *) echo "ERRO: nome APK nao bate versionName $VER"; exit 1;; esac
 rm -rf "$OUT"; mkdir -p "$OUT/classes" "$OUT/dex" "$OUT/gen"
 "$BT/aapt2" compile --dir "$APP/res" -o "$OUT/res.zip"
@@ -22,7 +65,10 @@ javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$AJAR" \
   -d "$OUT/classes" $(find "$APP/src" "$OUT/gen" -name '*.java')
 "$BT/d8" --lib "$AJAR" --min-api 23 --output "$OUT/dex" \
   $(find "$OUT/classes" -name '*.class')
+bash "$HOME/workspace/android-build/nvcat-vpn-engine/build-engine.sh" \
+  com_christian_nvcat_viewer "$OUT/lib/arm64-v8a"
 (cd "$OUT/dex" && zip -q "$OUT/app-unsigned.apk" classes.dex)
+(cd "$OUT" && zip -r -q "$OUT/app-unsigned.apk" lib)
 "$BT/zipalign" -f 4 "$OUT/app-unsigned.apk" "$OUT/app-aligned.apk"
 "$BT/apksigner" sign \
   --ks "${KS:?defina KS com o caminho do keystore}" \

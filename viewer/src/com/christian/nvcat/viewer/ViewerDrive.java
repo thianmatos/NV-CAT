@@ -76,6 +76,15 @@ public class ViewerDrive {
         public boolean online, needsPassword, remoteEnabled;
         public String localUrl = "", aparelho = "", timezone = "";
         public long expiresAtMs, updatedAtMs;
+        // Prototipo ao vivo fase 1 (17/12/2026).
+        public boolean liveEnabled, liveOnline;
+        public int liveViewers, livePort;
+        public String liveIp = "";
+        // Ao vivo de fora (17/12/2026): IP privado do
+        // gravador na rede privada (motor VPN embutido em
+        // espera leve); vazio = recurso desligado la.
+        public String vpnIp = "";
+        public int vpnPort;
         public final List<Canal> canais = new ArrayList<Canal>();
     }
 
@@ -95,7 +104,34 @@ public class ViewerDrive {
 
     // Sai da conta sem apagar o convite da familia nem a pasta
     // escolhida (SAF): so os tokens/e-mail da sessao.
+    // Cache vinculado a conta (campo 17/12/2026: Viewer
+    // logado na conta nova exibia timeline da conta
+    // anterior). Trocar/sair de conta apaga indice em disco,
+    // segmentos baixados e ao vivo em cache; nunca exibir
+    // gravacao de outra conta.
+    public static void limparCacheConta(Context ctx, String motivo) {
+        apagarRecursivo(new File(ctx.getFilesDir(),
+                "index-dias-cache"));
+        apagarRecursivo(new File(ctx.getCacheDir(), "segmentos"));
+        apagarRecursivo(new File(ctx.getCacheDir(), "aovivo"));
+        DiagLog.log("Viewer cache da conta limpo (" + motivo + ").");
+    }
+
+    private static void apagarRecursivo(File f) {
+        try {
+            if (f == null || !f.exists()) return;
+            if (f.isDirectory()) {
+                File[] filhos = f.listFiles();
+                if (filhos != null)
+                    for (File filho : filhos)
+                        apagarRecursivo(filho);
+            }
+            f.delete();
+        } catch (Exception ignored) {}
+    }
+
     public static void logout(Context ctx) {
+        limparCacheConta(ctx, "sair/trocar de conta");
         prefs(ctx).edit()
                 .remove("access_token").remove("refresh_token")
                 .remove("access_expires_at").remove("email")
@@ -218,10 +254,25 @@ public class ViewerDrive {
                     + tok.optLong("expires_in", 3600) * 1000L);
             String refresh = tok.optString("refresh_token", "");
             if (!refresh.isEmpty()) e.putString("refresh_token", refresh);
+            // E-mail guardado pode ser da conta ANTERIOR:
+            // buscarEmail() desistia se ja havia um, e o cache
+            // (chaveado pelo e-mail) continuava sendo o da
+            // outra conta. Limpar antes e comparar depois.
+            String emailAntes = accountEmail(ctx);
             e.remove("pkce_verifier").remove("oauth_state")
-                    .remove("email_sem_escopo")
+                    .remove("email_sem_escopo").remove("email")
+                    .remove("convite_detectado_pasta")
+                    .remove("convite_detectado_conta")
                     .putBoolean("escopo_readonly", true).apply();
             if (loggedIn(ctx)) buscarEmail(ctx);
+            String emailAgora = accountEmail(ctx);
+            if (!emailAntes.equalsIgnoreCase(emailAgora))
+                limparCacheConta(ctx, "conta trocada no login: "
+                        + (emailAntes.isEmpty() ? "(nenhuma)"
+                                                : emailAntes)
+                        + " -> "
+                        + (emailAgora.isEmpty() ? "(desconhecida)"
+                                                 : emailAgora));
             return loggedIn(ctx);
         } catch (Exception e) {
             DiagLog.log("Viewer concluir login: " + e);
@@ -862,6 +913,13 @@ public class ViewerDrive {
         p.timezone = o.optString("timezone", "");
         p.expiresAtMs = o.optLong("expiresAtEpochMs", 0);
         p.updatedAtMs = o.optLong("updatedAtEpochMs", 0);
+        p.liveEnabled = o.optBoolean("liveEnabled", false);
+        p.liveOnline = o.optBoolean("liveOnline", false);
+        p.liveViewers = o.optInt("liveViewers", 0);
+        p.livePort = o.optInt("livePort", 0);
+        p.liveIp = o.optString("liveIp", o.optString("ip", ""));
+        p.vpnIp = o.optString("vpnIp", "");
+        p.vpnPort = o.optInt("vpnPort", 0);
         JSONArray canais = o.optJSONArray("channels");
         if (canais == null) canais = o.optJSONArray("canais");
         if (canais != null) for (int i = 0; i < canais.length(); i++) {
@@ -879,7 +937,22 @@ public class ViewerDrive {
     // imutavel). Compartilhado p/ pre-carregamento e
     // reproducao enxergarem o mesmo arquivo.
     public static File arquivoCache(Context ctx, Segmento seg) {
-        return new File(new File(ctx.getCacheDir(), "segmentos"),
+        // Subpasta por conta: segmento baixado de uma conta
+        // nunca e servido logado em outra.
+        Convite cv = conviteSalvo(ctx);
+        String chave = accountEmail(ctx) + "|"
+                + (cv == null ? "" : cv.pastaId + "|" + cv.dono);
+        String sub;
+        try {
+            byte[] h = MessageDigest.getInstance("SHA-1")
+                    .digest(chave.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < 8; i++)
+                sb.append(String.format("%02x", h[i]));
+            sub = sb.toString();
+        } catch (Exception e) { sub = "conta"; }
+        return new File(new File(new File(ctx.getCacheDir(),
+                "segmentos"), sub),
                 "canal" + seg.canal + "_" + seg.inicioMs + ".mp4");
     }
 
@@ -979,6 +1052,80 @@ public class ViewerDrive {
         }
         podarCache(dir, out);
         return out;
+    }
+
+    // Prototipo ao vivo: tenta gravar pedido-ao-vivo.json no
+    // Drive. Com o escopo atual (drive.readonly) o Google
+    // RECUSA escrita -- retorna false e o chamador pede direto
+    // na rede local (IP do presence.json). Fica pronto p/
+    // quando houver escopo de escrita (fase 2/tunel).
+    public static boolean pedirAoVivoDrive(Context ctx,
+            String viewerId) {
+        try {
+            String token = accessToken(ctx);
+            if (token == null || token.isEmpty()) return false;
+            String pasta = pastaNvCat(token);
+            if (pasta.isEmpty()) return false;
+            JSONObject req = new JSONObject();
+            req.put("requestedAtEpochMs",
+                    System.currentTimeMillis());
+            byte[] raw = new byte[12];
+            new SecureRandom().nextBytes(raw);
+            req.put("nonce", b64url(raw));
+            req.put("viewerId", viewerId == null ? "" : viewerId);
+            String id = acharArquivo(token, pasta,
+                    "pedido-ao-vivo.json");
+            if (id.isEmpty()) {
+                JSONObject meta = new JSONObject();
+                meta.put("name", "pedido-ao-vivo.json");
+                meta.put("mimeType", "application/json");
+                JSONArray parents = new JSONArray();
+                parents.put(pasta);
+                meta.put("parents", parents);
+                HttpURLConnection c = open(
+                        API + "/files?fields=id", token);
+                c.setRequestMethod("POST");
+                c.setDoOutput(true);
+                c.setRequestProperty("Content-Type",
+                        "application/json");
+                OutputStream os = c.getOutputStream();
+                os.write(meta.toString()
+                        .getBytes(StandardCharsets.UTF_8));
+                os.close();
+                int code = c.getResponseCode();
+                DiagLog.log("Ao vivo: criar pedido no Drive HTTP "
+                        + code + (code >= 400
+                        ? " (esperado com drive.readonly)" : ""));
+                if (code < 200 || code >= 300) return false;
+                id = new JSONObject(readAll(c.getInputStream()))
+                        .optString("id", "");
+                if (id.isEmpty()) return false;
+            }
+            HttpURLConnection c = open(UPLOAD + "/files/"
+                    + enc(id) + "?uploadType=media", token);
+            try {
+                c.setRequestMethod("PATCH");
+            } catch (Exception e) {
+                c = open(UPLOAD + "/files/" + enc(id)
+                        + "?uploadType=media", token);
+                c.setRequestMethod("POST");
+                c.setRequestProperty("X-HTTP-Method-Override",
+                        "PATCH");
+            }
+            c.setDoOutput(true);
+            c.setRequestProperty("Content-Type", "application/json");
+            OutputStream os = c.getOutputStream();
+            os.write(req.toString()
+                    .getBytes(StandardCharsets.UTF_8));
+            os.close();
+            int code = c.getResponseCode();
+            DiagLog.log("Ao vivo: pedido no Drive HTTP " + code);
+            return code >= 200 && code < 300;
+        } catch (Exception e) {
+            DiagLog.log("Ao vivo: pedido no Drive falhou: "
+                    + e.getClass().getSimpleName());
+            return false;
+        }
     }
 
     // Pede ativacao do site local (mesmo request-local.json do site).

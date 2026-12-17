@@ -1,5 +1,19 @@
 #!/usr/bin/env bash
 # Build OFICIAL: pacote com.christian.nvcat, nome NV-CAT.
+# v1.74 oficial (17/12/2026, ordem do Christian "Lancar ambos
+# como atualizacao oficial no github"): promove a linha Teste
+# v1.64-v1.74 -- AO VIVO DE FORA (motor de rede privada embutido
+# isolado em :vpn, transmissao acorda no pedido do Viewer e
+# desliga ~5min sem espectador, senha de camera nunca sai do
+# gravador), RELAY DIRETO DE QUADROS /live/quadros aprovado em
+# campo ("funcionando perfeitamente", atraso muito menor que o
+# caminho por segmentos), correcao da reversao de direcao do
+# PTZ (geracao por gesto + Stop/respiro ao inverter), grade
+# 16:9 com preview recortado, estados honestos por canal.
+# Alarme oficial continua so com servidor gravando (pacote
+# .teste tem o comportamento ampliado; oficial nao muda).
+# Build oficial agora empacota as libs do motor VPN igual ao
+# teste. Gravacao/identidade MAC/Drive/cap intactos.
 # v1.63 oficial (17/12/2026): editar usuario/senha da camera
 # agora vale na hora -- o loop da sessao recarrega as
 # credenciais a cada tentativa (antes a thread seguia com a
@@ -45,14 +59,16 @@ BT="$HOME/workspace/android-build/sdk-manual/build-tools/android-14"
 AJAR="$HOME/workspace/android-build/sdk-manual/platforms/android-34/android.jar"
 APP="$HOME/workspace/android-build/nv-cat"
 OUT="$APP/build"
-APK="$HOME/workspace/your_files/NV-CAT v1.63.apk"
-# Falha alto se o manifesto oficial nao for o da v1.59.
-for esperado in 'package="com.christian.nvcat"' 'android:versionCode="163"' \
-    'android:versionName="1.63"' 'android:label="NV-CAT"' \
+APK="$HOME/workspace/your_files/NV-CAT v1.74.apk"
+# Falha alto se o manifesto oficial nao for o da v1.74.
+for esperado in 'package="com.christian.nvcat"' 'android:versionCode="174"' \
+    'android:versionName="1.74"' 'android:label="NV-CAT"' \
     'android:minSdkVersion="23"' 'android:targetSdkVersion="34"' \
     'android.permission.FOREGROUND_SERVICE_SPECIAL_USE' \
     'android:foregroundServiceType="specialUse"' \
     'android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE' \
+    'android:process=":vpn"' \
+    'android:extractNativeLibs="true"' \
     'android:authorities="com.christian.nvcat.updatefiles"' \
     'com.googleusercontent.apps.355967520448-sfevb6vnnlch4rscgpanobfdnunt0g98' \
     '/oauth2redirect'; do
@@ -73,6 +89,16 @@ javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$AJAR" \
 "$BT/d8" --lib "$AJAR" --min-api 23 --output "$OUT/dex" \
   $(find "$OUT/classes" -name '*.class')
 (cd "$OUT/dex" && zip -q "$OUT/app-unsigned.apk" classes.dex)
+# Motor VPN embutido (Ao vivo de fora): mesma compilacao da
+# variante teste; sem as libs o oficial quebraria ao ligar.
+bash "$HOME/workspace/android-build/nvcat-vpn-engine/build-engine.sh" \
+  com_christian_nvcat "$OUT/lib/arm64-v8a"
+(cd "$OUT" && zip -q -r "$OUT/app-unsigned.apk" lib)
+for lib in lib/arm64-v8a/libnvcatvpn_go.so \
+    lib/arm64-v8a/libnvcatvpn_jni.so; do
+  unzip -l "$OUT/app-unsigned.apk" "$lib" >/dev/null \
+    || { echo "ERRO: APK sem $lib" >&2; exit 1; }
+done
 "$BT/zipalign" -f 4 "$OUT/app-unsigned.apk" "$OUT/app-aligned.apk"
 "$BT/apksigner" sign \
   --ks "${KS:?defina KS com o caminho do keystore}" \
