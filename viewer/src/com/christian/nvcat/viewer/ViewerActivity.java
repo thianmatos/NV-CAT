@@ -9109,6 +9109,34 @@ public class ViewerActivity extends Activity {
                 .matcher(name);
         return m.find() ? m.group(1) : "";
     }
+    // APK com libs nativas so de ABI que este aparelho nao
+    // roda e incompativel (instalador recusa). Sem libs
+    // nativas = compativel com qualquer ABI.
+    private boolean apkCompativel(java.io.File f) {
+        java.util.zip.ZipFile zip = null;
+        try {
+            zip = new java.util.zip.ZipFile(f);
+            java.util.Enumeration<? extends java.util.zip.ZipEntry>
+                    en = zip.entries();
+            boolean temLib = false;
+            while (en.hasMoreElements()) {
+                String n = en.nextElement().getName();
+                if (!n.startsWith("lib/") || !n.endsWith(".so"))
+                    continue;
+                temLib = true;
+                String abi = n.substring(4, n.indexOf('/', 4));
+                for (String sup : android.os.Build.SUPPORTED_ABIS)
+                    if (sup.equals(abi)) return true;
+            }
+            return !temLib;
+        } catch (Exception e) {
+            return false;
+        } finally {
+            try { if (zip != null) zip.close(); }
+            catch (Exception ignored) {}
+        }
+    }
+
     private java.io.File pendingDownloadedApk() {
         String ver = prefs().getString("update_pending_version", "");
         String name = prefs().getString("update_pending_name", "");
@@ -9131,6 +9159,18 @@ public class ViewerActivity extends Activity {
                 prefs().edit().putString("update_pending_version", fileVer)
                         .putString("update_pending_name", name).apply();
             ver = fileVer;
+        }
+        if (!apkCompativel(f)) {
+            DiagLog.log("Atualizacao: pendente incompativel "
+                    + "apagado arquivo=" + name);
+            try { f.delete(); } catch (Exception ignored) {}
+            prefs().edit().remove("update_pending_version")
+                    .remove("update_pending_name")
+                    .remove("update_pending_url").apply();
+            if (ver.equals(prefs().getString(
+                    "update_avail_version", "")))
+                clearCachedUpdate();
+            return null;
         }
         if (ver.isEmpty() || compareVersions(ver, appVersion()) <= 0) {
             // Ja instalada (ou desconhecida): limpa o pendente.

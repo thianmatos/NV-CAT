@@ -839,9 +839,14 @@ public class MainActivity extends Activity {
         // Site local: garante o estado pedido nos Ajustes.
         LocalSiteServer.sync(this);
         // Voltou da tela de permissao de instalacao com download
-        // pronto: abre o instalador.
-        if (pendingUpdateFile != null && canInstallPackages())
+        // pronto: abre o instalador UMA vez. Voltar do
+        // instalador em si NAO relanca (loop infinito campo
+        // 17/12/2026); o pendente fica no logo/faixa.
+        if (aguardandoPermissaoInstalar
+                && pendingUpdateFile != null && canInstallPackages()) {
+            aguardandoPermissaoInstalar = false;
             launchUpdateInstaller();
+        }
         // Voltou das configuracoes do Nao perturbe: se a permissao
         // mudou, remonta os Ajustes pra o estado Permitido/Nao
         // permitido acompanhar (campo 17/12/2026: nao mudava).
@@ -1816,6 +1821,34 @@ public class MainActivity extends Activity {
                 .matcher(name);
         return m.find() ? m.group(1) : "";
     }
+    // APK com libs nativas so de ABI que este aparelho nao
+    // roda e incompativel (instalador recusa). Sem libs
+    // nativas = compativel com qualquer ABI.
+    private boolean apkCompativel(java.io.File f) {
+        java.util.zip.ZipFile zip = null;
+        try {
+            zip = new java.util.zip.ZipFile(f);
+            java.util.Enumeration<? extends java.util.zip.ZipEntry>
+                    en = zip.entries();
+            boolean temLib = false;
+            while (en.hasMoreElements()) {
+                String n = en.nextElement().getName();
+                if (!n.startsWith("lib/") || !n.endsWith(".so"))
+                    continue;
+                temLib = true;
+                String abi = n.substring(4, n.indexOf('/', 4));
+                for (String sup : android.os.Build.SUPPORTED_ABIS)
+                    if (sup.equals(abi)) return true;
+            }
+            return !temLib;
+        } catch (Exception e) {
+            return false; // corrompido/ilegivel: nao oferece
+        } finally {
+            try { if (zip != null) zip.close(); }
+            catch (Exception ignored) {}
+        }
+    }
+
     private java.io.File pendingDownloadedApk() {
         String ver = prefs().getString("update_pending_version", "");
         String name = prefs().getString("update_pending_name", "");
@@ -1837,6 +1870,22 @@ public class MainActivity extends Activity {
                 prefs().edit().putString("update_pending_version", fileVer)
                         .putString("update_pending_name", name).apply();
             ver = fileVer;
+        }
+        if (!apkCompativel(f)) {
+            // Baixado incompativel com este aparelho (ex.: so
+            // arm64 num Android 32-bit): apaga e limpa, senao a
+            // faixa/logo oferecem instalar o impossivel para
+            // sempre. A proxima verificacao busca versao nova.
+            DiagLog.log("Atualizacao: pendente incompativel "
+                    + "apagado arquivo=" + name);
+            try { f.delete(); } catch (Exception ignored) {}
+            prefs().edit().remove("update_pending_version")
+                    .remove("update_pending_name")
+                    .remove("update_pending_url").apply();
+            if (ver.equals(prefs().getString(
+                    "update_avail_version", "")))
+                clearCachedUpdate();
+            return null;
         }
         if (ver.isEmpty() || compareVersions(ver, appVersion()) <= 0) {
             // Ja instalada (ou desconhecida): limpa o pendente.
@@ -2243,6 +2292,11 @@ public class MainActivity extends Activity {
     // arquivo no cache e instalador via provedor proprio.
     private java.io.File pendingUpdateFile;
     private String pendingUpdateUrl = "";
+    // So relanca o instalador no onResume se acabou de voltar
+    // da tela de permissao. Sem esta guarda, voltar do
+    // instalador (cancelado ou incompativel, campo A01
+    // 17/12/2026) relancava o instalador em loop infinito.
+    private boolean aguardandoPermissaoInstalar = false;
 
     private void startUpdateDownload(final String url, String assetName,
                                      final String version) {
@@ -2365,6 +2419,7 @@ public class MainActivity extends Activity {
     }
 
     private void requestInstallPermission() {
+        aguardandoPermissaoInstalar = true;
         try {
             toast("Permita instalar apps pelo NV-CAT para concluir a atualização.");
             Intent i = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,

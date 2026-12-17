@@ -109,10 +109,12 @@ javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$AJAR" \
 # libnvcatvpn_jni.so p/ as classes com.christian.nvcat e
 # empacota comprimido, como no VPN Teste (zipalign 4 abaixo).
 bash "$HOME/workspace/android-build/nvcat-vpn-engine/build-engine.sh" \
-  com_christian_nvcat "$OUT/lib/arm64-v8a"
+  com_christian_nvcat "$OUT/lib"
 (cd "$OUT" && zip -q -r "$OUT/app-unsigned.apk" lib)
 for lib in lib/arm64-v8a/libnvcatvpn_go.so \
-    lib/arm64-v8a/libnvcatvpn_jni.so; do
+    lib/arm64-v8a/libnvcatvpn_jni.so \
+    lib/armeabi-v7a/libnvcatvpn_go.so \
+    lib/armeabi-v7a/libnvcatvpn_jni.so; do
   unzip -l "$OUT/app-unsigned.apk" "$lib" >/dev/null \
     || { echo "ERRO: APK sem $lib" >&2; exit 1; }
 done

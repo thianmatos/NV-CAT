@@ -1,3 +1,4 @@
+# v1.75 oficial (17/12/2026): CORRECAO DE COMPATIBILIDADE -- v1.74 saiu so com libs arm64-v8a e o Galaxy A01 (Android 32-bit armeabi-v7a) recusou a atualizacao como incompativel. Motor VPN agora compilado e empacotado nos dois ABIs (arm64-v8a + armeabi-v7a), igual no Viewer v0.70. Nada mais muda.
 #!/usr/bin/env bash
 # Build OFICIAL: pacote com.christian.nvcat, nome NV-CAT.
 # v1.74 oficial (17/12/2026, ordem do Christian "Lancar ambos
@@ -59,10 +60,10 @@ BT="$HOME/workspace/android-build/sdk-manual/build-tools/android-14"
 AJAR="$HOME/workspace/android-build/sdk-manual/platforms/android-34/android.jar"
 APP="$HOME/workspace/android-build/nv-cat"
 OUT="$APP/build"
-APK="$HOME/workspace/your_files/NV-CAT v1.74.apk"
-# Falha alto se o manifesto oficial nao for o da v1.74.
-for esperado in 'package="com.christian.nvcat"' 'android:versionCode="174"' \
-    'android:versionName="1.74"' 'android:label="NV-CAT"' \
+APK="$HOME/workspace/your_files/NV-CAT v1.75.apk"
+# Falha alto se o manifesto oficial nao for o da v1.75.
+for esperado in 'package="com.christian.nvcat"' 'android:versionCode="175"' \
+    'android:versionName="1.75"' 'android:label="NV-CAT"' \
     'android:minSdkVersion="23"' 'android:targetSdkVersion="34"' \
     'android.permission.FOREGROUND_SERVICE_SPECIAL_USE' \
     'android:foregroundServiceType="specialUse"' \
@@ -92,10 +93,12 @@ javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$AJAR" \
 # Motor VPN embutido (Ao vivo de fora): mesma compilacao da
 # variante teste; sem as libs o oficial quebraria ao ligar.
 bash "$HOME/workspace/android-build/nvcat-vpn-engine/build-engine.sh" \
-  com_christian_nvcat "$OUT/lib/arm64-v8a"
+  com_christian_nvcat "$OUT/lib"
 (cd "$OUT" && zip -q -r "$OUT/app-unsigned.apk" lib)
 for lib in lib/arm64-v8a/libnvcatvpn_go.so \
-    lib/arm64-v8a/libnvcatvpn_jni.so; do
+    lib/arm64-v8a/libnvcatvpn_jni.so \
+    lib/armeabi-v7a/libnvcatvpn_go.so \
+    lib/armeabi-v7a/libnvcatvpn_jni.so; do
   unzip -l "$OUT/app-unsigned.apk" "$lib" >/dev/null \
     || { echo "ERRO: APK sem $lib" >&2; exit 1; }
 done
