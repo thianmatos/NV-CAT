@@ -924,7 +924,7 @@ public class ViewerActivity extends Activity {
                 t = "NV-CAT Galeria";
                 sub = "Fotos e trechos salvos · By @thianmatos";
             } else if (aba == 4) {
-                t = "NV-CAT ajustes";
+                t = "NV-CAT Ajustes";
                 sub = "By @thianmatos";
             } else {
                 t = "NV-CAT Viewer";
