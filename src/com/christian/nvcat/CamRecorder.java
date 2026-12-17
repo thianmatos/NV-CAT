@@ -315,8 +315,22 @@ public class CamRecorder {
         new Thread(new Runnable() {
             @Override public void run() {
                 String currentIp = ip;
+                String curUser = user;
+                String curPass = pass;
                 int failCount = 0;
                 while (!session.stopFlag) {
+                    // Editar a camera atualiza session.camUser/camPass,
+                    // mas esta thread nasceu com os valores antigos
+                    // capturados (campo 17/12: senha nova editada e o
+                    // canal seguiu tentando a velha). Recarrega a cada
+                    // volta do loop.
+                    if (!curPass.equals(session.camPass)
+                            || !curUser.equals(session.camUser)) {
+                        curUser = session.camUser;
+                        curPass = session.camPass;
+                        log(session, "Credenciais atualizadas pela "
+                                + "edicao; usando as novas.");
+                    }
                     boolean recordFailed = false;
                     long streamedFrames = 0;
                     if (currentIp == null || currentIp.trim().isEmpty()) {
@@ -324,7 +338,7 @@ public class CamRecorder {
                     } else {
                         long framesBefore = session.framesReceived;
                         try {
-                            record(session, ctx, name, currentIp, user, pass, stream,
+                            record(session, ctx, name, currentIp, curUser, curPass, stream,
                                     session.baseDir);
                             failCount = 0;
                         } catch (Exception e) {
@@ -346,7 +360,7 @@ public class CamRecorder {
                     if (session.stopFlag) break;
                     if (!session.wantRecord && !session.wantLive) break;
                     log(session, "Procurando a c\u00e2mera na rede para reconectar...");
-                    String found = findCameraIp(ctx, session, channel, currentIp, user, pass);
+                    String found = findCameraIp(ctx, session, channel, currentIp, curUser, curPass);
                     if (found != null && !found.isEmpty()) {
                         if (!found.equals(currentIp)) {
                             log(session, "C\u00e2mera encontrada em novo IP: " + found);

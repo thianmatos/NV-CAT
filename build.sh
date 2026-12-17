@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
 # Build OFICIAL: pacote com.christian.nvcat, nome NV-CAT.
+# v1.63 oficial (17/12/2026): editar usuario/senha da camera
+# agora vale na hora -- o loop da sessao recarrega as
+# credenciais a cada tentativa (antes a thread seguia com a
+# senha capturada no lancamento; campo: camera 3 com senha
+# nova editada e o canal tentando a velha).
 # v1.62 oficial (17/12/2026): alarme de camera desconectada --
 # com o servidor GRAVANDO, camera configurada 1h sem responder
 # dispara som de alarme + voz "Camera N desconectada" de 5 em
@@ -40,10 +45,10 @@ BT="$HOME/workspace/android-build/sdk-manual/build-tools/android-14"
 AJAR="$HOME/workspace/android-build/sdk-manual/platforms/android-34/android.jar"
 APP="$HOME/workspace/android-build/nv-cat"
 OUT="$APP/build"
-APK="$HOME/workspace/your_files/NV-CAT v1.62.apk"
+APK="$HOME/workspace/your_files/NV-CAT v1.63.apk"
 # Falha alto se o manifesto oficial nao for o da v1.59.
-for esperado in 'package="com.christian.nvcat"' 'android:versionCode="162"' \
-    'android:versionName="1.62"' 'android:label="NV-CAT"' \
+for esperado in 'package="com.christian.nvcat"' 'android:versionCode="163"' \
+    'android:versionName="1.63"' 'android:label="NV-CAT"' \
     'android:minSdkVersion="23"' 'android:targetSdkVersion="34"' \
     'android.permission.FOREGROUND_SERVICE_SPECIAL_USE' \
     'android:foregroundServiceType="specialUse"' \
