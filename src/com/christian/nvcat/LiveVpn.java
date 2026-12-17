@@ -71,11 +71,14 @@ public final class LiveVpn {
 
     public static boolean supported() {
         if (Build.VERSION.SDK_INT < 26) return false;
-        // Libs do motor sao arm64: aparelho 32-bit nao carrega
-        // (estado honesto em vez de "ligando" eterno).
+        // Motor compilado p/ arm64-v8a E armeabi-v7a (v1.75+;
+        // Galaxy A01 e 32-bit). x86/outros: estado honesto em
+        // vez de "ligando" eterno.
         try {
-            for (String abi : Build.SUPPORTED_64_BIT_ABIS)
-                if ("arm64-v8a".equals(abi)) return true;
+            for (String abi : Build.SUPPORTED_ABIS)
+                if ("arm64-v8a".equals(abi)
+                        || "armeabi-v7a".equals(abi))
+                    return true;
         } catch (Throwable ignored) {}
         return false;
     }

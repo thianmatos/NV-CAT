@@ -1,3 +1,4 @@
+# Build NV-CAT Viewer v0.71 OFICIAL (17/12/2026): trava da rede privada aceita armeabi-v7a (v0.70 instalava em 32-bit mas nao ligava o motor). Nada mais muda.
 # Build NV-CAT Viewer v0.70 OFICIAL (17/12/2026): correcao de compatibilidade -- motor VPN nos dois ABIs (arm64-v8a + armeabi-v7a); v0.69 so arm64 era incompativel com aparelhos Android 32-bit (ex.: Galaxy A01). Nada mais muda.
 # Build NV-CAT Viewer v0.69 OFICIAL (17/12/2026, ordem do Christian): promove a linha Teste v0.57-v0.69 -- aba Ao vivo (grade/tela cheia espelhando o gravador, PTZ remoto sem senha de camera, Foto/Girar/Audio), ao vivo de fora pela rede privada embutida com descoberta do gravador, autorizacao dentro do app + tutorial na primeira abertura, RELAY DIRETO DE QUADROS aprovado em campo, correcao da reversao do PTZ, placeholder novo das Gravacoes, cache por conta. Rotulo oficial sem "Teste".
 # Build NV-CAT Viewer Teste v0.69 (17/12/2026): PTZ REVERSAO DE DIRECAO -- gesto PTZ ganha geracao/seq: thread de renovacao antiga morre ao trocar de direcao (antes acordava com held=true do gesto novo e mandava a direcao anterior), Stop carrega seq p/ o gravador ignorar Stop atrasado. Relay direto v0.68 aprovado em campo pelo Christian ("funcionando perfeitamente"); resto intacto.
@@ -52,7 +53,7 @@ BT="$HOME/workspace/android-build/sdk-manual/build-tools/android-14"
 AJAR="$HOME/workspace/android-build/sdk-manual/platforms/android-34/android.jar"
 APP="$HOME/workspace/android-build/nv-cat-viewer"
 OUT="$APP/build"
-APK="$HOME/workspace/your_files/NV-CAT Viewer v0.70.apk"
+APK="$HOME/workspace/your_files/NV-CAT Viewer v0.71.apk"
 grep -E 'package=|versionCode|versionName|label=' "$APP/AndroidManifest.xml"
 VER=$(grep -o 'versionName="[^"]*"' "$APP/AndroidManifest.xml" | cut -d'"' -f2)
 VER="${VER%-teste}"

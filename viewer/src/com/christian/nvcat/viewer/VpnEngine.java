@@ -142,9 +142,12 @@ public final class VpnEngine {
         }
     };
 
+    // Motor compilado p/ arm64-v8a E armeabi-v7a (v0.70+).
     public static boolean arm64() {
         for (String abi : Build.SUPPORTED_ABIS)
-            if ("arm64-v8a".equals(abi)) return true;
+            if ("arm64-v8a".equals(abi)
+                    || "armeabi-v7a".equals(abi))
+                return true;
         return false;
     }
 
@@ -153,7 +156,7 @@ public final class VpnEngine {
         if (Build.VERSION.SDK_INT < 26)
             return "erro: Android antigo demais para a rede privada";
         if (!arm64())
-            return "erro: aparelho sem arm64, rede privada indisponivel";
+            return "erro: aparelho incompativel com a rede privada";
         long blocked = blockedUntil();
         if (blocked > System.currentTimeMillis())
             return "erro: o motor da rede privada caiu 2 vezes e foi "
