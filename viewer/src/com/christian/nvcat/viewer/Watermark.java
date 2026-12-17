@@ -64,9 +64,9 @@ public final class Watermark {
             BitmapFactory.Options opt = new BitmapFactory.Options();
             opt.inScaled = false;
             logo = BitmapFactory.decodeResource(ctx.getResources(),
-                    R.drawable.splash_white, opt);
+                    R.drawable.logo_marca, opt);
         } catch (Exception ignored) {}
-        float logoW = unit * 0.66f;
+        float logoW = unit * 0.73f;
         float x = w - margin - logoW;
         float y = h - margin - unit;
         Paint p = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
