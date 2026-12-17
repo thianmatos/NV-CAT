@@ -1,3 +1,5 @@
+# Build NV-CAT Viewer v0.78 OFICIAL (17/12/2026, ordem do Christian): colchao fluido 2s. Nada mais muda.
+# Build NV-CAT Viewer Teste v0.78 (17/12/2026): colchao fluido 1s->2s, fila 45->90, descarte 40->80 quadros / idade 3->5s, rebase -3/+4,5s (campo: cadencia nominal melhorou bastante, ainda trancos). Preco: ~2s delay, nivel Yoosee.
 # Build NV-CAT Viewer v0.77 OFICIAL (17/12/2026, ordem do Christian): pacing por cadencia nominal suavizada no ao vivo fluido. Nada mais muda.
 # Build NV-CAT Viewer Teste v0.77 (17/12/2026): pacing por cadencia nominal (EMA do intervalo entre PTS, clamp 40-100ms) em vez de PTS bruto da camera, que e irregular e reproduzia trancos mesmo com colchao de 1s (campo: melhorou um pouco, ainda tranca). Mesmo delay ~1s.
 # Build NV-CAT Viewer v0.76 OFICIAL (17/12/2026, ordem do Christian): ao vivo fluido (colchao ~1s, descarte so em atraso grande). Nada mais muda.
@@ -64,7 +66,7 @@ BT="$HOME/workspace/android-build/sdk-manual/build-tools/android-14"
 AJAR="$HOME/workspace/android-build/sdk-manual/platforms/android-34/android.jar"
 APP="$HOME/workspace/android-build/nv-cat-viewer"
 OUT="$APP/build"
-APK="$HOME/workspace/your_files/NV-CAT Viewer v0.77.apk"
+APK="$HOME/workspace/your_files/NV-CAT Viewer v0.78.apk"
 grep -E 'package=|versionCode|versionName|label=' "$APP/AndroidManifest.xml"
 VER=$(grep -o 'versionName="[^"]*"' "$APP/AndroidManifest.xml" | cut -d'"' -f2)
 VER="${VER%-teste}"

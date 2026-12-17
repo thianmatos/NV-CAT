@@ -57,7 +57,7 @@ public final class LiveRelayPlayer {
     private final Listener listener;
     private final HevcConfig cfg = new HevcConfig();
     private final ArrayBlockingQueue<Queued> queue =
-            new ArrayBlockingQueue<Queued>(45);
+            new ArrayBlockingQueue<Queued>(90);
     private final ArrayBlockingQueue<AudioQueued> audioQueue =
             new ArrayBlockingQueue<AudioQueued>(60);
 
@@ -94,7 +94,7 @@ public final class LiveRelayPlayer {
     private long nextRenderNano = 0;
     private long lastOutPtsUs = -1;
     private double intervalEmaMs = 66.7;
-    private static final long PACING_BUFFER_MS = 1000;
+    private static final long PACING_BUFFER_MS = 2000;
 
     private volatile int audioRate = 0;
     private volatile int audioChannels = 0;
@@ -217,7 +217,7 @@ public final class LiveRelayPlayer {
         // proximo). Imagem velha nao interessa ao vivo.
         // Fluido: so descarta com ~2,6s de fila (40 quadros
         // a 15fps); represada curta vira colchao, nao buraco.
-        if (queue.size() >= 40) {
+        if (queue.size() >= 80) {
             int n = queue.size();
             queue.clear();
             framesDropped += n;
@@ -343,7 +343,7 @@ public final class LiveRelayPlayer {
                 // um recente/keyframe. Abaixo disso, fluidez.
                 long ageMs = (System.nanoTime() - q.enqueueNano)
                         / 1000000L;
-                if (ageMs > 3000L && !q.key && !noIdrKnown) {
+                if (ageMs > 5000L && !q.key && !noIdrKnown) {
                     framesDropped++;
                     sawKeyFrame = false;
                     queue.clear();
@@ -417,8 +417,8 @@ public final class LiveRelayPlayer {
             }
             lastOutPtsUs = ptsUs;
             if (nextRenderNano == 0
-                    || nextRenderNano < nowNano - 1500L * 1000000L
-                    || nextRenderNano > nowNano + 2500L * 1000000L) {
+                    || nextRenderNano < nowNano - 3000L * 1000000L
+                    || nextRenderNano > nowNano + 4500L * 1000000L) {
                 nextRenderNano = nowNano
                         + PACING_BUFFER_MS * 1000000L;
             }
@@ -523,7 +523,7 @@ public final class LiveRelayPlayer {
                 if (q != null) {
                     // Audio muito atras do video: descarta.
                     if (lastCaptureMs > 0 && q.captureMs > 0
-                            && q.captureMs < lastCaptureMs - 2500L) {
+                            && q.captureMs < lastCaptureMs - 4500L) {
                         audioDropped++;
                     } else {
                         int inIndex = c.dequeueInputBuffer(20000);
