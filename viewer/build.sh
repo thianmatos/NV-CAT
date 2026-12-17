@@ -1,3 +1,4 @@
+# Build NV-CAT Viewer v0.88 OFICIAL (17/12/2026): foto ampliada p/ 1920 de largura antes da marca dagua.
 # Build NV-CAT Viewer v0.87 OFICIAL (17/12/2026): logo original PNG transparente na marca dagua (via ZIP do Christian).
 # Build NV-CAT Viewer v0.86 OFICIAL (17/12/2026): logo da marca dagua reconstruido em alta definicao (contornos solidos).
 # Build NV-CAT Viewer v0.85 OFICIAL (17/12/2026, ordem do Christian): novo logo na marca dagua foto/trecho, tamanho maior mantido.
@@ -79,7 +80,7 @@ BT="$HOME/workspace/android-build/sdk-manual/build-tools/android-14"
 AJAR="$HOME/workspace/android-build/sdk-manual/platforms/android-34/android.jar"
 APP="$HOME/workspace/android-build/nv-cat-viewer"
 OUT="$APP/build"
-APK="$HOME/workspace/your_files/NV-CAT Viewer v0.87.apk"
+APK="$HOME/workspace/your_files/NV-CAT Viewer v0.88.apk"
 grep -E 'package=|versionCode|versionName|label=' "$APP/AndroidManifest.xml"
 VER=$(grep -o 'versionName="[^"]*"' "$APP/AndroidManifest.xml" | cut -d'"' -f2)
 VER="${VER%-teste}"

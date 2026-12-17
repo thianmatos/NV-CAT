@@ -42,7 +42,18 @@ public final class Watermark {
     // ---------- foto ----------
     public static Bitmap applyToPhoto(Bitmap src, Context ctx) {
         if (src == null) return null;
-        Bitmap out = src.copy(Bitmap.Config.ARGB_8888, true);
+        // A foto vem do TextureView no tamanho da tela (menor que
+        // os 1920x1080 da gravacao); amplia para Full HD antes da
+        // marca para o logo sair nitido (Christian, 17/12/2026).
+        Bitmap base = src;
+        if (src.getWidth() > 0 && src.getWidth() < 1920) {
+            int nh = Math.max(1, Math.round(
+                    src.getHeight() * 1920f / src.getWidth()));
+            Bitmap scaled = Bitmap.createScaledBitmap(
+                    src, 1920, nh, true);
+            if (scaled != null) base = scaled;
+        }
+        Bitmap out = base.copy(Bitmap.Config.ARGB_8888, true);
         if (out == null) return src;
         Canvas c = new Canvas(out);
         drawMark(c, out.getWidth(), out.getHeight(), ctx);
