@@ -50,7 +50,7 @@ public final class Watermark {
     }
 
     private static void drawMark(Canvas c, int w, int h, Context ctx) {
-        float unit = Math.max(28f, h * 0.11f); // altura do logo
+        float unit = Math.max(34f, h * 0.14f); // altura do logo (um tiquito maior, Christian 17/12)
         float margin = Math.max(10f, w * 0.018f);
         Bitmap logo = null;
         try {
