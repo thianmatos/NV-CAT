@@ -85,9 +85,15 @@ public final class LiveRelayPlayer {
 
     private MediaCodec codec;
     private Thread pumpThread;
-    // Ritmo de exibicao: base PTS->relogio monotono.
-    private long renderBasePtsUs = -1;
-    private long renderBaseNano = 0;
+    // Ritmo de exibicao por CADENCIA NOMINAL (v0.77): o PTS
+    // da camera e irregular (dejitter das gravacoes mede
+    // anomalias de centenas de ms); agendar pelo PTS bruto
+    // reproduzia o tranco. Agora cada quadro sai no
+    // compasso medio estimado (EMA do intervalo, clamp
+    // 40-100ms), igual ao dejitter do player de gravacoes.
+    private long nextRenderNano = 0;
+    private long lastOutPtsUs = -1;
+    private double intervalEmaMs = 66.7;
     private static final long PACING_BUFFER_MS = 1000;
 
     private volatile int audioRate = 0;
@@ -396,25 +402,28 @@ public final class LiveRelayPlayer {
             synchronized (this) {
                 if (gen != codecGeneration || c != codec) return;
             }
-            // Agenda a exibicao pelo PTS + colchao: rajada
-            // vira compasso; se atrasar demais, rebaseia
-            // (nunca acumula atraso sem fim).
+            // Agenda na cadencia nominal + colchao de 1s:
+            // rajada e PTS torto viram compasso; se atrasar
+            // ou adiantar demais, rebaseia (sem acumular).
             long nowNano = System.nanoTime();
             long ptsUs = info.presentationTimeUs;
-            if (renderBasePtsUs < 0 || ptsUs < renderBasePtsUs) {
-                renderBasePtsUs = ptsUs;
-                renderBaseNano = nowNano
+            if (lastOutPtsUs > 0 && ptsUs > lastOutPtsUs) {
+                double deltaMs = (ptsUs - lastOutPtsUs) / 1000.0;
+                if (deltaMs >= 20 && deltaMs <= 250)
+                    intervalEmaMs = intervalEmaMs * 0.92
+                            + deltaMs * 0.08;
+                intervalEmaMs = Math.max(40,
+                        Math.min(100, intervalEmaMs));
+            }
+            lastOutPtsUs = ptsUs;
+            if (nextRenderNano == 0
+                    || nextRenderNano < nowNano - 1500L * 1000000L
+                    || nextRenderNano > nowNano + 2500L * 1000000L) {
+                nextRenderNano = nowNano
                         + PACING_BUFFER_MS * 1000000L;
             }
-            long targetNano = renderBaseNano
-                    + (ptsUs - renderBasePtsUs) * 1000L;
-            if (targetNano < nowNano - 1500L * 1000000L
-                    || targetNano > nowNano + 2500L * 1000000L) {
-                renderBasePtsUs = ptsUs;
-                renderBaseNano = nowNano
-                        + PACING_BUFFER_MS * 1000000L;
-                targetNano = renderBaseNano;
-            }
+            long targetNano = nextRenderNano;
+            nextRenderNano += (long) (intervalEmaMs * 1000000.0);
             c.releaseOutputBuffer(outIndex, targetNano);
             framesOut++;
             lastDecodedAt = System.currentTimeMillis();
