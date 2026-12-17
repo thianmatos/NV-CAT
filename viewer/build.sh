@@ -1,3 +1,5 @@
+# Build NV-CAT Viewer v0.73 OFICIAL (17/12/2026, ordem do Christian): corrige crash ao Minimizar tela cheia das Gravacoes (paginas [4]->[5]). Nada mais muda.
+# Build NV-CAT Viewer Teste v0.73 (17/12/2026): corrige crash ao Minimizar a tela cheia das Gravacoes -- buildTelaCheia recriava paginas com [4] (antes da aba Ao vivo) e o buildUi ao sair acessava paginas[4] (ArrayIndexOutOfBounds, app fechava; video+log tablet). Agora [5]. Nada mais muda.
 # Build NV-CAT Viewer v0.72 OFICIAL (17/12/2026, ordem do Christian): placeholder das Gravacoes cobre o video inteiro (fundo opaco cantos retos + clipToOutline na caixa); video nao vaza mais pelos cantos no carregamento. Nada mais muda.
 # Build NV-CAT Viewer Teste v0.72 (17/12/2026): placeholder das Gravacoes cobre o video inteiro -- fundo opaco de cantos retos + caixa de video com clipToOutline arredondado; antes o video atras vazava pelos cantos/bordas durante o carregamento (prints tablet). Nada mais muda.
 # Build NV-CAT Viewer v0.71 OFICIAL (17/12/2026): trava da rede privada aceita armeabi-v7a (v0.70 instalava em 32-bit mas nao ligava o motor). Nada mais muda.
@@ -55,7 +57,7 @@ BT="$HOME/workspace/android-build/sdk-manual/build-tools/android-14"
 AJAR="$HOME/workspace/android-build/sdk-manual/platforms/android-34/android.jar"
 APP="$HOME/workspace/android-build/nv-cat-viewer"
 OUT="$APP/build"
-APK="$HOME/workspace/your_files/NV-CAT Viewer v0.72.apk"
+APK="$HOME/workspace/your_files/NV-CAT Viewer v0.73.apk"
 grep -E 'package=|versionCode|versionName|label=' "$APP/AndroidManifest.xml"
 VER=$(grep -o 'versionName="[^"]*"' "$APP/AndroidManifest.xml" | cut -d'"' -f2)
 VER="${VER%-teste}"

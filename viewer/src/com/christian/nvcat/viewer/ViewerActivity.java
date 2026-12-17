@@ -5449,7 +5449,12 @@ public class ViewerActivity extends Activity {
 
     private void buildTelaCheia() {
         // Referencias da tela normal nao existem aqui.
-        paginas = new LinearLayout[4];
+        // 5 abas (Home/Ao vivo/Gravacoes/Galeria/Ajustes):
+        // com [4] o buildUi ao sair da tela cheia acessava
+        // paginas[4] e o app fechava no Minimizar (crash
+        // ArrayIndexOutOfBounds length=4 index=4, campo
+        // tablet 17/12/2026).
+        paginas = new LinearLayout[5];
         navBar = null;
         channelRow = null;
         timeline = null;
