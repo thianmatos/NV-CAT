@@ -735,6 +735,17 @@ public class MainActivity extends Activity {
         startReachabilityProbe();
         registerUpdateReceiver();
         showSplash();
+        handler.postDelayed(alarmPopupTick, 2500);
+        // Monitor do alarme sempre vivo com o app aberto (oficial:
+        // so canais gravando; teste: configurados, gravando ou
+        // nao). Campo 17/12: camera cadastrada depois da abertura
+        // nunca entrava no monitoramento porque o servico nao
+        // tinha sido iniciado.
+        CameraAlarm.start(this);
+        if (CameraAlarm.testBuild(this) && CameraAlarm.enabled(this)
+                && CameraAlarm.hasConfigured(this)) {
+            try { NvrService.startAll(this); } catch (Exception ignored) {}
+        }
         // Verificacao silenciosa no maximo 1x/dia, depois do splash.
         handler.postDelayed(new Runnable() {
             @Override public void run() { maybeSilentUpdateCheck(); }
@@ -811,12 +822,25 @@ public class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        CameraAlarm.appForeground = true;
         // Site local: garante o estado pedido nos Ajustes.
         LocalSiteServer.sync(this);
         // Voltou da tela de permissao de instalacao com download
         // pronto: abre o instalador.
         if (pendingUpdateFile != null && canInstallPackages())
             launchUpdateInstaller();
+        // Voltou das configuracoes do Nao perturbe: se a permissao
+        // mudou, remonta os Ajustes pra o estado Permitido/Nao
+        // permitido acompanhar (campo 17/12/2026: nao mudava).
+        if (screen == 3 && lastDndOk != null
+                && lastDndOk != CameraAlarm.dndAccessGranted(this)) {
+            showScreen(3);
+        }
+    }
+
+    @Override protected void onPause() {
+        CameraAlarm.appForeground = false;
+        super.onPause();
     }
 
     // ---------- splash v0.2 (tamanho aprovado) ----------
@@ -837,6 +861,27 @@ public class MainActivity extends Activity {
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(logoW, logoH);
         lp.gravity = Gravity.CENTER;
         root.addView(logo, lp);
+        if (getPackageName().endsWith(".teste")) {
+            TextView teste = text("Versão teste", 17,
+                    Color.rgb(198, 40, 40), true);
+            teste.setPadding(dp(18), dp(7), dp(18), dp(7));
+            GradientDrawable pill = new GradientDrawable();
+            pill.setColor(dark ? Color.rgb(60, 24, 24) : Color.rgb(255, 235, 238));
+            pill.setCornerRadius(dp(999));
+            pill.setStroke(dp(1), Color.rgb(198, 40, 40));
+            teste.setBackground(pill);
+            FrameLayout.LayoutParams tp = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            tp.gravity = Gravity.CENTER_HORIZONTAL | Gravity.BOTTOM;
+            tp.bottomMargin = dp(96);
+            root.addView(teste, tp);
+            if (!MemProfile.low()) {
+                teste.setAlpha(0f);
+                teste.animate().alpha(1f).setStartDelay(450)
+                        .setDuration(700).start();
+            }
+        }
         TextView credits = text("By @thianmatos", 14, muted(), false);
         FrameLayout.LayoutParams cp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -2509,7 +2554,14 @@ public class MainActivity extends Activity {
                         ed.putBoolean("ch" + c + "_record", false);
                     ed.commit();
                     CamRecorder.stopAllSessions();
-                    stopService(new Intent(MainActivity.this, NvrService.class));
+                    // Alarme continua monitorando mesmo sem gravar.
+                    if (CameraAlarm.testBuild(MainActivity.this)
+                            && CameraAlarm.enabled(MainActivity.this)
+                            && CameraAlarm.hasConfigured(MainActivity.this)) {
+                        NvrService.startAll(MainActivity.this);
+                    } else {
+                        stopService(new Intent(MainActivity.this, NvrService.class));
+                    }
                     DiagLog.log("Gravacao DESLIGADA pelo botao unico: "
                             + "todos os canais, sessoes e servico parados.");
                     toast("Gravação parada. Segmentos fechados ficam disponíveis.");
@@ -4342,7 +4394,15 @@ public class MainActivity extends Activity {
                         + " gravacao=" + keepRecord
                         + (isNew ? " (herdou o estado global)" : " (edicao preservou)"));
                 if (keepRecord) NvrService.startAll(MainActivity.this);
-                else {
+                else if (CameraAlarm.testBuild(MainActivity.this)
+                        && CameraAlarm.enabled(MainActivity.this)) {
+                    // Teste: servico monitor do alarme mesmo sem gravar.
+                    CameraAlarm.start(MainActivity.this);
+                    try { NvrService.startAll(MainActivity.this); }
+                    catch (Exception ignored) {}
+                    CamRecorder.stopRecording(ch);
+                    probeReachability(true);
+                } else {
                     // Sem sessao: so a sonda leve marca online na rede.
                     CamRecorder.stopRecording(ch);
                     probeReachability(true);
@@ -9224,6 +9284,9 @@ public class MainActivity extends Activity {
         LinearLayout localSiteBox = cardBox(card());
         content.addView(localSiteBox, matchWrap(14));
         buildLocalSitePanel(localSiteBox);
+        LinearLayout alarmBox = cardBox(card());
+        content.addView(alarmBox, matchWrap(14));
+        buildAlarmPanel(alarmBox);
         Button diagBtn2 = oneLine(pillButton("Diagnóstico", Color.rgb(220,235,248), Color.rgb(36,54,77)), 16);
         diagBtn2.setTag("settings_diag");
         setBtnIconColor(diagBtn2, R.drawable.ic_diag);
@@ -9245,6 +9308,356 @@ public class MainActivity extends Activity {
                 + "com identidade por MAC + prova de senha.\n"
                 + "By @thianmatos",
                 14, muted(), false));
+    }
+
+
+
+    // Janela popup do alarme (referencia do Christian,
+    // 17/12/2026): cartao arredondado sobre fundo escurecido,
+    // X no canto, titulo com numero + MAC da camera, subtitulo
+    // vermelho, sino branco em circulo vermelho e pilula
+    // "Deslize para direita para desligar". Responsiva: largura
+    // ate 92% da tela (teto 520dp no tablet), altura com rolagem
+    // em tela baixa/pequena, texto quebra sem cortar. Claro e
+    // escuro. X fecha so a janela (alarme continua e a janela
+    // volta no proximo ciclo); deslizar desliga o alarme.
+    private Dialog alarmPopup;
+    private Boolean lastDndOk;
+    private int alarmDismissedCycle = -1;
+    private final Runnable alarmPopupTick = new Runnable() {
+        @Override public void run() {
+            try {
+                if (CameraAlarm.isAlarmActive()) {
+                    if ((alarmPopup == null || !alarmPopup.isShowing())
+                            && CameraAlarm.cycleCount() != alarmDismissedCycle
+                            && !isFinishing()) {
+                        showAlarmPopup();
+                    }
+                } else if (alarmPopup != null && alarmPopup.isShowing()) {
+                    alarmPopup.dismiss();
+                }
+            } catch (Exception ignored) {}
+            handler.postDelayed(this, 1500);
+        }
+    };
+
+    private void showAlarmPopup() {
+        final boolean dark = isDark();
+        final Dialog dialog = new Dialog(this);
+        alarmPopup = dialog;
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        dialog.setCancelable(true);
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setBackgroundDrawable(
+                    new ColorDrawable(Color.TRANSPARENT));
+            dialog.getWindow().setDimAmount(0.55f);
+        }
+        int screenW = getResources().getDisplayMetrics().widthPixels;
+        int screenH = getResources().getDisplayMetrics().heightPixels;
+        int cardW = Math.min((int) (screenW * 0.92f), dp(520));
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(24), dp(18), dp(24), dp(24));
+        GradientDrawable cardBg = new GradientDrawable();
+        cardBg.setColor(dark ? Color.rgb(24, 34, 54) : Color.rgb(234, 242, 251));
+        cardBg.setCornerRadius(dp(28));
+        card.setBackground(cardBg);
+
+        TextView close = text("\u2715", 22,
+                dark ? Color.rgb(200, 212, 230) : Color.rgb(40, 50, 65), false);
+        close.setGravity(Gravity.END);
+        close.setPadding(dp(10), dp(4), dp(2), dp(4));
+        close.setContentDescription("Fechar janela do alarme");
+        close.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                alarmDismissedCycle = CameraAlarm.cycleCount();
+                dialog.dismiss();
+            }
+        });
+        card.addView(close, matchWrap(0));
+
+        StringBuilder title = new StringBuilder();
+        for (Integer ch : CameraAlarm.alarmingChannels()) {
+            if (title.length() > 0) title.append("\n");
+            title.append("Câmera ").append(ch + 1);
+            String mac = CameraAlarm.macFor(this, ch);
+            if (!mac.isEmpty()) title.append(" (MAC ").append(mac).append(")");
+            title.append(" desconectada");
+        }
+        TextView titleView = text(title.toString(), 25,
+                dark ? Color.WHITE : Color.rgb(16, 28, 45), true);
+        titleView.setGravity(Gravity.CENTER);
+        card.addView(titleView, matchWrap(6));
+
+        TextView sub = text("Verifique a causa e corrija", 16,
+                dark ? Color.rgb(255, 138, 128) : Color.rgb(183, 60, 60), false);
+        sub.setGravity(Gravity.CENTER);
+        card.addView(sub, matchWrap(8));
+
+        int bellSize = screenH < dp(620) ? dp(88) : dp(124);
+        FrameLayout bell = new FrameLayout(this);
+        GradientDrawable bellBg = new GradientDrawable();
+        bellBg.setShape(GradientDrawable.OVAL);
+        bellBg.setColor(Color.rgb(229, 32, 32));
+        bell.setBackground(bellBg);
+        ImageView bellIcon = new ImageView(this);
+        bellIcon.setImageResource(R.drawable.ic_bell);
+        int iconSize = (int) (bellSize * 0.52f);
+        FrameLayout.LayoutParams iconLp = new FrameLayout.LayoutParams(iconSize, iconSize);
+        iconLp.gravity = Gravity.CENTER;
+        bell.addView(bellIcon, iconLp);
+        LinearLayout.LayoutParams bellLp = new LinearLayout.LayoutParams(bellSize, bellSize);
+        bellLp.gravity = Gravity.CENTER_HORIZONTAL;
+        bellLp.topMargin = dp(24);
+        card.addView(bell, bellLp);
+
+        // Pilula deslize-para-desligar.
+        final FrameLayout slide = new FrameLayout(this);
+        GradientDrawable slideBg = new GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                new int[]{Color.rgb(229, 32, 32), Color.rgb(140, 74, 74)});
+        slideBg.setCornerRadius(dp(999));
+        slide.setBackground(slideBg);
+        TextView slideText = text("Deslize para direita\npara desligar", 16,
+                Color.WHITE, false);
+        slideText.setGravity(Gravity.CENTER);
+        FrameLayout.LayoutParams stLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        stLp.gravity = Gravity.CENTER;
+        stLp.leftMargin = dp(76);
+        stLp.rightMargin = dp(52);
+        slide.addView(slideText, stLp);
+        TextView chevrons = text("\u203a\u203a\u203a", 24,
+                Color.argb(170, 255, 255, 255), true);
+        FrameLayout.LayoutParams chLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        chLp.gravity = Gravity.END | Gravity.CENTER_VERTICAL;
+        chLp.rightMargin = dp(16);
+        slide.addView(chevrons, chLp);
+        final FrameLayout thumb = new FrameLayout(this);
+        GradientDrawable thumbBg = new GradientDrawable();
+        thumbBg.setShape(GradientDrawable.OVAL);
+        thumbBg.setColor(Color.WHITE);
+        thumb.setBackground(thumbBg);
+        TextView arrow = text("\u2192", 26, Color.rgb(198, 40, 40), true);
+        arrow.setGravity(Gravity.CENTER);
+        thumb.addView(arrow, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        FrameLayout.LayoutParams thumbLp = new FrameLayout.LayoutParams(dp(60), dp(60));
+        thumbLp.gravity = Gravity.START | Gravity.CENTER_VERTICAL;
+        thumbLp.leftMargin = dp(6);
+        slide.addView(thumb, thumbLp);
+        LinearLayout.LayoutParams slideLp = matchWrap(28);
+        slideLp.height = dp(72);
+        card.addView(slide, slideLp);
+
+        final float[] downX = new float[1];
+        View.OnTouchListener drag = new View.OnTouchListener() {
+            @Override public boolean onTouch(View v, MotionEvent e) {
+                int maxX = Math.max(1, slide.getWidth() - dp(72));
+                if (e.getAction() == MotionEvent.ACTION_DOWN) {
+                    downX[0] = e.getRawX() - thumb.getTranslationX();
+                    return true;
+                } else if (e.getAction() == MotionEvent.ACTION_MOVE) {
+                    float x = e.getRawX() - downX[0];
+                    thumb.setTranslationX(Math.max(0, Math.min(maxX, x)));
+                    return true;
+                } else if (e.getAction() == MotionEvent.ACTION_UP
+                        || e.getAction() == MotionEvent.ACTION_CANCEL) {
+                    if (thumb.getTranslationX() > maxX * 0.7f) {
+                        CameraAlarm.manualOff();
+                        dialog.dismiss();
+                    } else {
+                        thumb.animate().translationX(0).setDuration(220).start();
+                    }
+                    return true;
+                }
+                return false;
+            }
+        };
+        thumb.setOnTouchListener(drag);
+        slide.setOnTouchListener(drag);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(card);
+        dialog.setContentView(scroll, new ViewGroup.LayoutParams(
+                cardW, ViewGroup.LayoutParams.WRAP_CONTENT));
+        dialog.show();
+        if (dialog.getWindow() != null) {
+            android.view.WindowManager.LayoutParams attrs =
+                    dialog.getWindow().getAttributes();
+            attrs.y = dp(36);
+            dialog.getWindow().setAttributes(attrs);
+            dialog.getWindow().setLayout(cardW,
+                    Math.min(ViewGroup.LayoutParams.WRAP_CONTENT,
+                            (int) (screenH * 0.92f)));
+        }
+    }
+
+    // Alarme de camera desconectada (17/12/2026): 1 hora sem
+    // reconectar -> som de alarme, pausa, voz com o numero da
+    // camera, repetindo de 5 em 5 minutos ate desligar na mao.
+    // Reconectou: para sozinho e fala "Camera N reconectada".
+    private void buildAlarmPanel(LinearLayout box) {
+        box.addView(text("Alarme de câmera desconectada", 17, fg(), true));
+        box.addView(text("Se uma câmera configurada ficar 1 hora sem "
+                + "reconectar, o gravador toca um alarme, pausa e fala "
+                + "\"Câmera tal desconectada\", repetindo de 5 em 5 "
+                + "minutos até desligar manualmente. Se ela reconectar, "
+                + "o alarme para sozinho e fala \"Câmera tal reconectada\". "
+                + "O som usa o canal de alarme, igual ao despertador: "
+                + "fura o silencioso e o Não perturbe comum.",
+                13, muted(), false), matchWrap(6));
+        box.addView(text(CameraAlarm.statusText(this), 14,
+                CameraAlarm.isAlarmActive() ? Color.rgb(183, 28, 28) : fg(),
+                CameraAlarm.isAlarmActive()), matchWrap(10));
+
+        final boolean on = prefs().getBoolean("alarm_enabled", true);
+        Button toggle = oneLine(pillButton(on ? "Alarme ligado" : "Alarme desligado",
+                on ? Color.rgb(46, 125, 50) : neutralSurface(),
+                on ? Color.WHITE : fg()), 15);
+        toggle.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                prefs().edit().putBoolean("alarm_enabled", !on).apply();
+                if (on) CameraAlarm.manualOff();
+                showScreen(3);
+            }
+        });
+        box.addView(toggle, matchWrap(12));
+
+        box.addView(text("Tempo desconectada até alarmar", 14, fg(), true),
+                matchWrap(14));
+        LinearLayout row1 = new LinearLayout(this);
+        row1.setOrientation(LinearLayout.HORIZONTAL);
+        row1.setPadding(0, dp(8), 0, 0);
+        final long[] thVals = {60_000L, 600_000L, 3600_000L};
+        String[] thNames = {"1 min (teste)", "10 min", "1 hora"};
+        long thCur = prefs().getLong("alarm_threshold_ms", 3600_000L);
+        for (int i = 0; i < thVals.length; i++) {
+            final long val = thVals[i];
+            Button b = oneLine(pillButton(thNames[i],
+                    thCur == val ? Color.BLACK : neutralSurface(),
+                    thCur == val ? Color.WHITE : fg()), 13);
+            b.setPadding(dp(4), dp(8), dp(4), dp(8));
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    prefs().edit().putLong("alarm_threshold_ms", val).apply();
+                    showScreen(3);
+                }
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) lp.leftMargin = dp(8);
+            row1.addView(b, lp);
+        }
+        box.addView(row1);
+
+        box.addView(text("Repetição do alarme", 14, fg(), true), matchWrap(14));
+        LinearLayout row2 = new LinearLayout(this);
+        row2.setOrientation(LinearLayout.HORIZONTAL);
+        row2.setPadding(0, dp(8), 0, 0);
+        final long[] rpVals = {30_000L, 300_000L};
+        String[] rpNames = {"30s (teste)", "5 minutos"};
+        long rpCur = prefs().getLong("alarm_repeat_ms", 300_000L);
+        for (int i = 0; i < rpVals.length; i++) {
+            final long val = rpVals[i];
+            Button b = oneLine(pillButton(rpNames[i],
+                    rpCur == val ? Color.BLACK : neutralSurface(),
+                    rpCur == val ? Color.WHITE : fg()), 13);
+            b.setPadding(dp(4), dp(8), dp(4), dp(8));
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    prefs().edit().putLong("alarm_repeat_ms", val).apply();
+                    showScreen(3);
+                }
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) lp.leftMargin = dp(8);
+            row2.addView(b, lp);
+        }
+        box.addView(row2);
+
+        Button test = oneLine(pillButton("Testar som e voz agora",
+                Color.rgb(198, 40, 40), Color.WHITE), 15);
+        test.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                CameraAlarm.testNow(MainActivity.this);
+            }
+        });
+        box.addView(test, matchWrap(14));
+
+        // Botao + estado ao lado (Christian, 17/12/2026): sem a
+        // permissao, "Não permitido"; com ela, botao verde e
+        // "Permitido" ao lado. Tela estreita: empilha.
+        final boolean dndOk = CameraAlarm.dndAccessGranted(this);
+        lastDndOk = dndOk;
+        Button dnd = pillButton(dndOk
+                        ? "Não perturbe: alarme autorizado a furar"
+                        : "Permitir furar o Não perturbe (silêncio total)",
+                dndOk ? Color.rgb(46, 125, 50) : neutralSurface(),
+                dndOk ? Color.WHITE : fg());
+        dnd.setTextSize(14);
+        dnd.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (!CameraAlarm.dndAccessGranted(MainActivity.this)) {
+                    try {
+                        startActivity(new Intent(
+                                android.provider.Settings
+                                        .ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS));
+                    } catch (Exception ignored) {}
+                }
+            }
+        });
+        TextView dndState = text(dndOk ? "Permitido" : "Não permitido", 14,
+                dndOk ? Color.rgb(46, 125, 50) : Color.rgb(198, 40, 40), true);
+        dndState.setGravity(Gravity.CENTER);
+        dndState.setPadding(dp(14), dp(10), dp(14), dp(10));
+        GradientDrawable stateBg = new GradientDrawable();
+        stateBg.setCornerRadius(dp(999));
+        stateBg.setColor(dndOk ? Color.rgb(232, 245, 233)
+                : Color.rgb(255, 235, 238));
+        stateBg.setStroke(dp(1), dndOk ? Color.rgb(46, 125, 50)
+                : Color.rgb(198, 40, 40));
+        dndState.setBackground(stateBg);
+        int widthDp = (int) (getResources().getDisplayMetrics().widthPixels
+                / getResources().getDisplayMetrics().density);
+        LinearLayout dndRow = new LinearLayout(this);
+        dndRow.setOrientation(widthDp < 430
+                ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
+        dndRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams dndLp = widthDp < 430
+                ? matchWrap(0)
+                : new LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        dndRow.addView(dnd, dndLp);
+        LinearLayout.LayoutParams stateLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        if (widthDp < 430) {
+            stateLp.gravity = Gravity.CENTER_HORIZONTAL;
+            stateLp.topMargin = dp(8);
+        } else {
+            stateLp.leftMargin = dp(10);
+        }
+        dndRow.addView(dndState, stateLp);
+        box.addView(dndRow, matchWrap(10));
+
+        if (CameraAlarm.isAlarmActive()) {
+            Button off = oneLine(pillButton("Desligar alarme manualmente",
+                    Color.rgb(33, 33, 33), Color.WHITE), 15);
+            off.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    CameraAlarm.manualOff();
+                    showScreen(3);
+                }
+            });
+            box.addView(off, matchWrap(10));
+        }
     }
 
     // ---------- Escolha de armazenamento (sistema do Meu Android NAS) ----------

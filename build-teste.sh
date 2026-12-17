@@ -2,7 +2,7 @@
 # Variante de TESTE: mesmo codigo-fonte, pacote/nome separados para
 # nao atrapalhar o NV-CAT instalado. O build oficial (GitHub) usa
 # build.sh com pacote com.christian.nvcat e nome NV-CAT.
-# v1.12-teste (14/12/2026): site local SOB DEMANDA + presenca (fase 1 do site companheiro aprovado, ajuste do Christian) -- servidor local so liga quando o site principal (login Google) pede: site grava request-local.json {requestedAtEpochMs, nonce} na pasta NV-CAT do Drive, app confere a cada ~60s (so Drive conectado + ativacao permitida, ligada por padrao nos Ajustes; falha = backoff ate 15min), pedido fresco (<5min, nonce novo) liga e presence.json sai {online, localUrl, expiresAtEpochMs, nonce ecoado, mode}; desliga sozinho apos 30min sem acesso local (teto 2h) com presence offline final; sem senha nao liga e presenca avisa needsPassword (criar a senha ativa pedido pendente fresco); interruptor manual continua como override/teste sem expiracao; heartbeat de presenca so com servidor ligado. LocalSiteServer.java isolado, porta 8765, pagina embutida com timeline do dia (zoom 24h/6h/1h/10min, barra puxadora relativa, velocidades 0.5/1/2/4, aviso H.265) servindo SO gravacoes locais (senha so hash com sal, sessao 12h, limite de tentativas; manifesto JSON inicio/fim real epoch ms; segmento por id opaco com HTTP Range e protecao contra traversal; nunca nuvem/Drive no servidor local). index.json com fileId/canal/inicio/fim/bytes/codec dos segmentos enviados da v1.12 em diante (upload guarda fileId; teto remove do manifesto). Polling/heartbeat isolados: nao tocam fila/gravacao, falha so loga. Gravacao/Drive/PTZ/galeria/timeline/identidade intactos.
+# v1.62-teste (14/12/2026): site local SOB DEMANDA + presenca (fase 1 do site companheiro aprovado, ajuste do Christian) -- servidor local so liga quando o site principal (login Google) pede: site grava request-local.json {requestedAtEpochMs, nonce} na pasta NV-CAT do Drive, app confere a cada ~60s (so Drive conectado + ativacao permitida, ligada por padrao nos Ajustes; falha = backoff ate 15min), pedido fresco (<5min, nonce novo) liga e presence.json sai {online, localUrl, expiresAtEpochMs, nonce ecoado, mode}; desliga sozinho apos 30min sem acesso local (teto 2h) com presence offline final; sem senha nao liga e presenca avisa needsPassword (criar a senha ativa pedido pendente fresco); interruptor manual continua como override/teste sem expiracao; heartbeat de presenca so com servidor ligado. LocalSiteServer.java isolado, porta 8765, pagina embutida com timeline do dia (zoom 24h/6h/1h/10min, barra puxadora relativa, velocidades 0.5/1/2/4, aviso H.265) servindo SO gravacoes locais (senha so hash com sal, sessao 12h, limite de tentativas; manifesto JSON inicio/fim real epoch ms; segmento por id opaco com HTTP Range e protecao contra traversal; nunca nuvem/Drive no servidor local). index.json com fileId/canal/inicio/fim/bytes/codec dos segmentos enviados da v1.12 em diante (upload guarda fileId; teto remove do manifesto). Polling/heartbeat isolados: nao tocam fila/gravacao, falha so loga. Gravacao/Drive/PTZ/galeria/timeline/identidade intactos.
 # v1.11-teste (14/12/2026): reproducao horizontal tinha DOIS botoes de minimizar -- o de verdade no canto superior direito (fsBtn, ic_fullscreen_exit) e um redondo sem simbolo ao lado (Girar da v1.09, mesma funcao) -- campo 13:29 "tem dois botoes de minimizar... mais um no lado dele sem simbolos". Girar removido da horizontal (so existe na vertical), Ocultar encostou no minimizar (margem 124->68), layout resto intacto (o preto era a borda do video, nada cortado). Ao vivo horizontal conferido: sem duplicado. Scroll puxador v1.10, vertical, recEnd, Drive, PTZ intactos.
 # v1.10-teste (14/12/2026): scroll da timeline vira PUXADOR relativo (campo 13:24 "muito sensivel... puxadas a puxadas") -- deslocamento do dedo move a janela (~3 janelas por puxada cheia: 10min->30min, 1h->3h, 6h->6h), soltou/puxou continua; toque no trilho nao teleporta (passo de meia janela); marcador no meio do trilho (meio do dia, branco quando polegar sobre ele); polegar segue indicando posicao no dia. Dicas atualizadas. Gravacoes so-exibicao + Reproduzir Gravacao, vertical/horizontal, recEnd, Drive, PTZ vel50 intactos.
 # v1.09-teste (14/12/2026): navegacao da timeline (pedidos do Christian 13:14) -- barra de rolagem horizontal ao lado dos botoes de zoom nas Gravacoes e na reproducao (polegar proporcional a janela/dia, arrastar desliza a janela sem buscar; Agora sobe pro cabecalho em tela estreita pra nada cortar); timeline da aba Gravacoes SO exibicao (toque/arrasto/pinca nao abre nada) + botao "Reproduzir Gravação" (abre no horario selecionado ou centro da janela, buraco pula); reproducao com Girar igual ao ao vivo nos dois modos + Ocultar tambem na vertical (video 16:9 em cima, painel embaixo), orientacao lembrada (pb_landscape, padrao vertical; Back nao grava a preferencia). recEnd v1.08, Drive, PTZ vel50, Luz/Audio, galeria, trecho e avanco de segmento intactos.
@@ -49,20 +49,21 @@ BT="$HOME/workspace/android-build/sdk-manual/build-tools/android-14"
 AJAR="$HOME/workspace/android-build/sdk-manual/platforms/android-34/android.jar"
 APP="$HOME/workspace/android-build/nv-cat"
 OUT="$APP/build-teste"
-APK="$HOME/workspace/your_files/NV-CAT Teste v1.12.apk"
+APK="$HOME/workspace/your_files/NV-CAT Teste v1.62.apk"
 rm -rf "$OUT"; mkdir -p "$OUT/classes" "$OUT/dex" "$OUT/gen"
 # Manifesto da variante: pacote .teste, rotulo NV-CAT Teste,
-# versao 1.12-teste/112, esquema OAuth do client de teste.
+# versao 1.62-teste/112, esquema OAuth do client de teste.
 # Desde a v1.12 oficial o manifesto base ja e target 34 (min 23)
 # com servico specialUse + permissao, entao aqui so troca
 # pacote/rotulo/versao/autoridade/esquema e poe nome completo
 # nas classes (continuam em com.christian.nvcat).
 sed -E -e 's/package="com.christian.nvcat"/package="com.christian.nvcat.teste"/' \
-    -e 's/android:versionCode="[0-9]+"/android:versionCode="112"/' \
-    -e 's/android:versionName="[^"]+"/android:versionName="1.12-teste"/' \
+    -e 's/android:versionCode="[0-9]+"/android:versionCode="162"/' \
+    -e 's/android:versionName="[^"]+"/android:versionName="1.62-teste"/' \
     -e 's/android:label="NV-CAT"/android:label="NV-CAT Teste"/' \
     -e 's/android:name=".MainActivity"/android:name="com.christian.nvcat.MainActivity"/' \
     -e 's/android:name=".NvrService"/android:name="com.christian.nvcat.NvrService"/' \
+    -e 's/android:name=".BootReceiver"/android:name="com.christian.nvcat.BootReceiver"/' \
     -e 's/android:name=".UpdateFileProvider"/android:name="com.christian.nvcat.UpdateFileProvider"/' \
     -e 's/android:authorities="com.christian.nvcat.updatefiles"/android:authorities="com.christian.nvcat.teste.updatefiles"/' \
     -e 's/355967520448-sfevb6vnnlch4rscgpanobfdnunt0g98/355967520448-vva632jitrurefvbv3rfm8cs02utfqd5/' \
@@ -72,8 +73,8 @@ if grep -qF '355967520448-sfevb6vnnlch4rscgpanobfdnunt0g98' "$OUT/AndroidManifes
   echo "ERRO: manifesto teste com esquema OAuth oficial" >&2; exit 1
 fi
 # Falha alto se alguma substituicao nao aconteceu.
-for esperado in 'package="com.christian.nvcat.teste"' 'android:versionCode="112"' \
-    'android:versionName="1.12-teste"' 'android:label="NV-CAT Teste"' \
+for esperado in 'package="com.christian.nvcat.teste"' 'android:versionCode="162"' \
+    'android:versionName="1.62-teste"' 'android:label="NV-CAT Teste"' \
     'android:minSdkVersion="23"' 'android:targetSdkVersion="34"' \
     'android.permission.FOREGROUND_SERVICE_SPECIAL_USE' \
     'android:foregroundServiceType="specialUse"' \

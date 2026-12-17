@@ -18,9 +18,12 @@ public class BootReceiver extends BroadcastReceiver {
         boolean algum = false;
         for (int ch = 0; ch < CamRecorder.MAX_CHANNELS; ch++)
             if (prefs.getBoolean("ch" + ch + "_record", false)) algum = true;
+        boolean alarme = CameraAlarm.testBuild(ctx) && CameraAlarm.enabled(ctx)
+                && CameraAlarm.hasConfigured(ctx);
         DiagLog.log("BootReceiver " + acao + ": gravacao estava "
-                + (algum ? "LIGADA, religando servico." : "desligada."));
-        if (!algum) return;
+                + (algum ? "LIGADA, religando servico." : "desligada.")
+                + (alarme ? " Alarme de camera ativo." : ""));
+        if (!algum && !alarme) return;
         try {
             NvrService.startAll(ctx);
         } catch (Exception e) {

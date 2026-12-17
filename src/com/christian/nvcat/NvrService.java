@@ -318,10 +318,23 @@ public class NvrService extends Service {
         // v1.12-teste: com o servico vivo, o site local e a
         // presenca continuam mesmo com a tela do app fechada.
         LocalSiteServer.sync(this);
+        // Alarme de camera desconectada: monitora junto com a
+        // gravacao, mesmo com a tela do app fechada.
+        CameraAlarm.start(this);
         DriveStorage.startPresenceHeartbeat(this);
         DiagLog.log("NvrService onStartCommand: " + started
                 + " canal(is) com gravacao ligada.");
         if (started == 0) {
+            // Alarme vale mesmo sem gravar (Christian, 17/12/2026):
+            // com alarme ligado e camera configurada, o servico
+            // fica vivo so monitorando presenca (notificacao diz
+            // isso, sem fingir gravacao).
+            if (CameraAlarm.testBuild(this) && CameraAlarm.enabled(this)
+                    && CameraAlarm.hasConfigured(this)) {
+                DiagLog.log("NvrService: sem gravacao, monitorando cameras "
+                        + "para o alarme de desconexao.");
+                return START_STICKY;
+            }
             // v0.31: servico sem nenhum canal nao fica vivo nem
             // sticky -- era caminho para "desliguei e continua".
             CamRecorder.stopAllRecording();
@@ -348,8 +361,14 @@ public class NvrService extends Service {
         Notification.Builder b = Build.VERSION.SDK_INT >= 26
                 ? new Notification.Builder(this, channelId)
                 : new Notification.Builder(this);
-        return b.setContentTitle("NV-CAT gravando")
-                .setContentText("Servidor NVR ativo")
+        boolean gravando = false;
+        SharedPreferences prefs = getSharedPreferences("nvcat", MODE_PRIVATE);
+        for (int ch = 0; ch < CamRecorder.MAX_CHANNELS; ch++)
+            if (prefs.getBoolean("ch" + ch + "_record", false)) gravando = true;
+        return b.setContentTitle(gravando ? "NV-CAT gravando"
+                        : "NV-CAT monitorando câmeras")
+                .setContentText(gravando ? "Servidor NVR ativo"
+                        : "Alarme de câmera desconectada ativo (sem gravar)")
                 .setSmallIcon(R.mipmap.ic_launcher)
                 .setContentIntent(pi)
                 .setOngoing(true)
@@ -361,6 +380,7 @@ public class NvrService extends Service {
         DiagLog.log("NvrService onDestroy: desligando gravacao de "
                 + "todos os canais.");
         CamRecorder.stopAllRecording();
+        CameraAlarm.stop();
         if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
         super.onDestroy();
     }
