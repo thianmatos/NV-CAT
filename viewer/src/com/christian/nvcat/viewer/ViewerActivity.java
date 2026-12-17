@@ -835,6 +835,8 @@ public class ViewerActivity extends Activity {
     private LinearLayout headBox;
     private LinearLayout appHeadBox;
     private LinearLayout appTitlesBox;
+    private TextView appTitleText;
+    private TextView appSubText;
     private LinearLayout galeriaBox;
     // Galeria completa igual ao gravador (15/12): toque abre
     // o detalhe DENTRO do app (foto com zoom / trecho com
@@ -901,14 +903,36 @@ public class ViewerActivity extends Activity {
         // as linhas soltas so aparecem nas outras abas.
         // Aba Ao vivo espelha o fullscreen do gravador:
         // sem cabecalho do app nem aviso de gravacoes.
-        // Aba Ao vivo (ordem do Christian 17/12): o logo
-        // do app FICA, so os textos "NV-CAT Viewer /
-        // Assistir gravacoes" somem, e o titulo "Ao vivo"
-        // da aba fica. So nessa aba.
+        // Cabecalho por aba (ordem do Christian 17/12):
+        // logo do app sempre, titulo da aba ao lado dele.
+        // Home mantem NV-CAT Viewer; Ao vivo/Gravacoes/
+        // Galeria trocam o titulo; Ajustes vira
+        // "NV-CAT ajustes" (sem titulo repetido embaixo).
         if (appHeadBox != null)
             appHeadBox.setVisibility(View.VISIBLE);
-        if (appTitlesBox != null) appTitlesBox.setVisibility(
-                aba == 1 ? View.GONE : View.VISIBLE);
+        if (appTitlesBox != null)
+            appTitlesBox.setVisibility(View.VISIBLE);
+        if (appTitleText != null && appSubText != null) {
+            String t, sub;
+            if (aba == 1) {
+                t = "NV-CAT Ao vivo";
+                sub = "Grade no substream · toque para tela cheia";
+            } else if (aba == 2) {
+                t = "NV-CAT Gravações";
+                sub = "Assistir gravações · By @thianmatos";
+            } else if (aba == 3) {
+                t = "NV-CAT Galeria";
+                sub = "Fotos e trechos salvos · By @thianmatos";
+            } else if (aba == 4) {
+                t = "NV-CAT ajustes";
+                sub = "By @thianmatos";
+            } else {
+                t = "NV-CAT Viewer";
+                sub = "Assistir gravações · By @thianmatos";
+            }
+            appTitleText.setText(t);
+            appSubText.setText(sub);
+        }
         if (status != null) status.setVisibility(
                 aba == 0 || aba == 1 ? View.GONE : View.VISIBLE);
         if (presenceLabel != null) presenceLabel.setVisibility(
@@ -1052,9 +1076,13 @@ public class ViewerActivity extends Activity {
         appTitlesBox = titles;
         titles.setOrientation(LinearLayout.VERTICAL);
         titles.setPadding(dp(12), 0, 0, 0);
-        titles.addView(text("NV-CAT Viewer", 24, INK, true));
-        titles.addView(text("Assistir gravações · By @thianmatos",
-                14, MUTED, false));
+        appTitleText = text("NV-CAT Viewer", 24, INK, true);
+        appTitleText.setSingleLine(true);
+        titles.addView(appTitleText);
+        appSubText = text("Assistir gravações · By @thianmatos",
+                14, MUTED, false);
+        appSubText.setMaxLines(2);
+        titles.addView(appSubText);
         head.addView(titles);
         root.addView(head);
         status = text("", 14, MUTED, false);
@@ -1326,24 +1354,8 @@ public class ViewerActivity extends Activity {
 
     // ---------- Grade (aba Ao vivo) ----------
     private void buildAoVivo(LinearLayout page) {
-        // Titulo da aba sem segundo logo: o logo do app ja
-        // esta no cabecalho acima (ordem do Christian
-        // 17/12: "Ao vivo" fica, "NV-CAT Viewer" sai, so
-        // nessa aba; o logo do app nao sai).
-        LinearLayout head = row();
-        LinearLayout texts = new LinearLayout(this);
-        texts.setOrientation(LinearLayout.VERTICAL);
-        TextView title = text("Ao vivo", 26, INK, true);
-        title.setSingleLine(true);
-        texts.addView(title);
-        TextView sub = text(
-                "Grade no substream · toque para tela cheia",
-                14, MUTED, false);
-        sub.setMaxLines(2);
-        texts.addView(sub);
-        head.addView(texts, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        page.addView(head, matchWrap(0));
+        // Titulo "Ao vivo" mora no cabecalho do app, ao
+        // lado do logo (ordem do Christian 17/12).
         // Tutorial do Ao vivo de fora (ordem 17/12): aparece
         // ao abrir a aba na primeira vez; depois fica no
         // botao "Como funciona" abaixo da grade.
@@ -4817,9 +4829,8 @@ public class ViewerActivity extends Activity {
 
     private void buildAjustes(LinearLayout page) {
         int w = larguraDp();
-        TextView titulo = text("Ajustes", 24, INK, true);
-        titulo.setPadding(0, dp(14), 0, 0);
-        page.addView(titulo);
+        // Titulo "NV-CAT ajustes" mora no cabecalho do
+        // app, ao lado do logo (ordem do Christian 17/12).
 
         // Tema do aplicativo: Escuro / Claro / Sistema,
         // funcional (paleta inteira acompanha).
@@ -7562,13 +7573,10 @@ public class ViewerActivity extends Activity {
         }
         galeriaBox.removeAllViews();
         LinearLayout box = galeriaBox;
-        LinearLayout head = row();
-        headBox = head;
-        ImageView icon = new ImageView(this);
-        icon.setImageResource(R.drawable.ic_galeria);
-        head.addView(icon, new LinearLayout.LayoutParams(dp(40), dp(40)));
-        head.addView(text("  Galeria NV-CAT", 22, INK, true));
-        box.addView(head);
+        // Titulo "Galeria" mora no cabecalho do app, ao
+        // lado do logo; sem icone/titulo repetidos aqui
+        // (ordem do Christian 17/12; icone segue nos
+        // outros lugares, ex. detalhe/nav).
         box.addView(text(itens.size() + " item(ns) · toque abre "
                 + "aqui no app, segurar seleciona", 13, MUTED, false));
         // Seletor Tudo/Fotos/Videos igual ao gravador.

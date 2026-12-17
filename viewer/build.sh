@@ -1,3 +1,5 @@
+# Build NV-CAT Viewer v0.82 OFICIAL (17/12/2026, ordem do Christian): cabecalho por aba ao lado do logo (NV-CAT Ao vivo/Gravacoes/Galeria/ajustes; Home mantem Viewer).
+# Build NV-CAT Viewer Teste v0.82 (17/12/2026): titulo de cada aba ao lado do logo do app (Home mantem, Ao vivo/Gravacoes/Galeria/NV-CAT ajustes), sem titulos repetidos embaixo.
 # Build NV-CAT Viewer v0.81 OFICIAL (17/12/2026, ordem do Christian): aba Ao vivo mantem logo do app, some so textos NV-CAT Viewer. Nada mais muda.
 # Build NV-CAT Viewer Teste v0.81 (17/12/2026): aba Ao vivo mantem logo do app, some so textos NV-CAT Viewer, sem segundo logo. Correcao da v0.80.
 # Build NV-CAT Viewer v0.80 OFICIAL (17/12/2026, ordem do Christian): cabecalho do app some so na aba Ao vivo. Nada mais muda.
@@ -71,7 +73,7 @@ BT="$HOME/workspace/android-build/sdk-manual/build-tools/android-14"
 AJAR="$HOME/workspace/android-build/sdk-manual/platforms/android-34/android.jar"
 APP="$HOME/workspace/android-build/nv-cat-viewer"
 OUT="$APP/build"
-APK="$HOME/workspace/your_files/NV-CAT Viewer v0.81.apk"
+APK="$HOME/workspace/your_files/NV-CAT Viewer v0.82.apk"
 grep -E 'package=|versionCode|versionName|label=' "$APP/AndroidManifest.xml"
 VER=$(grep -o 'versionName="[^"]*"' "$APP/AndroidManifest.xml" | cut -d'"' -f2)
 VER="${VER%-teste}"
