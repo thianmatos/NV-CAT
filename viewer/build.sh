@@ -1,3 +1,4 @@
+# Build NV-CAT Viewer v0.79 OFICIAL (17/12/2026, ordem do Christian "ja lanca direto, so pro multicam"): grade pede qualidade=fluida quando o gravador anuncia relayFluida (stream secundario, resolucao menor); tela cheia sempre principal; gravador antigo sem anuncio = grade principal como antes; log qualidadePedida/Recebida+resolucao. Pacing fluido 2s e resto intactos.
 # Build NV-CAT Viewer v0.78 OFICIAL (17/12/2026, ordem do Christian): colchao fluido 2s. Nada mais muda.
 # Build NV-CAT Viewer Teste v0.78 (17/12/2026): colchao fluido 1s->2s, fila 45->90, descarte 40->80 quadros / idade 3->5s, rebase -3/+4,5s (campo: cadencia nominal melhorou bastante, ainda trancos). Preco: ~2s delay, nivel Yoosee.
 # Build NV-CAT Viewer v0.77 OFICIAL (17/12/2026, ordem do Christian): pacing por cadencia nominal suavizada no ao vivo fluido. Nada mais muda.
@@ -66,7 +67,7 @@ BT="$HOME/workspace/android-build/sdk-manual/build-tools/android-14"
 AJAR="$HOME/workspace/android-build/sdk-manual/platforms/android-34/android.jar"
 APP="$HOME/workspace/android-build/nv-cat-viewer"
 OUT="$APP/build"
-APK="$HOME/workspace/your_files/NV-CAT Viewer v0.78.apk"
+APK="$HOME/workspace/your_files/NV-CAT Viewer v0.79.apk"
 grep -E 'package=|versionCode|versionName|label=' "$APP/AndroidManifest.xml"
 VER=$(grep -o 'versionName="[^"]*"' "$APP/AndroidManifest.xml" | cut -d'"' -f2)
 VER="${VER%-teste}"

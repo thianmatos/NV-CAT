@@ -560,6 +560,581 @@ public class CamRecorder {
         }
     }
 
+
+    // ---------- Qualidade Fluida do multicam (v1.77) ----------
+    // Pedido do Christian 17/12/2026: "No multicam a resolucao
+    // nao precisa estar tao alta". A GRADE do Viewer passa a
+    // receber o stream secundario (/onvif2, caminho configurado
+    // em Editar camera) por uma sessao RTSP separada e sob
+    // demanda: so existe enquanto houver espectador de grade
+    // no canal (+10s de folga), nunca grava, nunca toca a
+    // sessao principal/identidade/Drive/alarme/PTZ. Tela cheia
+    // continua no principal (tap da sessao de gravacao). Se o
+    // secundario falhar, o LiveServer cai p/ o principal na
+    // mesma conexao e este canal entra em espera de 60s antes
+    // de tentar de novo (nunca martelar a camera). Identidade:
+    // so abre com a sessao principal viva (MAC+senha ja provados
+    // nela) usando o mesmo IP/credenciais ja provados; o
+    // DESCRIBE do secundario prova a senha de novo. Senha nunca
+    // sai do gravador nem vai p/ log.
+    private static class FluidaState {
+        volatile boolean threadAlive = false;
+        volatile boolean ready = false;
+        volatile long lastFrameAt = 0;
+        volatile long failedAtMs = 0;
+        volatile long emptySinceMs = 0;
+        volatile boolean hevc = false;
+        volatile byte[] vps, sps, pps;
+        volatile int w = 0, h = 0;
+        volatile boolean noIdr = false;
+        volatile boolean hasConfig = false;
+        volatile java.net.Socket socket = null;
+    }
+
+    private static final java.util.List<RelayListener>[]
+            FLUIDA_LISTENERS = new java.util.List[MAX_CHANNELS];
+    private static final FluidaState[] FLUIDA =
+            new FluidaState[MAX_CHANNELS];
+    static {
+        for (int i = 0; i < MAX_CHANNELS; i++) {
+            FLUIDA_LISTENERS[i] =
+                    new java.util.concurrent.CopyOnWriteArrayList
+                            <RelayListener>();
+            FLUIDA[i] = new FluidaState();
+        }
+    }
+
+    public static int fluidaListenerCount(int channel) {
+        int ch = Math.max(0, Math.min(MAX_CHANNELS - 1, channel));
+        return FLUIDA_LISTENERS[ch].size();
+    }
+
+    public static boolean fluidaReady(int channel) {
+        int ch = Math.max(0, Math.min(MAX_CHANNELS - 1, channel));
+        FluidaState f = FLUIDA[ch];
+        return f.ready && f.lastFrameAt > 0
+                && System.currentTimeMillis() - f.lastFrameAt
+                        < 10000L;
+    }
+
+    public static boolean fluidaActive(int channel) {
+        int ch = Math.max(0, Math.min(MAX_CHANNELS - 1, channel));
+        return FLUIDA[ch].threadAlive;
+    }
+
+    public static String fluidaResolution(int channel) {
+        int ch = Math.max(0, Math.min(MAX_CHANNELS - 1, channel));
+        FluidaState f = FLUIDA[ch];
+        return f.hasConfig && f.w > 0 ? f.w + "x" + f.h : "";
+    }
+
+    // Falha recente = nao tentar de novo ja (LiveServer usa o
+    // principal enquanto isso).
+    public static boolean fluidaInCooldown(int channel) {
+        int ch = Math.max(0, Math.min(MAX_CHANNELS - 1, channel));
+        FluidaState f = FLUIDA[ch];
+        return !f.threadAlive && f.failedAtMs > 0
+                && System.currentTimeMillis() - f.failedAtMs
+                        < 60000L;
+    }
+
+    public static long fluidaFailedAtMs(int channel) {
+        int ch = Math.max(0, Math.min(MAX_CHANNELS - 1, channel));
+        return FLUIDA[ch].failedAtMs;
+    }
+
+    // Registra espectador de grade e acorda a sessao secundaria
+    // se preciso. Config ja conhecida e entregue na hora.
+    public static void addFluidaListener(Context ctx, int channel,
+                                         RelayListener listener) {
+        int ch = Math.max(0, Math.min(MAX_CHANNELS - 1, channel));
+        if (listener == null) return;
+        if (!FLUIDA_LISTENERS[ch].contains(listener))
+            FLUIDA_LISTENERS[ch].add(listener);
+        FluidaState f = FLUIDA[ch];
+        f.emptySinceMs = 0;
+        if (f.hasConfig) {
+            try {
+                listener.onRelayConfig(f.hevc, f.vps, f.sps, f.pps,
+                        f.w, f.h, f.noIdr, 0, 0, null);
+            } catch (Throwable ignored) {}
+        }
+        ensureFluidaThread(ctx, ch);
+    }
+
+    public static void removeFluidaListener(int channel,
+                                            RelayListener listener) {
+        int ch = Math.max(0, Math.min(MAX_CHANNELS - 1, channel));
+        FLUIDA_LISTENERS[ch].remove(listener);
+        if (FLUIDA_LISTENERS[ch].isEmpty())
+            FLUIDA[ch].emptySinceMs = System.currentTimeMillis();
+    }
+
+    public static void stopAllFluida(String why) {
+        for (int ch = 0; ch < MAX_CHANNELS; ch++) {
+            FLUIDA_LISTENERS[ch].clear();
+            FluidaState f = FLUIDA[ch];
+            // Sem folga: parada forcada nao vira "falha".
+            f.emptySinceMs = System.currentTimeMillis() - 20000L;
+            java.net.Socket s = f.socket;
+            if (s != null) {
+                try { s.close(); } catch (Exception ignored) {}
+            }
+        }
+        DiagLog.log("Ao vivo fluida: sessoes secundarias "
+                + "encerrando (" + why + ").");
+    }
+
+    private static void ensureFluidaThread(final Context ctx,
+                                           final int ch) {
+        final FluidaState f = FLUIDA[ch];
+        synchronized (f) {
+            if (f.threadAlive) return;
+            f.threadAlive = true;
+        }
+        final Context app = ctx == null ? null
+                : ctx.getApplicationContext();
+        Thread t = new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    fluidaLoop(app, ch, f);
+                } finally {
+                    synchronized (f) { f.threadAlive = false; }
+                    f.ready = false;
+                    f.socket = null;
+                }
+            }
+        }, "nvcat-fluida-canal" + (ch + 1));
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private static boolean fluidaWanted(int ch, FluidaState f) {
+        if (!FLUIDA_LISTENERS[ch].isEmpty()) return true;
+        return f.emptySinceMs > 0
+                && System.currentTimeMillis() - f.emptySinceMs
+                        < 10000L;
+    }
+
+    private static void fluidaLoop(Context ctx, int ch,
+                                   FluidaState f) {
+        Session session = session(ch);
+        String tag = "[canal " + (ch + 1) + " fluida] ";
+        if (ctx == null) {
+            f.failedAtMs = System.currentTimeMillis();
+            DiagLog.log(tag + "sem contexto; grade usa principal.");
+            return;
+        }
+        android.content.SharedPreferences prefs =
+                ctx.getSharedPreferences("nvcat",
+                        Context.MODE_PRIVATE);
+        String ip = prefs.getString("cam_ch" + ch + "_ip", "");
+        String user = prefs.getString("cam_ch" + ch + "_user",
+                "admin");
+        String pass = prefs.getString("cam_ch" + ch + "_pass", "");
+        String pathSub = prefs.getString("ch" + ch + "_pathSub",
+                "/onvif2");
+        String pathMain = prefs.getString("ch" + ch + "_pathMain",
+                "/onvif1");
+        if (pathSub == null) pathSub = "";
+        pathSub = pathSub.trim();
+        if (!pathSub.isEmpty() && !pathSub.startsWith("/"))
+            pathSub = "/" + pathSub;
+        if (ip == null || ip.trim().isEmpty()
+                || pathSub.isEmpty()
+                || pathSub.equals(pathMain)) {
+            f.failedAtMs = System.currentTimeMillis();
+            DiagLog.log(tag + "sem stream secundario valido ("
+                    + "caminho='" + pathSub + "'); grade usa "
+                    + "principal.");
+            return;
+        }
+        if (!session.recordDesiredAlive()) {
+            f.failedAtMs = System.currentTimeMillis();
+            DiagLog.log(tag + "sessao principal nao esta "
+                    + "gravando; nao abro secundaria.");
+            return;
+        }
+        String url = "rtsp://" + ip + ":554" + pathSub;
+        Rtsp rtsp = null;
+        long started = System.currentTimeMillis();
+        long frames = 0, bytes = 0;
+        try {
+            DiagLog.log(tag + "abrindo sessao secundaria "
+                    + sanitizeUrl(url) + " (grade/multicam; "
+                    + "principal e gravacao intactos).");
+            int prefKind = prefs.getInt(
+                    "cam_ch" + ch + "_describe_kind", -1);
+            java.util.List<Variant> variants =
+                    buildDescribeVariants(url, ip, user, pass,
+                            prefKind);
+            // So as formas mais provaveis: secundario e
+            // opcional, nao vale varrer a escada inteira
+            // martelando a camera; falhou, grade usa principal.
+            if (variants.size() > 3)
+                variants = variants.subList(0, 3);
+            DescribeResult dr = describeWithFallbacks(session, ctx,
+                    ip, url, user, pass, variants);
+            rtsp = dr.rtsp;
+            f.socket = rtsp.socket;
+            url = dr.uri;
+            rtsp.base = url;
+            String resp = dr.resp;
+            String sdp = resp.substring(resp.indexOf("\n\n") + 2);
+            boolean hevc = sdp.toUpperCase(Locale.US)
+                    .contains("H265")
+                    || sdp.toUpperCase(Locale.US).contains("HEVC");
+            String control = null;
+            byte[] vps = null, sps = null, pps = null;
+            boolean inVideo = false;
+            for (String l : sdp.split("\n")) {
+                l = l.trim();
+                if (l.startsWith("m=video")) inVideo = true;
+                else if (l.startsWith("m=")) inVideo = false;
+                if (!inVideo) continue;
+                if (l.startsWith("a=control:"))
+                    control = l.substring(10).trim();
+                if (l.contains("sprop-vps="))
+                    vps = decodeSprop(l.substring(
+                            l.indexOf("sprop-vps=") + 10));
+                if (l.contains("sprop-sps="))
+                    sps = decodeSprop(l.substring(
+                            l.indexOf("sprop-sps=") + 10));
+                if (l.contains("sprop-pps="))
+                    pps = decodeSprop(l.substring(
+                            l.indexOf("sprop-pps=") + 10));
+                if (l.contains("sprop-parameter-sets=")) {
+                    String v = l.substring(l.indexOf(
+                            "sprop-parameter-sets=") + 21)
+                            .split(";")[0].trim();
+                    String[] parts = v.split(",");
+                    if (parts.length >= 3) {
+                        vps = decodeSprop(parts[0]);
+                        sps = decodeSprop(parts[1]);
+                        pps = decodeSprop(parts[2]);
+                    } else if (parts.length >= 2) {
+                        sps = decodeSprop(parts[0]);
+                        pps = decodeSprop(parts[1]);
+                    }
+                }
+            }
+            String trackUrl;
+            if (control == null || control.equals("*"))
+                trackUrl = url;
+            else if (control.startsWith("rtsp://"))
+                trackUrl = control;
+            else
+                trackUrl = url + (url.endsWith("/") ? "" : "/")
+                        + control;
+            // Digest refeito por metodo/uri, como na principal.
+            fluidaDigest(rtsp, user, pass, "SETUP", trackUrl);
+            String setup = rtsp.request("SETUP", trackUrl,
+                    "Transport: RTP/AVP/TCP;unicast;"
+                            + "interleaved=0-1\r\n");
+            if (!setup.contains("200"))
+                throw new Exception("SETUP secundario recusado: "
+                        + setup.split("\n")[0]);
+            rtsp.interleaved = true;
+            fluidaDigest(rtsp, user, pass, "PLAY", url);
+            String play = rtsp.request("PLAY", url,
+                    "Range: npt=0.000-\r\n");
+            if (!play.contains("200"))
+                throw new Exception("PLAY secundario recusado: "
+                        + play.split("\n")[0]);
+            rtsp.playing = true;
+            try { rtsp.socket.setSoTimeout(8000); }
+            catch (Exception ignored) {}
+            int[] wh = hevc
+                    ? HevcConfig.parseHevcSpsDimensions(sps)
+                    : (sps != null ? parseSps(sps)
+                            : sdpDimensions(sdp));
+            if (wh[0] <= 0 || wh[1] <= 0) wh = sdpDimensions(sdp);
+            if (wh[0] <= 0 || wh[1] <= 0) wh = new int[]{640, 360};
+            CachedConfig known = cachedConfig(session, ip, pathSub);
+            boolean noIdr = known != null && known.noIdr && !hevc;
+            f.hevc = hevc; f.vps = vps; f.sps = sps; f.pps = pps;
+            f.w = wh[0]; f.h = wh[1]; f.noIdr = noIdr;
+            f.hasConfig = true;
+            DiagLog.log(tag + "config " + (hevc ? "H.265" : "H.264")
+                    + " " + wh[0] + "x" + wh[1]
+                    + " vps/sps/pps=" + (vps != null) + "/"
+                    + (sps != null) + "/" + (pps != null)
+                    + (noIdr ? " sem IDR conhecido" : "")
+                    + " (DESCRIBE " + dr.label + ").");
+            notifyFluidaConfig(ch, f);
+            ByteArrayOutputStream fuBuffer =
+                    new ByteArrayOutputStream();
+            java.util.List<byte[]> pendingNals =
+                    new java.util.ArrayList<byte[]>();
+            long pendingTs = -1, firstTs = -1;
+            long lastPacket = System.currentTimeMillis();
+            long lastKeepalive = lastPacket;
+            long lastStats = lastPacket;
+            long keyCount = 0;
+            long streamStart = lastPacket;
+            boolean announced = false;
+            while (fluidaWanted(ch, f)
+                    && session.recordDesiredAlive()) {
+                byte[] data;
+                try {
+                    data = rtsp.readInterleaved();
+                } catch (Exception e) {
+                    if (!fluidaWanted(ch, f)) break;
+                    if (System.currentTimeMillis() - lastPacket
+                            > 15000L)
+                        throw new Exception("sem video do "
+                                + "secundario ha 15s");
+                    throw e;
+                }
+                lastPacket = System.currentTimeMillis();
+                if (lastPacket - lastKeepalive > 30000L) {
+                    lastKeepalive = lastPacket;
+                    rtsp.sendOnly("OPTIONS", url);
+                }
+                int len = data.length;
+                if (len < 12 || rtsp.lastChannel != 0) continue;
+                boolean marker = (data[1] & 0x80) != 0;
+                long rtpTs = ((long) (data[4] & 0xFF) << 24)
+                        | ((data[5] & 0xFF) << 16)
+                        | ((data[6] & 0xFF) << 8)
+                        | (data[7] & 0xFF);
+                int offset = 12 + (data[0] & 0x0F) * 4;
+                if ((data[0] & 0x10) != 0 && len > offset + 4) {
+                    int extLen = ((data[offset + 2] & 0xFF) << 8)
+                            | (data[offset + 3] & 0xFF);
+                    offset += 4 + extLen * 4;
+                }
+                if (offset >= len) continue;
+                if (pendingTs >= 0 && rtpTs != pendingTs
+                        && !pendingNals.isEmpty())
+                    pendingNals.clear();
+                pendingTs = rtpTs;
+                int nalType = hevc ? ((data[offset] >> 1) & 0x3F)
+                        : (data[offset] & 0x1F);
+                boolean cfgChanged = false;
+                if (!hevc && nalType == 7 && !Arrays.equals(sps,
+                        Arrays.copyOfRange(data, offset, len))) {
+                    sps = Arrays.copyOfRange(data, offset, len);
+                    cfgChanged = true;
+                }
+                if (!hevc && nalType == 8 && !Arrays.equals(pps,
+                        Arrays.copyOfRange(data, offset, len))) {
+                    pps = Arrays.copyOfRange(data, offset, len);
+                    cfgChanged = true;
+                }
+                if (hevc && nalType == 32 && !Arrays.equals(vps,
+                        Arrays.copyOfRange(data, offset, len))) {
+                    vps = Arrays.copyOfRange(data, offset, len);
+                    cfgChanged = true;
+                }
+                if (hevc && nalType == 33 && !Arrays.equals(sps,
+                        Arrays.copyOfRange(data, offset, len))) {
+                    sps = Arrays.copyOfRange(data, offset, len);
+                    cfgChanged = true;
+                }
+                if (hevc && nalType == 34 && !Arrays.equals(pps,
+                        Arrays.copyOfRange(data, offset, len))) {
+                    pps = Arrays.copyOfRange(data, offset, len);
+                    cfgChanged = true;
+                }
+                if (cfgChanged) {
+                    int[] bw = hevc
+                            ? HevcConfig.parseHevcSpsDimensions(sps)
+                            : (sps != null ? parseSps(sps)
+                                    : new int[]{0, 0});
+                    if (bw[0] > 0) { wh = bw; }
+                    f.vps = vps; f.sps = sps; f.pps = pps;
+                    f.w = wh[0]; f.h = wh[1];
+                    DiagLog.log(tag + "conjuntos em banda: "
+                            + wh[0] + "x" + wh[1] + ".");
+                    notifyFluidaConfig(ch, f);
+                }
+                if (hevc && nalType == 48) {
+                    int p2 = offset + 2;
+                    while (p2 + 2 <= len) {
+                        int n = ((data[p2] & 0xFF) << 8)
+                                | (data[p2 + 1] & 0xFF);
+                        p2 += 2;
+                        if (p2 + n > len) break;
+                        byte[] nal = Arrays.copyOfRange(data, p2,
+                                p2 + n);
+                        int t = (nal[0] >> 1) & 0x3F;
+                        if (t == 32) { vps = nal; f.vps = vps; }
+                        if (t == 33) { sps = nal; f.sps = sps; }
+                        if (t == 34) { pps = nal; f.pps = pps; }
+                        pendingNals.add(nal);
+                        p2 += n;
+                    }
+                } else if (hevc && nalType == 49) {
+                    if (len < offset + 3) continue;
+                    int fuHeader = data[offset + 2] & 0xFF;
+                    boolean start = (fuHeader & 0x80) != 0;
+                    boolean end = (fuHeader & 0x40) != 0;
+                    if (start) {
+                        fuBuffer.reset();
+                        fuBuffer.write((data[offset] & 0x81)
+                                | ((fuHeader & 0x3F) << 1));
+                        fuBuffer.write(data[offset + 1]);
+                    }
+                    fuBuffer.write(data, offset + 3,
+                            len - offset - 3);
+                    if (end) pendingNals.add(fuBuffer.toByteArray());
+                } else if (hevc) {
+                    pendingNals.add(Arrays.copyOfRange(data, offset,
+                            len));
+                } else if (nalType >= 1 && nalType <= 23) {
+                    pendingNals.add(Arrays.copyOfRange(data, offset,
+                            len));
+                } else if (nalType == 24) {
+                    int p = offset + 1;
+                    while (p + 2 <= len) {
+                        int n = ((data[p] & 0xFF) << 8)
+                                | (data[p + 1] & 0xFF);
+                        p += 2;
+                        if (p + n > len) break;
+                        byte[] nal = Arrays.copyOfRange(data, p,
+                                p + n);
+                        if ((nal[0] & 0x1F) == 7) {
+                            sps = nal; f.sps = sps;
+                        }
+                        if ((nal[0] & 0x1F) == 8) {
+                            pps = nal; f.pps = pps;
+                        }
+                        pendingNals.add(nal);
+                        p += n;
+                    }
+                } else if (nalType == 28) {
+                    if (len < offset + 2) continue;
+                    int fuHeader = data[offset + 1] & 0xFF;
+                    boolean start = (fuHeader & 0x80) != 0;
+                    boolean end = (fuHeader & 0x40) != 0;
+                    if (start) {
+                        fuBuffer.reset();
+                        fuBuffer.write((data[offset] & 0xE0)
+                                | (fuHeader & 0x1F));
+                    }
+                    fuBuffer.write(data, offset + 2,
+                            len - offset - 2);
+                    if (end) pendingNals.add(fuBuffer.toByteArray());
+                }
+                if (!marker || pendingNals.isEmpty()) continue;
+                ByteArrayOutputStream frame =
+                        new ByteArrayOutputStream();
+                boolean keyFrame = false;
+                for (byte[] nal : pendingNals) {
+                    int t = hevc ? ((nal[0] >> 1) & 0x3F)
+                            : (nal[0] & 0x1F);
+                    if (HevcConfig.isKeyNal(t, hevc)) {
+                        keyFrame = true;
+                        keyCount++;
+                    }
+                    frame.write(new byte[]{0, 0, 0, 1});
+                    frame.write(nal);
+                }
+                pendingNals.clear();
+                byte[] frameBytes = frame.toByteArray();
+                frames++;
+                bytes += frameBytes.length;
+                if (firstTs < 0) firstTs = rtpTs;
+                long ptsUs = (long) (int) (rtpTs - firstTs)
+                        * 1000000L / 90000L;
+                if (ptsUs < 0) ptsUs = 0;
+                f.lastFrameAt = System.currentTimeMillis();
+                if (!announced) {
+                    announced = true;
+                    f.ready = true;
+                    f.failedAtMs = 0;
+                    DiagLog.log(tag + "primeiro quadro do "
+                            + "secundario (" + wh[0] + "x" + wh[1]
+                            + ", chave=" + keyFrame + "); grade "
+                            + "em qualidade fluida.");
+                }
+                if (!hevc && keyFrame && f.noIdr) {
+                    f.noIdr = false;
+                    notifyFluidaConfig(ch, f);
+                } else if (!hevc && !keyFrame && !f.noIdr
+                        && keyCount == 0 && frames >= 30
+                        && System.currentTimeMillis() - streamStart
+                                > 2000L) {
+                    f.noIdr = true;
+                    DiagLog.log(tag + "secundario sem IDR ha 2s; "
+                            + "intra-refresh conhecido, grade "
+                            + "alimenta sem esperar chave.");
+                    notifyFluidaConfig(ch, f);
+                }
+                long captureMs = System.currentTimeMillis();
+                for (RelayListener l : FLUIDA_LISTENERS[ch]) {
+                    try {
+                        l.onRelayFrame(frameBytes, keyFrame, ptsUs,
+                                captureMs);
+                    } catch (Throwable ignored) {}
+                }
+                if (captureMs - lastStats >= 30000L) {
+                    lastStats = captureMs;
+                    long secs = Math.max(1,
+                            (captureMs - started) / 1000L);
+                    DiagLog.log(tag + "quadros=" + frames
+                            + " ~" + (frames / secs) + "fps bytes="
+                            + bytes + " espectadoresGrade="
+                            + FLUIDA_LISTENERS[ch].size() + ".");
+                }
+            }
+            DiagLog.log(tag + "sessao secundaria encerrada ("
+                    + (FLUIDA_LISTENERS[ch].isEmpty()
+                            ? "sem espectadores de grade"
+                            : "sessao principal parou")
+                    + ") apos "
+                    + ((System.currentTimeMillis() - started)
+                            / 1000L)
+                    + "s quadros=" + frames + " bytes=" + bytes
+                    + ".");
+        } catch (Exception e) {
+            f.failedAtMs = System.currentTimeMillis();
+            DiagLog.log(tag + "secundario falhou: "
+                    + e.getMessage() + " -- grade cai p/ "
+                    + "principal; nova tentativa em 60s.");
+        } finally {
+            f.ready = false;
+            if (rtsp != null) {
+                // TEARDOWN proprio: nunca tocar campos da sessao
+                // principal (activeRtsp/lastTeardown sao dela).
+                rtsp.playing = false;
+                try {
+                    if (rtsp.interleaved)
+                        rtsp.sendOnly("TEARDOWN", url);
+                } catch (Exception ignored) {}
+                try { rtsp.socket.close(); }
+                catch (Exception ignored) {}
+            }
+            f.socket = null;
+        }
+    }
+
+    private static void fluidaDigest(Rtsp rtsp, String user,
+                                     String pass, String method,
+                                     String uri) throws Exception {
+        if (!rtsp.authHeader.startsWith("Digest")) return;
+        String realm = grab(rtsp.authHeader, "realm=\"", "\"");
+        String nonce = grab(rtsp.authHeader, "nonce=\"", "\"");
+        if (realm == null || nonce == null) return;
+        String ha1 = md5(user + ":" + realm + ":" + pass);
+        String ha2 = md5(method + ":" + uri);
+        String response = md5(ha1 + ":" + nonce + ":" + ha2);
+        rtsp.authHeader = "Digest username=\"" + user
+                + "\", realm=\"" + realm + "\", nonce=\"" + nonce
+                + "\", uri=\"" + uri + "\", response=\""
+                + response + "\"";
+    }
+
+    private static void notifyFluidaConfig(int ch, FluidaState f) {
+        for (RelayListener l : FLUIDA_LISTENERS[ch]) {
+            try {
+                l.onRelayConfig(f.hevc, f.vps, f.sps, f.pps, f.w,
+                        f.h, f.noIdr, 0, 0, null);
+            } catch (Throwable ignored) {}
+        }
+    }
+
     // v0.41: cache de config por canal+IP+perfil (memoria + prefs).
     // A tela cheia da camera 4 nascia com a config velha do
     // substream, recriava o codec ao chegar a do principal,

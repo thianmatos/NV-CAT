@@ -158,6 +158,7 @@ public final class LiveServer {
         transmitting = false;
         VIEWERS.clear();
         for (RelayClient r : RELAYS) r.close();
+        CamRecorder.stopAllFluida(why);
         listening = false;
         try {
             if (serverSocket != null) serverSocket.close();
@@ -492,6 +493,9 @@ public final class LiveServer {
         o.put("porta", PORT);
         o.put("relayQuadros", true);
         o.put("relayVersao", 1);
+        // v1.77: grade/multicam em qualidade fluida (stream
+        // secundario sob demanda); Viewer antigo ignora.
+        o.put("relayFluida", true);
         JSONArray canais = new JSONArray();
         Context ctx = appCtx;
         for (int ch = 0; ch < 10; ch++) {
@@ -527,6 +531,12 @@ public final class LiveServer {
                             - ses.lastFrameAt < 10000L);
             c.put("relayEspectadores",
                     CamRecorder.relayListenerCount(ch));
+            c.put("fluidaAtiva", CamRecorder.fluidaActive(ch));
+            c.put("fluidaPronta", CamRecorder.fluidaReady(ch));
+            c.put("fluidaEspectadores",
+                    CamRecorder.fluidaListenerCount(ch));
+            c.put("fluidaResolucao",
+                    CamRecorder.fluidaResolution(ch));
             canais.put(c);
         }
         o.put("canais", canais);
@@ -572,6 +582,11 @@ public final class LiveServer {
         final int canal;
         final boolean wantAudio;
         final Socket socket;
+        // v1.77: "fluida" (grade, secundario) ou "principal"
+        // (tela cheia / fallback). fonteFluida diz de qual
+        // lista sair no fim; muda se cair p/ principal.
+        volatile String qualidade = "principal";
+        volatile boolean fonteFluida = false;
         final ArrayBlockingQueue<RelayMsg> queue =
                 new ArrayBlockingQueue<RelayMsg>(72);
         volatile boolean closed = false;
@@ -633,6 +648,7 @@ public final class LiveServer {
                 o.put("audioRate", audioRate);
                 o.put("audioChannels", audioChannels);
                 o.put("audioAsc", b64(audioAsc));
+                o.put("qualidade", qualidade);
                 o.put("servidorEpochMs",
                         System.currentTimeMillis());
                 byte[] payload = o.toString().getBytes(UTF8);
@@ -714,6 +730,11 @@ public final class LiveServer {
         canal = Math.max(1, Math.min(10, canal));
         String viewerId = queryParam(query, "viewerId");
         boolean wantAudio = "1".equals(queryParam(query, "audio"));
+        // Grade pede fluida; tela cheia (audio) e sempre
+        // principal. Viewer antigo nao manda o parametro e
+        // continua no principal, como antes.
+        boolean querFluida = "fluida".equals(
+                queryParam(query, "qualidade")) && !wantAudio;
         Long visto = VIEWERS.get(viewerId);
         if (!transmitting() || visto == null
                 || System.currentTimeMillis() - visto > 90000L) {
@@ -743,15 +764,33 @@ public final class LiveServer {
         out.flush();
         RelayClient client = new RelayClient(canal, wantAudio, s);
         RELAYS.add(client);
-        CamRecorder.addRelayListener(canal - 1, client);
-        requestRelayKeyframe(canal);
+        if (querFluida
+                && CamRecorder.fluidaInCooldown(canal - 1)) {
+            DiagLog.log("Ao vivo relay canal " + canal
+                    + ": fluida em espera apos falha recente; "
+                    + "grade usa principal por enquanto.");
+            querFluida = false;
+        }
+        if (querFluida) {
+            client.qualidade = "fluida";
+            client.fonteFluida = true;
+            CamRecorder.addFluidaListener(appCtx, canal - 1,
+                    client);
+        } else {
+            CamRecorder.addRelayListener(canal - 1, client);
+            requestRelayKeyframe(canal);
+        }
         long started = System.currentTimeMillis();
         long sentVideo = 0, sentAudio = 0, sentBytes = 0;
         long lastPing = System.currentTimeMillis();
         DiagLog.log("Ao vivo relay canal " + canal
-                + ": Viewer conectado (audio=" + wantAudio
+                + ": Viewer conectado (qualidade="
+                + client.qualidade + ", audio=" + wantAudio
                 + ", espectadoresRelay="
-                + CamRecorder.relayListenerCount(canal - 1) + ").");
+                + CamRecorder.relayListenerCount(canal - 1)
+                + ", espectadoresGrade="
+                + CamRecorder.fluidaListenerCount(canal - 1)
+                + ").");
         try {
             DataOutputStream dos = new DataOutputStream(out);
             while (!client.closed && listening && transmitting()) {
@@ -765,6 +804,32 @@ public final class LiveServer {
                 RelayMsg m = client.queue.poll(1000,
                         TimeUnit.MILLISECONDS);
                 long now = System.currentTimeMillis();
+                // Fallback honesto da fluida: secundario falhou
+                // ou nao entregou video em 8s -> mesma conexao
+                // passa a receber o principal (grade nao fica
+                // preta esperando o secundario).
+                if (client.fonteFluida && sentVideo == 0
+                        && (CamRecorder.fluidaFailedAtMs(canal - 1)
+                                >= started
+                            || now - started > 8000L)) {
+                    DiagLog.log("Ao vivo relay canal " + canal
+                            + ": fluida sem video (falha="
+                            + (CamRecorder.fluidaFailedAtMs(
+                                    canal - 1) >= started)
+                            + "); caindo p/ principal nesta "
+                            + "conexao.");
+                    CamRecorder.removeFluidaListener(canal - 1,
+                            client);
+                    client.fonteFluida = false;
+                    client.qualidade = "principal";
+                    client.queue.clear();
+                    client.queuedBytes = 0;
+                    client.configSent = false;
+                    client.needKey = true;
+                    CamRecorder.addRelayListener(canal - 1, client);
+                    requestRelayKeyframe(canal);
+                    continue;
+                }
                 if (m == null) {
                     if (now - lastPing >= 5000L) {
                         m = new RelayMsg(4, false, 0, now,
@@ -795,11 +860,15 @@ public final class LiveServer {
                     + ": conexao encerrou ("
                     + e.getClass().getSimpleName() + ").");
         } finally {
-            CamRecorder.removeRelayListener(canal - 1, client);
+            if (client.fonteFluida)
+                CamRecorder.removeFluidaListener(canal - 1, client);
+            else
+                CamRecorder.removeRelayListener(canal - 1, client);
             RELAYS.remove(client);
             client.close();
             DiagLog.log("Ao vivo relay canal " + canal
-                    + ": fim apos "
+                    + ": fim qualidade=" + client.qualidade
+                    + " apos "
                     + ((System.currentTimeMillis() - started)
                             / 1000L)
                     + "s video=" + sentVideo

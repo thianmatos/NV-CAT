@@ -1195,6 +1195,10 @@ public class ViewerActivity extends Activity {
         // Relay direto (v0.68): player/socket proprios; o
         // SegmentPlayer acima vira fallback.
         volatile boolean relayDisponivel = false;
+        // v0.79: gravador anuncia relayFluida (grade no stream
+        // secundario); sem anuncio, grade segue no principal.
+        volatile boolean fluidaDisponivel = false;
+        volatile String qualidadeRecebida = "";
         volatile boolean relayFalhou = false;
         volatile boolean relayConectado = false;
         volatile int relayFalhas = 0;
@@ -3199,6 +3203,8 @@ public class ViewerActivity extends Activity {
             if (canais == null) return false;
             boolean relayQuadros =
                     st.optBoolean("relayQuadros", false);
+            boolean relayFluida =
+                    st.optBoolean("relayFluida", false);
             for (int i = 0; i < canais.length(); i++) {
                 org.json.JSONObject c = canais.getJSONObject(i);
                 int canal = c.optInt("canal", i + 1);
@@ -3228,6 +3234,7 @@ public class ViewerActivity extends Activity {
                 cel.estado = estado;
                 cel.detalhe = c.optString("detalhe", "");
                 cel.relayDisponivel = relayQuadros;
+                cel.fluidaDisponivel = relayFluida;
                 if (!cel.baixando && gen == liveGen
                         && liveAtivo) {
                     cel.baixando = true;
@@ -3759,11 +3766,19 @@ public class ViewerActivity extends Activity {
                 sessao = cel.relaySessao;
                 boolean comAudio = liveFs
                         && cel.canal == liveCanal;
+                // v0.79 (pedido 17/12: multicam nao precisa de
+                // resolucao alta): grade pede qualidade fluida
+                // (secundario no gravador); tela cheia sempre
+                // principal. Gravador antigo nao anuncia
+                // relayFluida e a grade fica como antes.
+                final boolean querFluida = !liveFs
+                        && cel.fluidaDisponivel;
                 String url = liveBase + "/live/quadros?canal="
                         + cel.canal + "&viewerId="
                         + java.net.URLEncoder.encode(
                                 liveViewerId(), "UTF-8")
-                        + "&audio=" + (comAudio ? "1" : "0");
+                        + "&audio=" + (comAudio ? "1" : "0")
+                        + (querFluida ? "&qualidade=fluida" : "");
                 conn = (java.net.HttpURLConnection)
                         new java.net.URL(url).openConnection();
                 cel.relayConn = conn;
@@ -3819,7 +3834,9 @@ public class ViewerActivity extends Activity {
                             System.currentTimeMillis() + 40000L;
                 novo.setMuted(!(liveFs && liveAudioLigado));
                 DiagLog.log("Ao vivo relay canal " + cel.canal
-                        + ": conectado (audio=" + comAudio
+                        + ": conectado (qualidadePedida="
+                        + (querFluida ? "fluida" : "principal")
+                        + ", audio=" + comAudio
                         + ", via " + (liveViaVpn
                                 ? "rede privada" : "rede local")
                         + ").");
@@ -3850,6 +3867,17 @@ public class ViewerActivity extends Activity {
                                 new org.json.JSONObject(
                                         new String(payload,
                                                 "UTF-8"));
+                        String qRec = o.optString(
+                                "qualidade", "principal");
+                        if (!qRec.equals(cel.qualidadeRecebida)) {
+                            cel.qualidadeRecebida = qRec;
+                            DiagLog.log("Ao vivo relay canal "
+                                    + cel.canal
+                                    + ": qualidadeRecebida=" + qRec
+                                    + " " + o.optInt("largura", 0)
+                                    + "x" + o.optInt("altura", 0)
+                                    + ".");
+                        }
                         novo.onConfig(
                                 o.optBoolean("hevc", false),
                                 liveB64(o.optString("vps", "")),
@@ -3891,7 +3919,8 @@ public class ViewerActivity extends Activity {
                                 + " idadeChegada="
                                 + novo.lastArrivalAgeMs
                                 + "ms audio=" + novo.audioIn
-                                + ".");
+                                + " qualidade="
+                                + cel.qualidadeRecebida + ".");
                     }
                 }
                 try { in.close(); } catch (Exception ignored) {}
