@@ -1,3 +1,5 @@
+# Build NV-CAT Viewer v0.72 OFICIAL (17/12/2026, ordem do Christian): placeholder das Gravacoes cobre o video inteiro (fundo opaco cantos retos + clipToOutline na caixa); video nao vaza mais pelos cantos no carregamento. Nada mais muda.
+# Build NV-CAT Viewer Teste v0.72 (17/12/2026): placeholder das Gravacoes cobre o video inteiro -- fundo opaco de cantos retos + caixa de video com clipToOutline arredondado; antes o video atras vazava pelos cantos/bordas durante o carregamento (prints tablet). Nada mais muda.
 # Build NV-CAT Viewer v0.71 OFICIAL (17/12/2026): trava da rede privada aceita armeabi-v7a (v0.70 instalava em 32-bit mas nao ligava o motor). Nada mais muda.
 # Build NV-CAT Viewer v0.70 OFICIAL (17/12/2026): correcao de compatibilidade -- motor VPN nos dois ABIs (arm64-v8a + armeabi-v7a); v0.69 so arm64 era incompativel com aparelhos Android 32-bit (ex.: Galaxy A01). Nada mais muda.
 # Build NV-CAT Viewer v0.69 OFICIAL (17/12/2026, ordem do Christian): promove a linha Teste v0.57-v0.69 -- aba Ao vivo (grade/tela cheia espelhando o gravador, PTZ remoto sem senha de camera, Foto/Girar/Audio), ao vivo de fora pela rede privada embutida com descoberta do gravador, autorizacao dentro do app + tutorial na primeira abertura, RELAY DIRETO DE QUADROS aprovado em campo, correcao da reversao do PTZ, placeholder novo das Gravacoes, cache por conta. Rotulo oficial sem "Teste".
@@ -53,7 +55,7 @@ BT="$HOME/workspace/android-build/sdk-manual/build-tools/android-14"
 AJAR="$HOME/workspace/android-build/sdk-manual/platforms/android-34/android.jar"
 APP="$HOME/workspace/android-build/nv-cat-viewer"
 OUT="$APP/build"
-APK="$HOME/workspace/your_files/NV-CAT Viewer v0.71.apk"
+APK="$HOME/workspace/your_files/NV-CAT Viewer v0.72.apk"
 grep -E 'package=|versionCode|versionName|label=' "$APP/AndroidManifest.xml"
 VER=$(grep -o 'versionName="[^"]*"' "$APP/AndroidManifest.xml" | cut -d'"' -f2)
 VER="${VER%-teste}"

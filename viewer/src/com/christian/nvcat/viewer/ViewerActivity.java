@@ -4970,9 +4970,14 @@ public class ViewerActivity extends Activity {
         int logoDp = compacto ? 56
                 : Math.max(72, Math.min(100, videoWdp / 6));
         FrameLayout card = new FrameLayout(this);
-        card.setBackground(round(dark
+        // Fundo OPACO e de cantos retos cobrindo a caixa de
+        // video inteira: com cantos arredondados o video
+        // atras vazava pelas bordas/cantos durante o
+        // carregamento (prints tablet 17/12/2026). Quem
+        // arredonda e a caixa de video (clipToOutline).
+        card.setBackgroundColor(dark
                 ? Color.rgb(27, 39, 64)
-                : Color.rgb(238, 244, 250), 20));
+                : Color.rgb(238, 244, 250));
         card.setClickable(true);
         card.setFocusable(true);
         card.setContentDescription(carregandoImagem
@@ -5184,6 +5189,17 @@ public class ViewerActivity extends Activity {
         // Video 16:9 pela largura real da coluna.
         FrameLayout videoBox = new FrameLayout(this);
         videoBox.setBackground(round(Color.BLACK, 16));
+        // Recorta textura + placeholder nos cantos da caixa:
+        // nada do video vaza pelas bordas.
+        videoBox.setClipToOutline(true);
+        videoBox.setOutlineProvider(
+                new android.view.ViewOutlineProvider() {
+                    @Override public void getOutline(View v,
+                            android.graphics.Outline o) {
+                        o.setRoundRect(0, 0, v.getWidth(),
+                                v.getHeight(), dp(16));
+                    }
+                });
         texture = new TextureView(this);
         texture.setSurfaceTextureListener(
                 new TextureView.SurfaceTextureListener() {
