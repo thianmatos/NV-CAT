@@ -833,6 +833,7 @@ public class ViewerActivity extends Activity {
     private LinearLayout[] paginas = new LinearLayout[5];
     private LinearLayout navBar;
     private LinearLayout headBox;
+    private LinearLayout appHeadBox;
     private LinearLayout galeriaBox;
     // Galeria completa igual ao gravador (15/12): toque abre
     // o detalhe DENTRO do app (foto com zoom / trecho com
@@ -899,7 +900,11 @@ public class ViewerActivity extends Activity {
         // as linhas soltas so aparecem nas outras abas.
         // Aba Ao vivo espelha o fullscreen do gravador:
         // sem cabecalho do app nem aviso de gravacoes.
-        if (headBox != null) headBox.setVisibility(
+        // appHeadBox (nao headBox): a Galeria reutiliza
+        // headBox p/ o titulo dela e sobrescrevia a
+        // referencia, entao o cabecalho do app nao sumia
+        // na aba Ao vivo (print do Christian 17/12).
+        if (appHeadBox != null) appHeadBox.setVisibility(
                 aba == 1 ? View.GONE : View.VISIBLE);
         if (status != null) status.setVisibility(
                 aba == 0 || aba == 1 ? View.GONE : View.VISIBLE);
@@ -1022,6 +1027,7 @@ public class ViewerActivity extends Activity {
         // Cabecalho (sempre visivel, igual ao original)
         LinearLayout head = row();
         headBox = head;
+        appHeadBox = head;
         ImageView logo = new ImageView(this);
         // Logo gato-camera enviado pelo Christian (15/12),
         // fundo transparente recortado do original.
@@ -1316,8 +1322,9 @@ public class ViewerActivity extends Activity {
 
     // ---------- Grade (aba Ao vivo) ----------
     private void buildAoVivo(LinearLayout page) {
-        // Cabecalho igual ao buildLive do gravador: logo
-        // gato-camera, "Ao vivo" 26sp, subtitulo 14sp.
+        // Cabecalho da aba: logo + "Ao vivo" + subtitulo.
+        // Nesta aba o cabecalho do app (NV-CAT Viewer) some
+        // (ordem do Christian 17/12: so nessa aba).
         LinearLayout head = row();
         ImageView logo = new ImageView(this);
         logo.setImageResource(isDark()
