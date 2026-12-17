@@ -1,3 +1,5 @@
+# Build NV-CAT Viewer v0.81 OFICIAL (17/12/2026, ordem do Christian): aba Ao vivo mantem logo do app, some so textos NV-CAT Viewer. Nada mais muda.
+# Build NV-CAT Viewer Teste v0.81 (17/12/2026): aba Ao vivo mantem logo do app, some so textos NV-CAT Viewer, sem segundo logo. Correcao da v0.80.
 # Build NV-CAT Viewer v0.80 OFICIAL (17/12/2026, ordem do Christian): cabecalho do app some so na aba Ao vivo. Nada mais muda.
 # Build NV-CAT Viewer Teste v0.80 (17/12/2026): remove logo duplicado do titulo da aba Ao vivo. Nada mais muda.
 # Build NV-CAT Viewer v0.79 OFICIAL (17/12/2026, ordem do Christian "ja lanca direto, so pro multicam"): grade pede qualidade=fluida quando o gravador anuncia relayFluida (stream secundario, resolucao menor); tela cheia sempre principal; gravador antigo sem anuncio = grade principal como antes; log qualidadePedida/Recebida+resolucao. Pacing fluido 2s e resto intactos.
@@ -69,7 +71,7 @@ BT="$HOME/workspace/android-build/sdk-manual/build-tools/android-14"
 AJAR="$HOME/workspace/android-build/sdk-manual/platforms/android-34/android.jar"
 APP="$HOME/workspace/android-build/nv-cat-viewer"
 OUT="$APP/build"
-APK="$HOME/workspace/your_files/NV-CAT Viewer v0.80.apk"
+APK="$HOME/workspace/your_files/NV-CAT Viewer v0.81.apk"
 grep -E 'package=|versionCode|versionName|label=' "$APP/AndroidManifest.xml"
 VER=$(grep -o 'versionName="[^"]*"' "$APP/AndroidManifest.xml" | cut -d'"' -f2)
 VER="${VER%-teste}"

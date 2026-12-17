@@ -834,6 +834,7 @@ public class ViewerActivity extends Activity {
     private LinearLayout navBar;
     private LinearLayout headBox;
     private LinearLayout appHeadBox;
+    private LinearLayout appTitlesBox;
     private LinearLayout galeriaBox;
     // Galeria completa igual ao gravador (15/12): toque abre
     // o detalhe DENTRO do app (foto com zoom / trecho com
@@ -900,11 +901,13 @@ public class ViewerActivity extends Activity {
         // as linhas soltas so aparecem nas outras abas.
         // Aba Ao vivo espelha o fullscreen do gravador:
         // sem cabecalho do app nem aviso de gravacoes.
-        // appHeadBox (nao headBox): a Galeria reutiliza
-        // headBox p/ o titulo dela e sobrescrevia a
-        // referencia, entao o cabecalho do app nao sumia
-        // na aba Ao vivo (print do Christian 17/12).
-        if (appHeadBox != null) appHeadBox.setVisibility(
+        // Aba Ao vivo (ordem do Christian 17/12): o logo
+        // do app FICA, so os textos "NV-CAT Viewer /
+        // Assistir gravacoes" somem, e o titulo "Ao vivo"
+        // da aba fica. So nessa aba.
+        if (appHeadBox != null)
+            appHeadBox.setVisibility(View.VISIBLE);
+        if (appTitlesBox != null) appTitlesBox.setVisibility(
                 aba == 1 ? View.GONE : View.VISIBLE);
         if (status != null) status.setVisibility(
                 aba == 0 || aba == 1 ? View.GONE : View.VISIBLE);
@@ -1046,6 +1049,7 @@ public class ViewerActivity extends Activity {
         });
         head.addView(logo, new LinearLayout.LayoutParams(dp(56), dp(56)));
         LinearLayout titles = new LinearLayout(this);
+        appTitlesBox = titles;
         titles.setOrientation(LinearLayout.VERTICAL);
         titles.setPadding(dp(12), 0, 0, 0);
         titles.addView(text("NV-CAT Viewer", 24, INK, true));
@@ -1322,21 +1326,13 @@ public class ViewerActivity extends Activity {
 
     // ---------- Grade (aba Ao vivo) ----------
     private void buildAoVivo(LinearLayout page) {
-        // Cabecalho da aba: logo + "Ao vivo" + subtitulo.
-        // Nesta aba o cabecalho do app (NV-CAT Viewer) some
-        // (ordem do Christian 17/12: so nessa aba).
+        // Titulo da aba sem segundo logo: o logo do app ja
+        // esta no cabecalho acima (ordem do Christian
+        // 17/12: "Ao vivo" fica, "NV-CAT Viewer" sai, so
+        // nessa aba; o logo do app nao sai).
         LinearLayout head = row();
-        ImageView logo = new ImageView(this);
-        logo.setImageResource(isDark()
-                ? R.drawable.splash_white
-                : R.drawable.splash_black);
-        logo.setAdjustViewBounds(true);
-        logo.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        head.addView(logo, new LinearLayout.LayoutParams(
-                dp(34), dp(52)));
         LinearLayout texts = new LinearLayout(this);
         texts.setOrientation(LinearLayout.VERTICAL);
-        texts.setPadding(dp(12), 0, 0, 0);
         TextView title = text("Ao vivo", 26, INK, true);
         title.setSingleLine(true);
         texts.addView(title);
