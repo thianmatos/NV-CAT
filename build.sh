@@ -1,3 +1,4 @@
+# Build NV-CAT gravador v1.78 OFICIAL (18/12/2026, ordem do Christian): monitoramento de estabilidade 10 min pos-alarme, recaida alarma na hora.
 # v1.77 oficial (17/12/2026, ordem do Christian "ja lanca direto como atualizacao, so pro multicam"): grade/multicam do Viewer em qualidade fluida -- sessao RTSP secundaria (/onvif2) sob demanda por canal so enquanto ha espectador de grade (+10s), sem gravar e sem tocar sessao principal/identidade/Drive/alarme/PTZ; tela cheia continua principal; secundario falhou/sem video 8s = fallback p/ principal na mesma conexao + espera 60s p/ tentar de novo; status anuncia relayFluida + fluidaAtiva/Pronta/Espectadores/Resolucao por canal. Viewer antigo ignora (grade principal como antes).
 # v1.76 oficial (17/12/2026): trava de compatibilidade do Ao vivo de fora aceita armeabi-v7a (a v1.75 instalava no A01 32-bit mas supported() ainda exigia arm64 e o recurso nao ligaria). Nada mais muda.
 # v1.75 oficial (17/12/2026): CORRECAO DE COMPATIBILIDADE -- v1.74 saiu so com libs arm64-v8a e o Galaxy A01 (Android 32-bit armeabi-v7a) recusou a atualizacao como incompativel. Motor VPN agora compilado e empacotado nos dois ABIs (arm64-v8a + armeabi-v7a), igual no Viewer v0.70. Nada mais muda.
@@ -62,7 +63,7 @@ BT="$HOME/workspace/android-build/sdk-manual/build-tools/android-14"
 AJAR="$HOME/workspace/android-build/sdk-manual/platforms/android-34/android.jar"
 APP="$HOME/workspace/android-build/nv-cat"
 OUT="$APP/build"
-APK="$HOME/workspace/your_files/NV-CAT v1.77.apk"
+APK="$HOME/workspace/your_files/NV-CAT v1.78.apk"
 # Falha alto se o manifesto oficial nao for o da v1.76.
 for esperado in 'package="com.christian.nvcat"' 'android:versionCode="177"' \
     'android:versionName="1.77"' 'android:label="NV-CAT"' \

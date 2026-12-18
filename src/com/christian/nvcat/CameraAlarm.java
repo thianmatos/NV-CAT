@@ -51,6 +51,10 @@ public final class CameraAlarm {
     private static boolean running;
     private static final boolean[] alarming = new boolean[CamRecorder.MAX_CHANNELS];
     private static final boolean[] silenced = new boolean[CamRecorder.MAX_CHANNELS];
+    // Recaida: canal que caiu de novo dentro do monitoramento
+    // de estabilidade (Christian, 18/12/2026).
+    private static final boolean[] relapse = new boolean[CamRecorder.MAX_CHANNELS];
+    private static final long PROBATION_MS = 600_000L;
     private static boolean alarmActive;
     private static long nextCycleAt;
     private static int cycleCount;
@@ -285,11 +289,31 @@ public final class CameraAlarm {
                 if (alarming[ch]) {
                     alarming[ch] = false;
                     silenced[ch] = false;
+                    relapse[ch] = false;
+                    // Monitoramento de estabilidade: 10 min de olho
+                    // apos reconectar de um alarme (desligado na mao
+                    // ou sozinho); recaida nesse periodo alarma na
+                    // hora, sem esperar o limite de novo.
+                    if (ed == null) ed = p.edit();
+                    ed.putLong("alarm_probation_until_ch" + ch,
+                            now + PROBATION_MS);
                     DiagLog.log("[canal " + (ch + 1) + "] Alarme: camera "
-                            + "reconectou, alarme parado.");
+                            + "reconectou, alarme parado. Monitorando "
+                            + "estabilidade por 10 min.");
                     if (!anyAlarming()) stopEngine();
-                    speak("Câmera " + (ch + 1) + " reconectada.");
+                    speak("Câmera " + (ch + 1) + " reconectada. "
+                            + "Monitorando estabilidade por 10 minutos.");
                     updateNotification();
+                } else {
+                    long probUntil = p.getLong(
+                            "alarm_probation_until_ch" + ch, 0);
+                    if (probUntil > 0 && now >= probUntil) {
+                        if (ed == null) ed = p.edit();
+                        ed.putLong("alarm_probation_until_ch" + ch, 0);
+                        DiagLog.log("[canal " + (ch + 1) + "] Alarme: "
+                                + "camera estavel apos monitoramento.");
+                        speak("Câmera " + (ch + 1) + " estável.");
+                    }
                 }
             } else {
                 if (since == 0) {
@@ -299,7 +323,26 @@ public final class CameraAlarm {
                     DiagLog.log("[canal " + (ch + 1) + "] Alarme: camera "
                             + "desconectada, contando o tempo.");
                 }
-                if (on && !alarming[ch] && now - since >= threshold) {
+                long probUntil = p.getLong(
+                        "alarm_probation_until_ch" + ch, 0);
+                boolean inProbation = probUntil > 0 && now < probUntil;
+                if (on && !alarming[ch] && inProbation) {
+                    alarming[ch] = true;
+                    silenced[ch] = false;
+                    relapse[ch] = true;
+                    if (ed == null) ed = p.edit();
+                    ed.putLong("alarm_probation_until_ch" + ch, 0);
+                    DiagLog.log("[canal " + (ch + 1) + "] Alarme: camera "
+                            + "caiu de novo dentro do monitoramento, "
+                            + "disparando alarme.");
+                    if (!alarmActive) {
+                        alarmActive = true;
+                        nextCycleAt = now;
+                    } else {
+                        nextCycleAt = Math.min(nextCycleAt, now);
+                    }
+                    updateNotification();
+                } else if (on && !alarming[ch] && now - since >= threshold) {
                     alarming[ch] = true;
                     silenced[ch] = false;
                     DiagLog.log("[canal " + (ch + 1) + "] Alarme: camera "
@@ -414,7 +457,9 @@ public final class CameraAlarm {
                 if (!alarmActive || !anyAlarming()) return;
                 for (int ch = 0; ch < alarming.length; ch++) {
                     if (alarming[ch] && !silenced[ch])
-                        speak("Câmera " + (ch + 1) + " desconectada.");
+                        speak(relapse[ch]
+                                ? "Câmera " + (ch + 1) + " caiu de novo."
+                                : "Câmera " + (ch + 1) + " desconectada.");
                 }
                 handler.postDelayed(new Runnable() {
                     @Override public void run() {
