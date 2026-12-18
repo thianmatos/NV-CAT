@@ -128,8 +128,24 @@ public class ViewerSaf {
     // Varre a arvore inteira (BFS). Retorna entradas de arquivo;
     // pastas so sao seguidas. Erros de uma subpasta nao derrubam
     // a varredura toda.
+    // Cache curto da varredura (18/12/2026): trocar de aba
+    // nao varre os milhares de arquivos de novo; o refresh
+    // de 1 min continua fresco (cache de 45s).
+    private static List<Entrada> varreduraCache;
+    private static String varreduraCacheTree;
+    private static long varreduraCacheEm;
     private static List<Entrada> varrer(Context ctx, Uri tree)
             throws Exception {
+        long agora = System.currentTimeMillis();
+        if (varreduraCache != null
+                && tree.toString().equals(varreduraCacheTree)
+                && agora - varreduraCacheEm < 45_000) {
+            DiagLog.log("Viewer SAF varredura: cache de "
+                    + ((agora - varreduraCacheEm) / 1000)
+                    + "s reaproveitado (" + varreduraCache.size()
+                    + " arquivos)");
+            return varreduraCache;
+        }
         List<Entrada> arquivos = new ArrayList<Entrada>();
         String raizId = DocumentsContract.getTreeDocumentId(tree);
         ArrayDeque<Object[]> fila = new ArrayDeque<Object[]>();
@@ -200,6 +216,9 @@ public class ViewerSaf {
         ultimosArquivos = arquivos.size();
         DiagLog.log("Viewer SAF varredura: " + total
                 + " entradas, " + arquivos.size() + " arquivos");
+        varreduraCache = arquivos;
+        varreduraCacheTree = tree.toString();
+        varreduraCacheEm = System.currentTimeMillis();
         return arquivos;
     }
 

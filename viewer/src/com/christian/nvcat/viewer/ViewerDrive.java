@@ -383,12 +383,25 @@ public class ViewerDrive {
 
     // Pasta NV-CAT (criada pelo app gravador; escopo drive.file do
     // mesmo projeto enxerga, igual ao site).
+    // Cache curto da pasta propria (18/12/2026): a busca se
+    // repetia a cada sincronizacao. Chave = token, entao
+    // trocar de conta nao reaproveita a pasta da outra.
+    private static String pastaCacheToken, pastaCacheId;
+    private static long pastaCacheEm;
     private static String pastaNvCat(String token) throws Exception {
+        long agora = System.currentTimeMillis();
+        if (token != null && token.equals(pastaCacheToken)
+                && pastaCacheId != null && !pastaCacheId.isEmpty()
+                && agora - pastaCacheEm < 600_000)
+            return pastaCacheId;
         String q = "name='NV-CAT' and mimeType="
                 + "'application/vnd.google-apps.folder' and trashed=false";
+        // sharedWithMe NAO e campo de resposta (so termo de
+        // busca): pedi-lo derrubava a consulta com HTTP 400
+        // (18/12/2026). ownedByMe e o campo certo.
         JSONObject r = getJson(API + "/files?q=" + enc(q)
-                + "&fields=files(id,name,sharedWithMe,"
-                + "owners(me))&pageSize=10", token);
+                + "&fields=files(id,name,ownedByMe)"
+                + "&pageSize=10", token);
         if (r == null) return "";
         JSONArray files = r.optJSONArray("files");
         if (files == null) return "";
@@ -398,10 +411,12 @@ public class ViewerDrive {
         // passo 3 de lerJsonNome (e registra convite detectado).
         for (int i = 0; i < files.length(); i++) {
             JSONObject f = files.getJSONObject(i);
-            JSONArray owners = f.optJSONArray("owners");
-            boolean minha = owners != null && owners.length() > 0
-                    && owners.getJSONObject(0).optBoolean("me", false);
-            if (minha) return f.optString("id", "");
+            if (f.optBoolean("ownedByMe", false)) {
+                pastaCacheToken = token;
+                pastaCacheId = f.optString("id", "");
+                pastaCacheEm = agora;
+                return pastaCacheId;
+            }
         }
         return "";
     }
