@@ -1,3 +1,4 @@
+# Build NV-CAT gravador v1.81 OFICIAL (18/12/2026): sem injecao de silencio por buraco de audio (duplicava intervalo).
 # Build NV-CAT gravador v1.80 OFICIAL (18/12/2026): instabilidade conta so quedas de 2 a 10 min, 7 em 1h = voz.
 # Build NV-CAT gravador v1.79 OFICIAL (18/12/2026, ordem do Christian): 7 quedas em 1h = aviso de instabilidade so com a voz.
 # Build NV-CAT gravador v1.78 OFICIAL (18/12/2026, ordem do Christian): monitoramento de estabilidade 10 min pos-alarme, recaida alarma na hora.
@@ -65,10 +66,10 @@ BT="$HOME/workspace/android-build/sdk-manual/build-tools/android-14"
 AJAR="$HOME/workspace/android-build/sdk-manual/platforms/android-34/android.jar"
 APP="$HOME/workspace/android-build/nv-cat"
 OUT="$APP/build"
-APK="$HOME/workspace/your_files/NV-CAT v1.80.apk"
+APK="$HOME/workspace/your_files/NV-CAT v1.81.apk"
 # Falha alto se o manifesto oficial nao for o da v1.76.
-for esperado in 'package="com.christian.nvcat"' 'android:versionCode="180"' \
-    'android:versionName="1.80"' 'android:label="NV-CAT"' \
+for esperado in 'package="com.christian.nvcat"' 'android:versionCode="181"' \
+    'android:versionName="1.81"' 'android:label="NV-CAT"' \
     'android:minSdkVersion="23"' 'android:targetSdkVersion="34"' \
     'android.permission.FOREGROUND_SERVICE_SPECIAL_USE' \
     'android:foregroundServiceType="specialUse"' \

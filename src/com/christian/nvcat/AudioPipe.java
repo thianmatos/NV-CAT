@@ -216,7 +216,12 @@ public class AudioPipe {
                     firstPcmNano = agora - (long) (missing + len)
                             * 1000000000L / sampleRate;
                 }
-                if (missing > 0) {
+                // Sem injecao de silencio por buraco (18/12/2026):
+                // em TCP interleaved o stall represa e entrega em
+                // rajada; silencio + audio real duplicava o
+                // intervalo (segmento com 1206 amostras em 45s).
+                // O anti-drift cuida do deslocamento.
+                if (false && missing > 0) {
                     encodePcm(new byte[missing * channels * 2]);
                     silenceFilledSamples += missing;
                     silenceEvents++;

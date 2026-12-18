@@ -447,8 +447,11 @@ public class SegmentPlayer {
                         // (stream continuo) -- sync preservado e
                         // underrun (fila 0-80ms, gargalo camera 1)
                         // deixa de acontecer em stall/gap curto.
-                        long leadUs = Math.max(40000, Math.min(750000,
-                                latencyEstUs + 250000));
+                        // Lead curto (18/12/2026): fila profunda
+                        // virava atraso audivel em segmento com
+                        // excesso de audio.
+                        long leadUs = Math.max(40000, Math.min(350000,
+                                latencyEstUs + 40000));
                         // Busca detectada: posicao saltou para tras ou
                         // muito alem da amostra atual.
                         if (lastPos >= 0 && (pos < lastPos - 500000 || pos > lastPos + 500000
@@ -544,7 +547,7 @@ public class SegmentPlayer {
                                 idx++; audioDiscardEvents++; continue;
                             }
                             if (pts > pos + leadUs) break;
-                            if (effPts > pos + leadUs) break;
+                            if (effPts > pos + 250000) break;
                             AudioEntry ae = audioEntryAt(idx);
                             if (ae == null) { idx = audioChainFirst(); continue; }
                             Fmp4.Sample sm = ae.sm;
@@ -722,7 +725,7 @@ public class SegmentPlayer {
                                     }
                                 }
                             } catch (Exception ignored) {}
-                            if (ok && Math.abs(offsetUs) > 600000) {
+                            if (ok && Math.abs(offsetUs) > 900000) {
                                 // Desvio absurdo: ressincronia dura
                                 // (flush + reposiciona) em vez de
                                 // ignorar/corrigir devagar.
