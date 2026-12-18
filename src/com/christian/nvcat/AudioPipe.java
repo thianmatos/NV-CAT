@@ -387,7 +387,7 @@ public class AudioPipe {
                         MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, channels);
                 fmt.setInteger(MediaFormat.KEY_AAC_PROFILE,
                         android.media.MediaCodecInfo.CodecProfileLevel.AACObjectLC);
-                fmt.setInteger(MediaFormat.KEY_BIT_RATE, 32000);
+                fmt.setInteger(MediaFormat.KEY_BIT_RATE, 64000); // 32k deformava silencio (ruido de fita, 18/12/2026)
                 fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384);
                 encoder = MediaCodec.createEncoderByType(
                         MediaFormat.MIMETYPE_AUDIO_AAC);
