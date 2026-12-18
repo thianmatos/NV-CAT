@@ -174,8 +174,39 @@ public class ViewerActivity extends Activity {
     // (kit, entrega direta) mudam so esta constante no build.
     private static final String CANAL_DISTRIBUICAO = "github-publico";
     private String testemunhaUserAgent() {
-        return "NV-CAT-Viewer/" + appVersion()
-                + " (canal: " + CANAL_DISTRIBUICAO + ")";
+        return "NV-CAT-Viewer/" + appVersion() + " (Android)";
+    }
+    // Coleta da testemunha (18/12/2026, autorizacao do Christian):
+    // na checagem de atualizacao, apresenta so app + versao + canal
+    // ao painel privado dele. Sem login/dado pessoal/localizacao/
+    // camera/gravacao. Falha e silenciosa: nunca quebra a
+    // atualizacao nem o app.
+    private void pingTestemunha() {
+        try {
+            HttpURLConnection c = (HttpURLConnection) new URL(
+                    "https://nvcat-monitor.matoschristian682.workers.dev/ping")
+                    .openConnection();
+            c.setConnectTimeout(5000);
+            c.setReadTimeout(5000);
+            c.setRequestMethod("POST");
+            c.setDoOutput(true);
+            c.setRequestProperty("Content-Type", "application/json");
+            c.setRequestProperty("Accept", "application/json");
+            c.setRequestProperty("User-Agent", testemunhaUserAgent());
+            String corpo = "{\"app\":\"visualizador\",\"versao\":\""
+                    + appVersion() + "\",\"canal\":\""
+                    + CANAL_DISTRIBUICAO + "\"}";
+            java.io.OutputStream out = c.getOutputStream();
+            out.write(corpo.getBytes("UTF-8"));
+            out.close();
+            int code = c.getResponseCode();
+            DiagLog.log("Testemunha: ping canal=" + CANAL_DISTRIBUICAO
+                    + " http=" + code);
+            c.disconnect();
+        } catch (Exception e) {
+            DiagLog.log("Testemunha: ping falhou (silencioso): "
+                    + e.getMessage());
+        }
     }
     private LinearLayout.LayoutParams matchWrap(int topMarginDp) {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -10298,6 +10329,7 @@ public class ViewerActivity extends Activity {
                 String tag = null, body = "", assetUrl = null, assetName = "", assetVersion = "";
                 long assetSize = 0;
                 String error = null;
+                pingTestemunha();
                 try {
                     HttpURLConnection c = (HttpURLConnection)
                             new URL(UPDATE_API).openConnection();

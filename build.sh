@@ -1,3 +1,4 @@
+# Build NV-CAT gravador v1.89 OFICIAL (18/12/2026, autorizacao do Christian): coleta da testemunha ligada -- ping app+versao+canal github-publico ao painel privado na checagem de atualizacao, falha silenciosa, sem dado pessoal/login. Audio/Ao vivo/Drive/tunel/alarme intactos.
 # Build NV-CAT gravador v1.88 OFICIAL (18/12/2026, ordem do Christian "quero isso pra hoje"): atualizacao como testemunha -- ao procurar atualizacao/baixar, apresenta so versao + canal de distribuicao (github-publico) no User-Agent e no log de abertura; sem login/dado pessoal/localizacao/camera. Audio/Ao vivo/Drive/tunel/alarme intactos.
 # Build NV-CAT gravador v1.85 OFICIAL (18/12/2026): recaida no monitoramento avisa so com a voz, sem alarme.
 # Build NV-CAT gravador v1.84 OFICIAL (18/12/2026): AAC de volta a 32kbps (pedido dele); mantem sem duplicacao.
@@ -71,10 +72,10 @@ BT="$HOME/workspace/android-build/sdk-manual/build-tools/android-14"
 AJAR="$HOME/workspace/android-build/sdk-manual/platforms/android-34/android.jar"
 APP="$HOME/workspace/android-build/nv-cat"
 OUT="$APP/build"
-APK="$HOME/workspace/your_files/NV-CAT v1.88.apk"
+APK="$HOME/workspace/your_files/NV-CAT v1.89.apk"
 # Falha alto se o manifesto oficial nao for o da v1.76.
-for esperado in 'package="com.christian.nvcat"' 'android:versionCode="188"' \
-    'android:versionName="1.88"' 'android:label="NV-CAT"' \
+for esperado in 'package="com.christian.nvcat"' 'android:versionCode="189"' \
+    'android:versionName="1.89"' 'android:label="NV-CAT"' \
     'android:minSdkVersion="23"' 'android:targetSdkVersion="34"' \
     'android.permission.FOREGROUND_SERVICE_SPECIAL_USE' \
     'android:foregroundServiceType="specialUse"' \
