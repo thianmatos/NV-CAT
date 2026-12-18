@@ -381,11 +381,6 @@ public class SegmentPlayer {
                 long epochLatencyUsedUs = latencyEstUs;
                 boolean epochValid = true;
                 long lastFedPtsUs = -1;
-                // Fim do conteudo ja alimentado (PTS efetivo):
-                // amostra excedente/comprimida nao vira fila
-                // audivel (correcao 18/12/2026).
-                long fedContentEndUs = -1;
-                int hardResyncStreak = 0;
                 AudioTimestamp audioTs = new AudioTimestamp();
                 long lastMeasureMs = 0;
                 int syncMeasures = 0;
@@ -447,11 +442,8 @@ public class SegmentPlayer {
                         // (stream continuo) -- sync preservado e
                         // underrun (fila 0-80ms, gargalo camera 1)
                         // deixa de acontecer em stall/gap curto.
-                        // Lead curto (18/12/2026): fila profunda
-                        // virava atraso audivel em segmento com
-                        // excesso de audio.
-                        long leadUs = Math.max(40000, Math.min(350000,
-                                latencyEstUs + 40000));
+                        long leadUs = Math.max(40000, Math.min(750000,
+                                latencyEstUs + 250000));
                         // Busca detectada: posicao saltou para tras ou
                         // muito alem da amostra atual.
                         if (lastPos >= 0 && (pos < lastPos - 500000 || pos > lastPos + 500000
@@ -468,7 +460,6 @@ public class SegmentPlayer {
                                 idx++;
                             epochBasePtsUs = -1;
                             lastWrittenPtsUs = -1;
-                            fedContentEndUs = -1;
                             epochFramesWritten = 0;
                             epochValid = true;
                             epochLatencyUsedUs = latencyEstUs;
@@ -519,7 +510,6 @@ public class SegmentPlayer {
                                 idx++;
                             epochBasePtsUs = -1;
                             lastWrittenPtsUs = -1;
-                            fedContentEndUs = -1;
                             epochFramesWritten = 0;
                             epochValid = true;
                             epochLatencyUsedUs = latencyEstUs;
@@ -532,30 +522,16 @@ public class SegmentPlayer {
                             } catch (Exception ignored) {}
                         }
                         boolean fed = false;
-                        // PTS efetivo por conteudo (18/12/2026):
-                        // cada amostra AAC vira sempre 64ms de PCM;
-                        // em segmento com excesso/comprimido, dezenas
-                        // venciam juntas e viravam fila audivel =
-                        // atraso absurdo. Amostra cujo conteudo
-                        // terminaria >400ms atras do video e podada
-                        // antes de decodificar, igual player comum.
-                        long frameDurUs = 1024000000L / rate;
-                        while (idx < audioChainSize()) {
-                            long pts = audioPtsAt(idx);
-                            long effPts = Math.max(pts, fedContentEndUs);
-                            // PTS muito atras do video = conteudo
-                            // excedente: poda mesmo com effPts a
-                            // frente (18/12/2026).
-                            if (pts < pos - 400000) {
-                                idx++; audioDiscardEvents++;
-                                fedContentEndUs = pts;
-                                continue;
-                            }
-                            if (effPts + frameDurUs < pos - 400000) {
-                                idx++; audioDiscardEvents++; continue;
-                            }
-                            if (pts > pos + leadUs) break;
-                            if (effPts > pos + 250000) break;
+                        // Quadro cujo PTS ja passou >400ms: descarta
+                        // em vez de perseguir backlog (segmentos
+                        // antigos com amostras AAC a mais que a
+                        // duracao: fila crescia e pipocava).
+                        while (idx < audioChainSize()
+                                && audioPtsAt(idx) < pos - 400000) {
+                            idx++; audioDiscardEvents++;
+                        }
+                        while (idx < audioChainSize()
+                                && audioPtsAt(idx) <= pos + leadUs) {
                             AudioEntry ae = audioEntryAt(idx);
                             if (ae == null) { idx = audioChainFirst(); continue; }
                             Fmp4.Sample sm = ae.sm;
@@ -570,8 +546,6 @@ public class SegmentPlayer {
                                         Math.min(sm.size, buf.capacity()),
                                         sm.ptsUs, 0);
                                 lastFedPtsUs = sm.ptsUs;
-                                fedContentEndUs = Math.max(sm.ptsUs,
-                                        fedContentEndUs) + frameDurUs;
                                 idx++;
                                 fed = true;
                             }
@@ -618,11 +592,7 @@ public class SegmentPlayer {
                                         long gapUs = info.presentationTimeUs
                                                 - lastWrittenPtsUs
                                                 - 1024000000L / rate;
-                                        // Salto >250ms e relogio, nao
-                                        // buraco: nao inventa silencio
-                                        // (18/12/2026).
-                                        if (gapUs > 250000) epochValid = false;
-                                        if (gapUs > 32000 && gapUs <= 250000) {
+                                        if (gapUs > 32000 && gapUs <= 10000000) {
                                             int silBytes = (int) (gapUs * rate
                                                     / 1000000L) * 2 * channels;
                                             byte[] sil = new byte[Math.min(silBytes, 65536)];
@@ -729,25 +699,11 @@ public class SegmentPlayer {
                                                 + (ptsAtFrame - snap[0]) * 1000L;
                                         offsetUs = (audioTs.nanoTime
                                                 - wallForPts) / 1000;
-                                        ok = Math.abs(offsetUs) <= 3000000;
+                                        ok = Math.abs(offsetUs) <= 1000000;
                                     }
                                 }
                             } catch (Exception ignored) {}
-                            if (ok && Math.abs(offsetUs) > 1500000) {
-                                // Desvio absurdo: ressincronia dura
-                                // (flush + reposiciona) em vez de
-                                // ignorar/corrigir devagar.
-                                if (++hardResyncStreak >= 2) {
-                                    hardResyncStreak = 0;
-                                    audioMuted = true;
-                                    DiagLog.log("Playback audio sync "
-                                            + "ressincronia dura offset="
-                                            + (offsetUs / 1000) + "ms");
-                                }
-                                syncMeasures++;
-                                syncLastOffsetUs = offsetUs;
-                            } else if (ok) {
-                                hardResyncStreak = 0;
+                            if (ok) {
                                 syncMeasures++;
                                 syncLastOffsetUs = offsetUs;
                                 syncOffsetSumUs += offsetUs;
@@ -759,7 +715,7 @@ public class SegmentPlayer {
                                 // offset residual; aproxima metade
                                 // do caminho por medicao (sem
                                 // realimentar o proprio ajuste).
-                                long candidate = Math.max(0, Math.min(1200000,
+                                long candidate = Math.max(0, Math.min(520000,
                                         epochLatencyUsedUs + offsetUs));
                                 latencyEstUs += (candidate - latencyEstUs) / 2;
                                 if (syncMeasures % 5 == 1
