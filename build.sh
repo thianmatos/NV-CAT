@@ -1,3 +1,4 @@
+# Build NV-CAT gravador v1.92 OFICIAL (18/12/2026, ordem do Christian): verificacao automatica periodica de atualizacao 1x/dia (alarme inexato, so com internet, falha silenciosa, notificacao sem forcar) com apresentacao de procedencia na mesma checagem; manual pelo logo continua. Gravacao/Ao vivo/tunel/Drive/alarme/audio intactos.
 # Build NV-CAT gravador v1.90 OFICIAL (18/12/2026, ordem do Christian "lancar como oficial"): Ao vivo abre respeitando a orientacao atual (vertical abre vertical com painel, sem girar sozinho; sensor livre, Girar continua manual) + painel horizontal encolhe o pad em tela baixa p/ nada cortar. Grade/PTZ/audio/Drive/tunel/alarme intactos.
 # Build NV-CAT gravador v1.89 OFICIAL (18/12/2026, autorizacao do Christian): coleta da testemunha ligada -- ping app+versao+canal github-publico ao painel privado na checagem de atualizacao, falha silenciosa, sem dado pessoal/login. Audio/Ao vivo/Drive/tunel/alarme intactos.
 # Build NV-CAT gravador v1.88 OFICIAL (18/12/2026, ordem do Christian "quero isso pra hoje"): atualizacao como testemunha -- ao procurar atualizacao/baixar, apresenta so versao + canal de distribuicao (github-publico) no User-Agent e no log de abertura; sem login/dado pessoal/localizacao/camera. Audio/Ao vivo/Drive/tunel/alarme intactos.
@@ -73,10 +74,10 @@ BT="$HOME/workspace/android-build/sdk-manual/build-tools/android-14"
 AJAR="$HOME/workspace/android-build/sdk-manual/platforms/android-34/android.jar"
 APP="$HOME/workspace/android-build/nv-cat"
 OUT="$APP/build"
-APK="$HOME/workspace/your_files/NV-CAT v1.91.apk"
+APK="$HOME/workspace/your_files/NV-CAT v1.92.apk"
 # Falha alto se o manifesto oficial nao for o da v1.76.
-for esperado in 'package="com.christian.nvcat"' 'android:versionCode="191"' \
-    'android:versionName="1.91"' 'android:label="NV-CAT"' \
+for esperado in 'package="com.christian.nvcat"' 'android:versionCode="192"' \
+    'android:versionName="1.92"' 'android:label="NV-CAT"' \
     'android:minSdkVersion="23"' 'android:targetSdkVersion="34"' \
     'android.permission.FOREGROUND_SERVICE_SPECIAL_USE' \
     'android:foregroundServiceType="specialUse"' \

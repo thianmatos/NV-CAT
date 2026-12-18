@@ -172,7 +172,7 @@ public class ViewerActivity extends Activity {
     // canal de distribuicao. Sem login, sem dado pessoal, sem
     // localizacao, sem camera/gravacao. Copias de outro canal
     // (kit, entrega direta) mudam so esta constante no build.
-    private static final String CANAL_DISTRIBUICAO = "github-publico";
+    static final String CANAL_DISTRIBUICAO = "github-publico";
     private String testemunhaUserAgent() {
         return "NV-CAT-Viewer/" + appVersion() + " (Android)";
     }
@@ -189,7 +189,7 @@ public class ViewerActivity extends Activity {
     // sai do aparelho. So vai codigo embaralhado sem volta
     // (HMAC) + app + versao + canal, na checagem de atualizacao.
     private static final String AVISO_DISTRIBUICAO =
-            "Controle de distribuição\n\nPra saber a procedência das cópias do NV-CAT e evitar distribuição irregular, ao procurar atualização o aplicativo envia só o nome do aplicativo, a versão, o canal de onde a cópia veio e um código embaralhado do aparelho.\n\nEsse código não é o MAC, não é nome, não é e-mail e não é localização. Ele serve só pra reconhecer que é o mesmo aparelho procurando de novo, ou um aparelho novo usando uma cópia compartilhada.\n\nNenhuma imagem, gravação, câmera ou senha sai do seu aparelho por esse controle. Se você não procurar atualização, nada é enviado.";
+            "Controle de distribuição\n\nPra saber a procedência das cópias do NV-CAT e evitar distribuição irregular, ao procurar atualização o aplicativo envia só o nome do aplicativo, a versão, o canal de onde a cópia veio e um código embaralhado do aparelho.\n\nEsse código não é o MAC, não é nome, não é e-mail e não é localização. Ele serve só pra reconhecer que é o mesmo aparelho procurando de novo, ou um aparelho novo usando uma cópia compartilhada.\n\nNenhuma imagem, gravação, câmera ou senha sai do seu aparelho por esse controle. A procura de atualização é automática uma vez por dia, e é nela que essa apresentação acontece.";
     private String chaveLocalDispositivo() {
         try {
             String[] ifs = {"wlan0", "eth0"};
@@ -673,7 +673,10 @@ public class ViewerActivity extends Activity {
         else if (ViewerDrive.loggedIn(this)) carregarNuvem(false);
         else carregarLocal(false);
         // Verificacao silenciosa no maximo 1x/dia (aviso
-        // automatico de versao nova, como no original).
+        // automatico de versao nova, como no original) +
+        // agendamento periodico diario mesmo com o app
+        // fechado (18/12, ordem do Christian).
+        UpdateCheckReceiver.agendar(this);
         ui.postDelayed(new Runnable() {
             @Override public void run() { maybeSilentUpdateCheck(); }
         }, 4500);
