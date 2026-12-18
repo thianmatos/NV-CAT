@@ -65,8 +65,8 @@ APP="$HOME/workspace/android-build/nv-cat"
 OUT="$APP/build"
 APK="$HOME/workspace/your_files/NV-CAT v1.78.apk"
 # Falha alto se o manifesto oficial nao for o da v1.76.
-for esperado in 'package="com.christian.nvcat"' 'android:versionCode="177"' \
-    'android:versionName="1.77"' 'android:label="NV-CAT"' \
+for esperado in 'package="com.christian.nvcat"' 'android:versionCode="178"' \
+    'android:versionName="1.78"' 'android:label="NV-CAT"' \
     'android:minSdkVersion="23"' 'android:targetSdkVersion="34"' \
     'android.permission.FOREGROUND_SERVICE_SPECIAL_USE' \
     'android:foregroundServiceType="specialUse"' \
