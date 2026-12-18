@@ -1662,8 +1662,11 @@ public class ViewerActivity extends Activity {
             synchronized (liveCelulas) {
                 semGrade = liveCelulas.isEmpty();
             }
+            // Caixa de status some quando alguma camera ja
+            // esta tocando (18/12/2026: banner "nenhuma
+            // gravando" ficava ate ele apertar Reconectar).
             liveSyncBox.setVisibility(
-                    liveFalhou || semGrade
+                    (liveFalhou || semGrade) && !algumTocando
                             ? View.VISIBLE : View.GONE);
         }
         if (liveFs) {
@@ -3699,7 +3702,19 @@ public class ViewerActivity extends Activity {
         new Thread(new Runnable() {
             @Override public void run() {
                 while (gen == liveGen && liveAtivo) {
-                    try { Thread.sleep(10000); }
+                    // Sem nenhuma gravando (gravador acordando,
+                    // confirmando identidade): status fresco a
+                    // cada 3s p/ grade entrar sozinha, sem ele
+                    // apertar Reconectar (18/12/2026).
+                    boolean algumaGravando = false;
+                    synchronized (liveCelulas) {
+                        for (LiveCelula c : liveCelulas)
+                            if ("gravando".equals(c.estado)
+                                    || c.tocando)
+                                algumaGravando = true;
+                    }
+                    try { Thread.sleep(algumaGravando
+                            ? 10000 : 3000); }
                     catch (InterruptedException e) { return; }
                     if (gen != liveGen || !liveAtivo) return;
                     try {
