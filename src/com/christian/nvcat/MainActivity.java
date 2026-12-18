@@ -257,8 +257,67 @@ public class MainActivity extends Activity {
     // ao painel privado dele. Sem login/dado pessoal/localizacao/
     // camera/gravacao. Falha e silenciosa: nunca quebra a
     // atualizacao nem o app.
+
+    // Controle de distribuicao (18/12/2026, ordem do Christian):
+    // dispositivo unico sem guardar informacao. A chave local
+    // (MAC se legivel, senao identificador estavel permitido,
+    // senao chave gerada e guardada so neste aparelho) nunca
+    // sai do aparelho. So vai codigo embaralhado sem volta
+    // (HMAC) + app + versao + canal, na checagem de atualizacao.
+    private static final String AVISO_DISTRIBUICAO =
+            "Controle de distribuição\n\nPra saber a procedência das cópias do NV-CAT e evitar distribuição irregular, ao procurar atualização o aplicativo envia só o nome do aplicativo, a versão, o canal de onde a cópia veio e um código embaralhado do aparelho.\n\nEsse código não é o MAC, não é nome, não é e-mail e não é localização. Ele serve só pra reconhecer que é o mesmo aparelho procurando de novo, ou um aparelho novo usando uma cópia compartilhada.\n\nNenhuma imagem, gravação, câmera ou senha sai do seu aparelho por esse controle. Se você não procurar atualização, nada é enviado.";
+    private String chaveLocalDispositivo() {
+        try {
+            String[] ifs = {"wlan0", "eth0"};
+            for (String nome : ifs) {
+                java.net.NetworkInterface ni =
+                        java.net.NetworkInterface.getByName(nome);
+                if (ni == null) continue;
+                byte[] mac = ni.getHardwareAddress();
+                if (mac == null || mac.length < 6) continue;
+                StringBuilder sb = new StringBuilder();
+                boolean zerado = true;
+                for (byte b : mac) {
+                    sb.append(String.format("%02x", b & 0xff));
+                    if (b != 0) zerado = false;
+                }
+                String hex = sb.toString();
+                if (!zerado && !"020000000000".equals(hex))
+                    return "mac:" + hex;
+            }
+        } catch (Exception ignored) {}
+        try {
+            String aid = Settings.Secure.getString(getContentResolver(),
+                    Settings.Secure.ANDROID_ID);
+            if (aid != null && aid.length() >= 8
+                    && !"9774d56d682e549c".equals(aid))
+                return "aid:" + aid;
+        } catch (Exception ignored) {}
+        String guardada = prefs().getString("dispositivo_chave_local", null);
+        if (guardada == null) {
+            guardada = "uuid:" + java.util.UUID.randomUUID().toString();
+            prefs().edit().putString("dispositivo_chave_local", guardada).apply();
+        }
+        return guardada;
+    }
+    private String hmacHex(String chave, String msg) {
+        try {
+            javax.crypto.Mac mac = javax.crypto.Mac.getInstance("HmacSHA256");
+            mac.init(new javax.crypto.spec.SecretKeySpec(
+                    chave.getBytes("UTF-8"), "HmacSHA256"));
+            byte[] out = mac.doFinal(msg.getBytes("UTF-8"));
+            StringBuilder sb = new StringBuilder();
+            for (byte b : out) sb.append(String.format("%02x", b & 0xff));
+            return sb.toString();
+        } catch (Exception e) { return null; }
+    }
+    private String codigoDispositivo() {
+        return hmacHex("nvcat-controle-distribuicao-v1-by-thianmatos",
+                chaveLocalDispositivo());
+    }
     private void pingTestemunha() {
         try {
+            String dispositivo = codigoDispositivo();
             HttpURLConnection c = (HttpURLConnection) new URL(
                     "https://nvcat-monitor.matoschristian682.workers.dev/ping")
                     .openConnection();
@@ -271,19 +330,70 @@ public class MainActivity extends Activity {
             c.setRequestProperty("User-Agent", testemunhaUserAgent());
             String corpo = "{\"app\":\"gravador\",\"versao\":\""
                     + appVersion() + "\",\"canal\":\""
-                    + CANAL_DISTRIBUICAO + "\"}";
+                    + CANAL_DISTRIBUICAO + "\""
+                    + (dispositivo != null
+                        ? ",\"dispositivo\":\"" + dispositivo + "\"" : "")
+                    + "}";
             java.io.OutputStream out = c.getOutputStream();
             out.write(corpo.getBytes("UTF-8"));
             out.close();
             int code = c.getResponseCode();
+            String resposta = "";
+            try {
+                java.io.InputStream in = code >= 200 && code < 300
+                        ? c.getInputStream() : c.getErrorStream();
+                if (in != null) {
+                    byte[] buf = new byte[4096];
+                    int n = in.read(buf);
+                    if (n > 0) resposta = new String(buf, 0, n, "UTF-8");
+                    in.close();
+                }
+            } catch (Exception ignored) {}
             DiagLog.log("Testemunha: ping canal=" + CANAL_DISTRIBUICAO
-                    + " http=" + code);
+                    + " http=" + code + " dispositivo="
+                    + (dispositivo != null ? "codigo" : "sem-codigo"));
             c.disconnect();
+            // Desafio de prova: o painel solta um desafio e so
+            // quem tem a chave local destrava a resposta. A chave
+            // e o MAC nunca saem do aparelho; vai so a resposta
+            // embaralhada. Falha silenciosa, nunca quebra nada.
+            if (dispositivo != null && resposta.contains("\"desafio\"")) {
+                java.util.regex.Matcher m = java.util.regex.Pattern
+                        .compile("\"desafio\"\\s*:\\s*\"([a-f0-9]{16,64})\"")
+                        .matcher(resposta);
+                if (m.find()) {
+                    String prova = hmacHex(dispositivo, m.group(1));
+                    if (prova != null) {
+                        HttpURLConnection c2 = (HttpURLConnection) new URL(
+                                "https://nvcat-monitor.matoschristian682.workers.dev/prova")
+                                .openConnection();
+                        c2.setConnectTimeout(5000);
+                        c2.setReadTimeout(5000);
+                        c2.setRequestMethod("POST");
+                        c2.setDoOutput(true);
+                        c2.setRequestProperty("Content-Type", "application/json");
+                        c2.setRequestProperty("Accept", "application/json");
+                        c2.setRequestProperty("User-Agent", testemunhaUserAgent());
+                        String corpo2 = "{\"app\":\"gravador\",\"versao\":\""
+                                + appVersion() + "\",\"canal\":\""
+                                + CANAL_DISTRIBUICAO
+                                + "\",\"dispositivo\":\"" + dispositivo
+                                + "\",\"resposta\":\"" + prova + "\"}";
+                        java.io.OutputStream out2 = c2.getOutputStream();
+                        out2.write(corpo2.getBytes("UTF-8"));
+                        out2.close();
+                        DiagLog.log("Testemunha: prova http="
+                                + c2.getResponseCode());
+                        c2.disconnect();
+                    }
+                }
+            }
         } catch (Exception e) {
             DiagLog.log("Testemunha: ping falhou (silencioso): "
                     + e.getMessage());
         }
     }
+
     private boolean isDark() {
         int mode = prefs().getInt("theme", 1);
         if (mode == 1) return false;
@@ -962,7 +1072,18 @@ public class MainActivity extends Activity {
                 // Primeira abertura: boas-vindas + tutorial, uma vez so.
                 if (!prefs().getBoolean("tutorial_visto", false))
                     showOnboarding(0, 0);
-                else showScreen(0);
+                else {
+                    showScreen(0);
+                    if (!prefs().getBoolean("aviso_distribuicao_visto", false)) {
+                        prefs().edit().putBoolean(
+                                "aviso_distribuicao_visto", true).apply();
+                        new android.app.AlertDialog.Builder(MainActivity.this)
+                                .setTitle("Controle de distribuição")
+                                .setMessage(AVISO_DISTRIBUICAO)
+                                .setPositiveButton("Entendi", null)
+                                .show();
+                    }
+                }
             }
         }, 2000);
     }
@@ -1029,6 +1150,19 @@ public class MainActivity extends Activity {
          + "Algumas câmeras baratas não mandam quadro-chave (IDR). O "
          + "NV-CAT reconhece esse caso e prepara a imagem em silêncio "
          + "antes de mostrar, sem tela verde."},
+        {"Controle de distribuição", "Controle de distribuição",
+         "Procedência das cópias, sem dado pessoal",
+         "Pra saber a procedência das cópias do NV-CAT e evitar "
+         + "distribuição irregular, ao procurar atualização o aplicativo "
+         + "envia só o nome do aplicativo, a versão, o canal de onde a "
+         + "cópia veio e um código embaralhado do aparelho.\n\n"
+         + "Esse código não é o MAC, não é nome, não é e-mail e não é "
+         + "localização. Ele serve só pra reconhecer que é o mesmo "
+         + "aparelho procurando de novo, ou um aparelho novo usando uma "
+         + "cópia compartilhada.\n\n"
+         + "Nenhuma imagem, gravação, câmera ou senha sai do seu "
+         + "aparelho por esse controle. Se você não procurar "
+         + "atualização, nada é enviado."},
     };
 
     private void finishOnboarding() {
@@ -9471,6 +9605,10 @@ public class MainActivity extends Activity {
                 + "com identidade por MAC + prova de senha.\n"
                 + "By @thianmatos",
                 14, muted(), false));
+        LinearLayout distribuicao = cardBox(card());
+        content.addView(distribuicao, matchWrap(14));
+        distribuicao.addView(text("Controle de distribuição", 17, fg(), true));
+        distribuicao.addView(text(AVISO_DISTRIBUICAO, 14, muted(), false));
     }
 
 
