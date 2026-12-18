@@ -322,6 +322,37 @@ public final class CameraAlarm {
                     ed.putLong(key, since);
                     DiagLog.log("[canal " + (ch + 1) + "] Alarme: camera "
                             + "desconectada, contando o tempo.");
+                    // Instabilidade (Christian, 18/12/2026): 7
+                    // quedas em 1 hora -> aviso SO com a voz, sem
+                    // som de alarme nem repeticao.
+                    String fallsKey = "alarm_falls_ch" + ch;
+                    String falls = p.getString(fallsKey, "");
+                    StringBuilder kept = new StringBuilder();
+                    int fallCount = 1;
+                    if (falls != null && !falls.isEmpty()) {
+                        for (String part : falls.split(",")) {
+                            try {
+                                long t = Long.parseLong(part.trim());
+                                if (now - t < 3600_000L) {
+                                    if (kept.length() > 0) kept.append(",");
+                                    kept.append(t);
+                                    fallCount++;
+                                }
+                            } catch (Exception ignored) {}
+                        }
+                    }
+                    if (fallCount >= 7) {
+                        ed.putString(fallsKey, "");
+                        DiagLog.log("[canal " + (ch + 1) + "] Alarme: "
+                                + fallCount + " quedas em 1 hora, "
+                                + "avisando instabilidade so com a voz.");
+                        speak("Câmera " + (ch + 1)
+                                + " instável, verifique as causas.");
+                    } else {
+                        if (kept.length() > 0) kept.append(",");
+                        kept.append(now);
+                        ed.putString(fallsKey, kept.toString());
+                    }
                 }
                 long probUntil = p.getLong(
                         "alarm_probation_until_ch" + ch, 0);
