@@ -1,3 +1,4 @@
+# Build NV-CAT gravador v1.84 OFICIAL (18/12/2026): AAC de volta a 32kbps (pedido dele); mantem sem duplicacao.
 # Build NV-CAT gravador v1.83 OFICIAL (18/12/2026): poda local libera copia nao rastreada >48h (reserva 5GB).
 # Build NV-CAT gravador v1.82 OFICIAL (18/12/2026): AAC 64kbps (32k deformava o silencio).
 # Build NV-CAT gravador v1.81 OFICIAL (18/12/2026): sem injecao de silencio por buraco de audio (duplicava intervalo).
@@ -68,10 +69,10 @@ BT="$HOME/workspace/android-build/sdk-manual/build-tools/android-14"
 AJAR="$HOME/workspace/android-build/sdk-manual/platforms/android-34/android.jar"
 APP="$HOME/workspace/android-build/nv-cat"
 OUT="$APP/build"
-APK="$HOME/workspace/your_files/NV-CAT v1.83.apk"
+APK="$HOME/workspace/your_files/NV-CAT v1.84.apk"
 # Falha alto se o manifesto oficial nao for o da v1.76.
-for esperado in 'package="com.christian.nvcat"' 'android:versionCode="183"' \
-    'android:versionName="1.83"' 'android:label="NV-CAT"' \
+for esperado in 'package="com.christian.nvcat"' 'android:versionCode="184"' \
+    'android:versionName="1.84"' 'android:label="NV-CAT"' \
     'android:minSdkVersion="23"' 'android:targetSdkVersion="34"' \
     'android.permission.FOREGROUND_SERVICE_SPECIAL_USE' \
     'android:foregroundServiceType="specialUse"' \
