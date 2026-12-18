@@ -295,6 +295,13 @@ public class UpdateCheckReceiver extends BroadcastReceiver {
         } catch (Exception e) { return null; }
     }
     private void pingTestemunha(Context ctx, SharedPreferences prefs) {
+        // Copia sem assinatura oficial nao se apresenta como
+        // oficial (18/12/2026).
+        if (!AssinaturaOficial.oficial(ctx)) {
+            DiagLog.log("Assinatura: copia sem assinatura oficial, "
+                    + "apresentacao automatica nao enviada.");
+            return;
+        }
         try {
             String dispositivo = hmacHex(
                     "nvcat-controle-distribuicao-v1-by-thianmatos",

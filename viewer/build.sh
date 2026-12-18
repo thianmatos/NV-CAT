@@ -93,7 +93,7 @@ BT="$HOME/workspace/android-build/sdk-manual/build-tools/android-14"
 AJAR="$HOME/workspace/android-build/sdk-manual/platforms/android-34/android.jar"
 APP="$HOME/workspace/android-build/nv-cat-viewer"
 OUT="$APP/build"
-APK="$HOME/workspace/your_files/NV-CAT Viewer v1.07.apk"
+APK="$HOME/workspace/your_files/NV-CAT Viewer v1.08.apk"
 grep -E 'package=|versionCode|versionName|label=' "$APP/AndroidManifest.xml"
 VER=$(grep -o 'versionName="[^"]*"' "$APP/AndroidManifest.xml" | cut -d'"' -f2)
 VER="${VER%-teste}"
@@ -105,8 +105,12 @@ rm -rf "$OUT"; mkdir -p "$OUT/classes" "$OUT/dex" "$OUT/gen"
   --min-sdk-version 23 --target-sdk-version 34 --java "$OUT/gen"
 javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$AJAR" \
   -d "$OUT/classes" $(find "$APP/src" "$OUT/gen" -name '*.java')
-"$BT/d8" --lib "$AJAR" --min-api 23 --output "$OUT/dex" \
-  $(find "$OUT/classes" -name '*.class')
+(cd "$OUT/classes" && jar cf "$OUT/classes.jar" .)
+java -cp "$BT/lib/d8.jar" com.android.tools.r8.R8 \
+  --release --min-api 23 --lib "$AJAR" \
+  --pg-conf "$APP/proguard-rules.txt" \
+  --pg-map-output "$OUT/mapping.txt" \
+  --output "$OUT/dex" "$OUT/classes.jar"
 bash "$HOME/workspace/android-build/nvcat-vpn-engine/build-engine.sh" \
   com_christian_nvcat_viewer "$OUT/lib"
 (cd "$OUT/dex" && zip -q "$OUT/app-unsigned.apk" classes.dex)

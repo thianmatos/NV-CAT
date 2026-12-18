@@ -316,6 +316,13 @@ public class MainActivity extends Activity {
                 chaveLocalDispositivo());
     }
     private void pingTestemunha() {
+        // Copia sem assinatura oficial nao se apresenta como
+        // oficial (18/12/2026). App continua funcionando igual.
+        if (!AssinaturaOficial.oficial(this)) {
+            DiagLog.log("Assinatura: copia sem assinatura oficial, "
+                    + "apresentacao nao enviada.");
+            return;
+        }
         try {
             String dispositivo = codigoDispositivo();
             HttpURLConnection c = (HttpURLConnection) new URL(
@@ -1073,6 +1080,16 @@ public class MainActivity extends Activity {
         handler.postDelayed(new Runnable() {
             @Override public void run() {
                 if (isFinishing()) return;
+                // Copia reassinada por terceiros: aviso honesto,
+                // app continua funcionando igual (18/12/2026).
+                if (!AssinaturaOficial.oficial(MainActivity.this)) {
+                    DiagLog.log("Assinatura oficial: nao");
+                    new android.app.AlertDialog.Builder(MainActivity.this)
+                            .setTitle(AssinaturaOficial.TITULO_AVISO)
+                            .setMessage(AssinaturaOficial.AVISO)
+                            .setPositiveButton("Entendi", null)
+                            .show();
+                }
                 // Primeira abertura: boas-vindas + tutorial, uma vez so.
                 if (!prefs().getBoolean("tutorial_visto", false))
                     showOnboarding(0, 0);

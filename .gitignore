@@ -6,3 +6,5 @@ build-teste/
 .env
 build-tv/
 viewer/build/
+build-teste-obfuscado/
+build/

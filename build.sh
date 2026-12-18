@@ -1,3 +1,4 @@
+# Build NV-CAT gravador v1.93 OFICIAL (18/12/2026, ordem do Christian): ofuscacao R8 (so renomeia) + verificacao de assinatura oficial (copia reassinada avisa e nao se apresenta como oficial). Resto intacto.
 # Build NV-CAT gravador v1.92 OFICIAL (18/12/2026, ordem do Christian): verificacao automatica periodica de atualizacao 1x/dia (alarme inexato, so com internet, falha silenciosa, notificacao sem forcar) com apresentacao de procedencia na mesma checagem; manual pelo logo continua. Gravacao/Ao vivo/tunel/Drive/alarme/audio intactos.
 # Build NV-CAT gravador v1.90 OFICIAL (18/12/2026, ordem do Christian "lancar como oficial"): Ao vivo abre respeitando a orientacao atual (vertical abre vertical com painel, sem girar sozinho; sensor livre, Girar continua manual) + painel horizontal encolhe o pad em tela baixa p/ nada cortar. Grade/PTZ/audio/Drive/tunel/alarme intactos.
 # Build NV-CAT gravador v1.89 OFICIAL (18/12/2026, autorizacao do Christian): coleta da testemunha ligada -- ping app+versao+canal github-publico ao painel privado na checagem de atualizacao, falha silenciosa, sem dado pessoal/login. Audio/Ao vivo/Drive/tunel/alarme intactos.
@@ -74,10 +75,10 @@ BT="$HOME/workspace/android-build/sdk-manual/build-tools/android-14"
 AJAR="$HOME/workspace/android-build/sdk-manual/platforms/android-34/android.jar"
 APP="$HOME/workspace/android-build/nv-cat"
 OUT="$APP/build"
-APK="$HOME/workspace/your_files/NV-CAT v1.92.apk"
+APK="$HOME/workspace/your_files/NV-CAT v1.93.apk"
 # Falha alto se o manifesto oficial nao for o da v1.76.
-for esperado in 'package="com.christian.nvcat"' 'android:versionCode="192"' \
-    'android:versionName="1.92"' 'android:label="NV-CAT"' \
+for esperado in 'package="com.christian.nvcat"' 'android:versionCode="193"' \
+    'android:versionName="1.93"' 'android:label="NV-CAT"' \
     'android:minSdkVersion="23"' 'android:targetSdkVersion="34"' \
     'android.permission.FOREGROUND_SERVICE_SPECIAL_USE' \
     'android:foregroundServiceType="specialUse"' \
@@ -101,8 +102,12 @@ rm -rf "$OUT"; mkdir -p "$OUT/classes" "$OUT/dex" "$OUT/gen"
   --min-sdk-version 23 --target-sdk-version 34 --java "$OUT/gen"
 javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$AJAR" \
   -d "$OUT/classes" $(find "$APP/src" "$OUT/gen" -name '*.java')
-"$BT/d8" --lib "$AJAR" --min-api 23 --output "$OUT/dex" \
-  $(find "$OUT/classes" -name '*.class')
+(cd "$OUT/classes" && jar cf "$OUT/classes.jar" .)
+java -cp "$BT/lib/d8.jar" com.android.tools.r8.R8 \
+  --release --min-api 23 --lib "$AJAR" \
+  --pg-conf "$APP/proguard-rules.txt" \
+  --pg-map-output "$OUT/mapping.txt" \
+  --output "$OUT/dex" "$OUT/classes.jar"
 (cd "$OUT/dex" && zip -q "$OUT/app-unsigned.apk" classes.dex)
 # Motor VPN embutido (Ao vivo de fora): mesma compilacao da
 # variante teste; sem as libs o oficial quebraria ao ligar.

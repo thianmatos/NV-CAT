@@ -1,0 +1,32 @@
+# NV-CAT Viewer: ofuscacao segura (18/12/2026, teste).
+# So renomeia classes/metodos/campos. Sem encolher e sem
+# otimizar: nada de comportamento muda, so fica dificil de ler.
+-dontshrink
+-dontoptimize
+-dontwarn **
+-keepattributes SourceFile,LineNumberTable
+-renamesourcefileattribute NV-CAT
+
+# Componentes do manifesto (Android chama pelo nome).
+-keep class com.christian.nvcat.viewer.ViewerActivity { public <init>(); }
+-keep class com.christian.nvcat.viewer.VpnMotorService { public <init>(); }
+-keep class com.christian.nvcat.viewer.UpdateCheckReceiver { public <init>(); }
+-keep class com.christian.nvcat.viewer.UpdateFileProvider { public <init>(); }
+
+# JNI do motor VPN: nome da classe e dos metodos nativos sao
+# o contrato com as libs .so. Nunca renomear.
+-keepclasseswithmembernames class * {
+    native <methods>;
+}
+-keep class com.christian.nvcat.viewer.VpnEngine { public <init>(); }
+
+# Recursos gerados.
+-keep class **.R { *; }
+-keep class **.R$* { *; }
+
+# Views customizadas (uso programatico; protecao extra).
+-keep class * extends android.view.View {
+    <init>(android.content.Context);
+    <init>(android.content.Context, android.util.AttributeSet);
+    <init>(android.content.Context, android.util.AttributeSet, int);
+}

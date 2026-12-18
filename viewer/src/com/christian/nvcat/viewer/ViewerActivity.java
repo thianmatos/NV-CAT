@@ -240,6 +240,13 @@ public class ViewerActivity extends Activity {
                 chaveLocalDispositivo());
     }
     private void pingTestemunha() {
+        // Copia sem assinatura oficial nao se apresenta como
+        // oficial (18/12/2026). App continua funcionando igual.
+        if (!AssinaturaOficial.oficial(this)) {
+            DiagLog.log("Assinatura: copia sem assinatura oficial, "
+                    + "apresentacao nao enviada.");
+            return;
+        }
         try {
             String dispositivo = codigoDispositivo();
             HttpURLConnection c = (HttpURLConnection) new URL(
@@ -659,6 +666,16 @@ public class ViewerActivity extends Activity {
     private void iniciarApp() {
         aplicarPaleta();
         buildUi();
+        // Copia reassinada por terceiros: aviso honesto, app
+        // continua funcionando igual (18/12/2026).
+        if (!AssinaturaOficial.oficial(this)) {
+            DiagLog.log("Assinatura oficial: nao");
+            new AlertDialog.Builder(this)
+                    .setTitle(AssinaturaOficial.TITULO_AVISO)
+                    .setMessage(AssinaturaOficial.AVISO)
+                    .setPositiveButton("Entendi", null)
+                    .show();
+        }
         if (!prefs().getBoolean("aviso_distribuicao_visto", false)) {
             prefs().edit().putBoolean("aviso_distribuicao_visto", true).apply();
             new AlertDialog.Builder(this)
