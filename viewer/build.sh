@@ -1,3 +1,4 @@
+# Build NV-CAT Viewer v1.00 (18/12/2026, ordem do Christian): botao "Preparar acesso de fora" nos Ajustes -- autoriza a rede privada mesmo no Wi-Fi de casa, estado honesto (autorizado/pares), motor desliga ao terminar/cancelar/sair da aba. Audio/Drive/Ao vivo intactos.
 # Build NV-CAT Viewer v0.95 OFICIAL (18/12/2026): audio exatamente como aprovado v0.88 (pedido dele).
 # Build NV-CAT Viewer v0.94 OFICIAL (18/12/2026): sem correcao suave 1.04x (ruido de fita).
 # Build NV-CAT Viewer v0.93 OFICIAL (18/12/2026): REVERTE sincronia de audio ao estado aprovado v0.88; correcao fica no gravador.
@@ -87,7 +88,7 @@ BT="$HOME/workspace/android-build/sdk-manual/build-tools/android-14"
 AJAR="$HOME/workspace/android-build/sdk-manual/platforms/android-34/android.jar"
 APP="$HOME/workspace/android-build/nv-cat-viewer"
 OUT="$APP/build"
-APK="$HOME/workspace/your_files/NV-CAT Viewer v0.99.apk"
+APK="$HOME/workspace/your_files/NV-CAT Viewer v1.00.apk"
 grep -E 'package=|versionCode|versionName|label=' "$APP/AndroidManifest.xml"
 VER=$(grep -o 'versionName="[^"]*"' "$APP/AndroidManifest.xml" | cut -d'"' -f2)
 VER="${VER%-teste}"

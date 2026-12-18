@@ -600,7 +600,10 @@ public class ViewerActivity extends Activity {
         // Autorizando a rede privada no navegador: a sessao
         // do Ao vivo fica viva esperando a volta (o fluxo
         // continua sozinho quando conectar).
-        if (!liveAguardandoAuth) fecharAoVivo();
+        if (!liveAguardandoAuth) {
+            fecharAoVivo();
+            cancelarPreparoFora("app em segundo plano");
+        }
         suspenderGravador("app em segundo plano");
         pararGaleriaPlayer(true);
         galeriaResumePausado = true;
@@ -917,6 +920,7 @@ public class ViewerActivity extends Activity {
         // Tunel das gravacoes locais: so na aba Gravacoes
         // com a opcao ligada (Christian 18/12/2026).
         if (aba != 2) suspenderGravador("saiu da aba Gravacoes");
+        if (aba != 4) cancelarPreparoFora("saiu dos Ajustes");
         else if (modoGravador && gravadorSuspenso && appEmFoco)
             carregarGravador(true);
         DiagLog.log("Viewer nav toque -> aba " + aba);
@@ -3206,6 +3210,7 @@ public class ViewerActivity extends Activity {
                     // Troca rapida p/ Gravacoes: quem manda
                     // no motor agora e a outra aba.
                     if ((!modoGravador || gravadorSuspenso)
+                            && !preparaAtivo
                             && VpnEngine.isStarted()) {
                         VpnEngine.closeProxies();
                         VpnEngine.stop();
@@ -3494,6 +3499,8 @@ public class ViewerActivity extends Activity {
         liveMostrarAuth("");
         if (authMostrada && liveAguardandoAuth)
             liveVoltarDaAutorizacao();
+        prefs().edit().putBoolean(
+                "rede_privada_autorizada", true).apply();
         DiagLog.log("Ao vivo: rede privada conectada, meu IP "
                 + VpnEngine.meuIp());
         liveUi(null, "• Rede privada ligada ✓\n"
@@ -4830,6 +4837,17 @@ public class ViewerActivity extends Activity {
     // botoes lado a lado viram pilha em tela estreita.
     private TextView ajustesStatusText, ajustesSiteText;
     private Button ajustesSiteBtn;
+    // Preparar acesso de fora (Christian 18/12/2026):
+    // autorizar a rede privada de dentro de casa, sem
+    // precisar sair do Wi-Fi p/ a tela aparecer. Excecao
+    // pontual a regra do tunel so na aba determinada:
+    // liga aqui nos Ajustes, e desliga ao terminar,
+    // cancelar, sair da aba ou minimizar.
+    private Button ajustesForaBtn;
+    private TextView ajustesForaText;
+    private LinearLayout ajustesForaAuthBox;
+    private volatile boolean preparaAtivo = false;
+    private volatile int preparaGen = 0;
 
     private LinearLayout ajustesTitulo(LinearLayout card,
                                        int iconRes, String titulo) {
@@ -5009,6 +5027,69 @@ public class ViewerActivity extends Activity {
             }
         });
         rede.addView(ajustesSiteBtn, matchWrap(14));
+        // Preparar acesso de fora: mesma autorizacao do
+        // Ao vivo, mas de dentro de casa (18/12/2026).
+        ajustesForaText = text("", 14, MUTED, false);
+        ajustesForaText.setPadding(0, dp(14), 0, 0);
+        ajustesForaText.setLineSpacing(0, 1.25f);
+        rede.addView(ajustesForaText);
+        ajustesForaBtn = pill("Preparar acesso de fora",
+                SOFT_BLUE, INK);
+        ajustesForaBtn.setMinHeight(dp(54));
+        botaoComIcone(ajustesForaBtn, R.drawable.ic_wifi);
+        ajustesForaBtn.setOnClickListener(
+                new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                prepararAcessoDeFora();
+            }
+        });
+        rede.addView(ajustesForaBtn, matchWrap(10));
+        // Caixa explicativa igual a do Ao vivo (mesmo
+        // design): aparece so quando falta autorizar.
+        ajustesForaAuthBox = new LinearLayout(this);
+        ajustesForaAuthBox.setOrientation(
+                LinearLayout.VERTICAL);
+        ajustesForaAuthBox.setGravity(
+                Gravity.CENTER_HORIZONTAL);
+        ajustesForaAuthBox.setBackground(round(
+                isDark() ? Color.rgb(24, 35, 58)
+                        : Color.rgb(226, 238, 250), 20));
+        ajustesForaAuthBox.setPadding(dp(16), dp(14),
+                dp(16), dp(14));
+        TextView foraAuthTitulo = text(
+                "Autorizar a rede privada", 16, INK, true);
+        foraAuthTitulo.setGravity(Gravity.CENTER);
+        ajustesForaAuthBox.addView(foraAuthTitulo,
+                matchWrap(0));
+        TextView foraAuthTexto = text(
+                "Só na primeira vez. Vai abrir a página oficial "
+                + "de autorização aqui dentro do app: entre com "
+                + "a mesma conta do gravador (ou a conta que "
+                + "recebeu o convite) e confirme. O NV-CAT não "
+                + "vê a sua senha. Ao concluir, voltamos "
+                + "sozinhos para cá.", 13, MUTED, false);
+        foraAuthTexto.setGravity(Gravity.CENTER);
+        foraAuthTexto.setLineSpacing(0, 1.25f);
+        ajustesForaAuthBox.addView(foraAuthTexto,
+                matchWrap(8));
+        Button foraAuthBtn = pill("Autorizar agora",
+                BLUE, Color.WHITE);
+        foraAuthBtn.setOnClickListener(
+                new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                abrirAutorizacaoRedePrivada();
+            }
+        });
+        LinearLayout.LayoutParams falp =
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        dp(46));
+        falp.topMargin = dp(12);
+        falp.gravity = Gravity.CENTER_HORIZONTAL;
+        ajustesForaAuthBox.addView(foraAuthBtn, falp);
+        ajustesForaAuthBox.setVisibility(View.GONE);
+        rede.addView(ajustesForaAuthBox, matchWrap(12));
+        pintarPreparoFora();
 
         // Logs e Registros
         LinearLayout logs = homeCard(page);
@@ -5069,6 +5150,240 @@ public class ViewerActivity extends Activity {
         sobreTxt.setLineSpacing(0, 1.25f);
         sobre.addView(sobreTxt);
         atualizarAjustes();
+    }
+
+    // Estado do preparo nos Ajustes: registro de uma
+    // conexao real anterior (nunca chute) ou convite p/
+    // preparar. Tocar de novo verifica de verdade.
+    private void pintarPreparoFora() {
+        if (ajustesForaBtn == null) return;
+        boolean ja = prefs().getBoolean(
+                "rede_privada_autorizada", false);
+        ajustesForaBtn.setText(preparaAtivo
+                ? "Preparando acesso de fora..."
+                : ja ? "Acesso de fora autorizado ✓"
+                        + " (toque p/ verificar)"
+                     : "Preparar acesso de fora");
+        ajustesForaBtn.setEnabled(!preparaAtivo);
+        if (ajustesForaText != null && !preparaAtivo)
+            ajustesForaText.setText(ja
+                    ? "Acesso de fora: este aparelho já "
+                            + "autorizou a rede privada. "
+                            + "Fora de casa, o Ao vivo e as "
+                            + "gravações do gravador usam "
+                            + "esse acesso."
+                    : "Acesso de fora: autorize agora, "
+                            + "ainda no Wi-Fi de casa, para "
+                            + "ver o Ao vivo e as gravações "
+                            + "do gravador quando estiver "
+                            + "fora. Só na primeira vez.");
+    }
+
+    private void preparaUi(final String texto,
+            final boolean mostrarAuth) {
+        ui.post(new Runnable() {
+            @Override public void run() {
+                if (ajustesForaText != null && texto != null)
+                    ajustesForaText.setText(texto);
+                if (ajustesForaAuthBox != null)
+                    ajustesForaAuthBox.setVisibility(
+                            mostrarAuth ? View.VISIBLE
+                                    : View.GONE);
+            }
+        });
+    }
+
+    // Liga o motor so p/ autorizar/verificar, mesmo na
+    // rede local. Ao terminar (sucesso, falha ou
+    // cancelamento) desliga o motor, salvo se o Ao vivo
+    // ou as gravacoes do gravador estiverem usando.
+    private void prepararAcessoDeFora() {
+        if (preparaAtivo) return;
+        if (Build.VERSION.SDK_INT < 26) {
+            preparaUi("Acesso de fora: este aparelho é "
+                    + "antigo demais para a rede privada "
+                    + "(precisa Android 8 ou mais novo). "
+                    + "Na mesma Wi-Fi do gravador o Ao "
+                    + "vivo funciona.", false);
+            return;
+        }
+        preparaAtivo = true;
+        final int gen = ++preparaGen;
+        pintarPreparoFora();
+        preparaUi("Acesso de fora: ligando a rede "
+                + "privada para autorizar/verificar...",
+                false);
+        DiagLog.log("Viewer preparo de fora: inicio "
+                + "(Ajustes, mesmo na rede local).");
+        new Thread(new Runnable() {
+            @Override public void run() {
+                preparaFluxo(gen);
+            }
+        }, "viewer-preparo-fora").start();
+    }
+
+    private void preparaFluxo(final int gen) {
+        String resultado = null;
+        boolean autorizado = false;
+        try {
+            String r = VpnEngine.start(this, "nvcat-viewer");
+            DiagLog.log("Viewer preparo de fora: motor "
+                    + "start -> " + r);
+            if (r != null && r.startsWith("erro")) {
+                resultado = "Não consegui ligar a rede "
+                        + "privada neste aparelho (" + r
+                        + "). Toque de novo para tentar.";
+                return;
+            }
+            long inicio = System.currentTimeMillis();
+            boolean authMostrada = false;
+            while (gen == preparaGen && preparaAtivo) {
+                if (VpnEngine.conectado()) break;
+                String fatal = VpnEngine.falhaFatal();
+                if (!fatal.isEmpty()) {
+                    resultado = fatal;
+                    return;
+                }
+                String url = VpnEngine.authURL();
+                if (url != null && !url.isEmpty()
+                        && !authMostrada) {
+                    authMostrada = true;
+                    liveAuthUrl = url;
+                    preparaUi("Falta autorizar esta rede "
+                            + "privada (só na primeira vez). "
+                            + "Toque em Autorizar agora, "
+                            + "conclua no navegador e volte "
+                            + "pra cá: continuo sozinho.",
+                            true);
+                    DiagLog.log("Viewer preparo de fora: "
+                            + "aguardando autorizacao.");
+                }
+                long limite = authMostrada
+                        ? 600000L : 90000L;
+                if (System.currentTimeMillis() - inicio
+                        > limite) {
+                    resultado = authMostrada
+                            ? "A autorização da rede "
+                                    + "privada não foi "
+                                    + "concluída. Toque em "
+                                    + "Preparar acesso de fora "
+                                    + "e autorize no navegador."
+                            : "A rede privada não conectou "
+                                    + "a tempo. Confira a "
+                                    + "internet deste aparelho "
+                                    + "e toque de novo.";
+                    return;
+                }
+                Thread.sleep(2000);
+            }
+            if (gen != preparaGen || !preparaAtivo) return;
+            autorizado = true;
+            prefs().edit().putBoolean(
+                    "rede_privada_autorizada", true).apply();
+            liveAuthUrl = "";
+            if (authMostrada && liveAguardandoAuth)
+                liveVoltarDaAutorizacao();
+            DiagLog.log("Viewer preparo de fora: rede "
+                    + "privada conectada, meu IP "
+                    + VpnEngine.meuIp());
+            preparaUi("Rede privada autorizada ✓ "
+                    + "Procurando o gravador nela...",
+                    false);
+            // Pares podem levar segundos apos conectar.
+            java.util.List<LiveParGravador> pares =
+                    liveParesGravador();
+            long fim = System.currentTimeMillis() + 20000L;
+            while (pares.isEmpty()
+                    && gen == preparaGen && preparaAtivo
+                    && System.currentTimeMillis() < fim) {
+                Thread.sleep(2000);
+                pares = liveParesGravador();
+            }
+            if (gen != preparaGen || !preparaAtivo) return;
+            StringBuilder lista = new StringBuilder();
+            boolean algumOnline = false;
+            for (LiveParGravador par : pares) {
+                if (lista.length() > 0) lista.append(", ");
+                lista.append(par.host).append("=")
+                        .append(par.ip).append(par.online
+                                ? "(online)" : "(offline)");
+                if (par.online) algumOnline = true;
+            }
+            DiagLog.log("Viewer preparo de fora: pares "
+                    + "gravador=[" + lista + "]");
+            resultado = pares.isEmpty()
+                    ? "Autorizado ✓, mas não enxerguei o "
+                            + "gravador na sua rede privada. "
+                            + "Peça pra compartilharem o "
+                            + "gravador com a conta que você "
+                            + "usou na autorização e toque "
+                            + "de novo para verificar."
+                    : algumOnline
+                    ? "Tudo pronto ✓ Autorizado e o "
+                            + "gravador está visível na "
+                            + "rede privada. Fora de casa, "
+                            + "é só abrir o Ao vivo."
+                    : "Autorizado ✓ e o gravador está "
+                            + "compartilhado com você, mas "
+                            + "aparece offline agora. "
+                            + "Confira se ele está ligado "
+                            + "com \"Ao vivo de fora\" ativo.";
+        } catch (InterruptedException e) {
+            return;
+        } catch (Exception e) {
+            DiagLog.log("Viewer preparo de fora: falhou "
+                    + e.getClass().getSimpleName());
+            resultado = "Não consegui preparar o acesso "
+                    + "de fora agora. Toque de novo para "
+                    + "tentar.";
+        } finally {
+            if (gen == preparaGen) {
+                preparaAtivo = false;
+                if (!autorizado) liveAuthUrl = "";
+                final String fim = resultado;
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        pintarPreparoFora();
+                        if (fim != null) preparaUi(fim, false);
+                    }
+                });
+                DiagLog.log("Viewer preparo de fora: fim"
+                        + (autorizado ? " (autorizado)" : "")
+                        + "; motor "
+                        + (liveAtivo || (modoGravador
+                                && !gravadorSuspenso)
+                                ? "segue p/ aba ativa"
+                                : "desligado") + ".");
+            }
+            // Excecao pontual encerrada: tunel nao fica
+            // ligado nos Ajustes nem em segundo plano.
+            if (!liveAtivo
+                    && !(modoGravador && !gravadorSuspenso)
+                    && VpnEngine.isStarted()) {
+                VpnEngine.closeProxies();
+                VpnEngine.stop();
+            }
+        }
+    }
+
+    // Sair dos Ajustes/minimizar cancela o preparo (a
+    // autorizacao no navegador e a unica espera fora de
+    // foco, igual ao Ao vivo).
+    private void cancelarPreparoFora(String motivo) {
+        if (!preparaAtivo) return;
+        preparaGen++;
+        preparaAtivo = false;
+        liveAuthUrl = "";
+        preparaUi(null, false);
+        pintarPreparoFora();
+        DiagLog.log("Viewer preparo de fora: cancelado ("
+                + motivo + "); motor desligado.");
+        if (!liveAtivo
+                && !(modoGravador && !gravadorSuspenso)
+                && VpnEngine.isStarted()) {
+            VpnEngine.closeProxies();
+            VpnEngine.stop();
+        }
     }
 
     // Cartao honesto antes do play (referencia Christian
@@ -6215,7 +6530,8 @@ public class ViewerActivity extends Activity {
                         livePost(base + "/live/bye");
                 } catch (Exception ignored) {
                 } finally {
-                    if (!liveAtivo && VpnEngine.isStarted()) {
+                    if (!liveAtivo && !preparaAtivo
+                            && VpnEngine.isStarted()) {
                         VpnEngine.closeProxies();
                         VpnEngine.stop();
                     }
@@ -6243,7 +6559,7 @@ public class ViewerActivity extends Activity {
                             livePost(base + "/live/bye");
                     } catch (Exception ignored) {
                     } finally {
-                        if (!liveAtivo
+                        if (!liveAtivo && !preparaAtivo
                                 && VpnEngine.isStarted()) {
                             VpnEngine.closeProxies();
                             VpnEngine.stop();
@@ -6357,15 +6673,17 @@ public class ViewerActivity extends Activity {
             String url = VpnEngine.authURL();
             if (url != null && !url.isEmpty())
                 throw new Exception("falta autorizar a rede "
-                        + "privada neste aparelho: abra a aba "
-                        + "Ao vivo uma vez, toque em Autorizar "
-                        + "rede privada e volte aqui");
+                        + "privada neste aparelho: em Ajustes, "
+                        + "toque em Preparar acesso de fora, "
+                        + "autorize e volte aqui");
             if (System.currentTimeMillis() - inicio > 90000L)
                 throw new Exception("a rede privada não "
                         + "conectou a tempo; confira a "
                         + "internet deste aparelho");
             Thread.sleep(2000);
         }
+        prefs().edit().putBoolean(
+                "rede_privada_autorizada", true).apply();
         java.util.List<LiveParGravador> pares =
                 liveParesGravador();
         long esperaFim = System.currentTimeMillis() + 30000L;
