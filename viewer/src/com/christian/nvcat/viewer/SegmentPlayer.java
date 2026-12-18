@@ -543,6 +543,14 @@ public class SegmentPlayer {
                         while (idx < audioChainSize()) {
                             long pts = audioPtsAt(idx);
                             long effPts = Math.max(pts, fedContentEndUs);
+                            // PTS muito atras do video = conteudo
+                            // excedente: poda mesmo com effPts a
+                            // frente (18/12/2026).
+                            if (pts < pos - 400000) {
+                                idx++; audioDiscardEvents++;
+                                fedContentEndUs = pts;
+                                continue;
+                            }
                             if (effPts + frameDurUs < pos - 400000) {
                                 idx++; audioDiscardEvents++; continue;
                             }
