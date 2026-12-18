@@ -2220,9 +2220,15 @@ public final class DriveStorage {
                     + LiveServer.viewersFresh()
                     + "|" + LocalSiteServer.ip(ctx)
                     + "|vpn=" + LiveVpn.vpnOnline() + "/"
-                    + LiveVpn.vpnIp();
+                    + LiveVpn.vpnIp()
+                    + "|liveEnabled=" + LiveServer.enabled(ctx);
             boolean wantPresence =
-                    (LiveServer.enabled(ctx)
+                    (!LiveServer.enabled(ctx)
+                            && (!signature.equals(
+                                    lastPresenceSignature)
+                            || now - lastPresenceAt
+                                    >= 15L * 60L * 1000L))
+                    || (LiveServer.enabled(ctx)
                             && (!signature.equals(
                                     lastPresenceSignature)
                             || now - lastPresenceAt
@@ -2466,6 +2472,12 @@ public final class DriveStorage {
         // Prototipo ao vivo fase 1: onde o Viewer encontra o
         // gravador e se ele ja esta transmitindo.
         o.put("liveEnabled", LiveServer.enabled(ctx));
+        // Comunicacao inicial pelo Drive do usuario
+        // (18/12/2026): identidade minima p/ o Viewer
+        // saber qual gravador procurar no tunel. Sem
+        // senha, sem camera, sem localizacao.
+        o.put("vpnHost", LiveVpn.HOSTNAME);
+        o.put("gravacoesRemotas", true);
         o.put("liveOnline", LiveServer.transmitting());
         o.put("liveViewers", LiveServer.viewersFresh());
         o.put("livePort", LiveServer.PORT);

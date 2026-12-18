@@ -87,6 +87,11 @@ public class ViewerDrive {
         // espera leve); vazio = recurso desligado la.
         public String vpnIp = "";
         public int vpnPort;
+        // Comunicacao inicial pelo Drive (18/12/2026):
+        // presence.json diz quem e o gravador na rede
+        // privada e se ele serve gravacoes locais.
+        public String vpnHost = "", appVersion = "";
+        public boolean gravacoesRemotas;
         public final List<Canal> canais = new ArrayList<Canal>();
     }
 
@@ -937,6 +942,10 @@ public class ViewerDrive {
         p.liveIp = o.optString("liveIp", o.optString("ip", ""));
         p.vpnIp = o.optString("vpnIp", "");
         p.vpnPort = o.optInt("vpnPort", 0);
+        p.vpnHost = o.optString("vpnHost", "");
+        p.appVersion = o.optString("appVersion", "");
+        p.gravacoesRemotas = o.optBoolean(
+                "gravacoesRemotas", false);
         JSONArray canais = o.optJSONArray("channels");
         if (canais == null) canais = o.optJSONArray("canais");
         if (canais != null) for (int i = 0; i < canais.length(); i++) {

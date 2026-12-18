@@ -220,7 +220,10 @@ public class ViewerActivity extends Activity {
         // o proximo minuto, sem empilhar requisicao.
         if (cargasEmVoo > 0 || estadoSyncHome == 0) return;
         DiagLog.log("Viewer auto-refresh 1min");
-        if (modoGravador) carregarGravador(true);
+        // Tunel so com a opcao ligada E a aba Gravacoes
+        // ativa (ordem do Christian 18/12/2026): fora da
+        // aba nao recarrega nem mantem o motor ligado.
+        if (modoGravador && abaAtual == 2) carregarGravador(true);
         else if (ViewerSaf.temPasta(this)) carregarFamilia(true);
         else if (ViewerDrive.loggedIn(this)) carregarNuvem(true);
         else carregarLocal(true);
@@ -275,6 +278,9 @@ public class ViewerActivity extends Activity {
     private volatile boolean modoGravador;
     private volatile String gravadorBase = "";
     private volatile int gravadorGen = 0;
+    // Opcao ligada mas aba/foco fora: tunel desligado,
+    // volta sozinho ao retornar p/ Gravacoes em foco.
+    private volatile boolean gravadorSuspenso;
     private Button fonteGravadorBtn;
 
     // Pre-carregamento do proximo segmento: faltando <=25s de
@@ -595,6 +601,7 @@ public class ViewerActivity extends Activity {
         // do Ao vivo fica viva esperando a volta (o fluxo
         // continua sozinho quando conectar).
         if (!liveAguardandoAuth) fecharAoVivo();
+        suspenderGravador("app em segundo plano");
         pararGaleriaPlayer(true);
         galeriaResumePausado = true;
         super.onPause();
@@ -615,6 +622,11 @@ public class ViewerActivity extends Activity {
         if ((abaAtual == 1 || liveFs) && !liveAtivo
                 && !splashAtivo)
             abrirAoVivo();
+        // Voltou em foco p/ Gravacoes com a opcao do
+        // gravador ligada: reativa o tunel (so agora).
+        if (abaAtual == 2 && modoGravador
+                && gravadorSuspenso && !splashAtivo)
+            carregarGravador(true);
         // Voltou da tela de permissao de instalacao com download
         // pronto: abre o instalador.
         if (aguardandoPermissaoInstalar
@@ -902,6 +914,11 @@ public class ViewerActivity extends Activity {
         // no playhead e o placeholder volta.
         if (aba != 2) pararPlayer();
         if (aba != 1) fecharAoVivo();
+        // Tunel das gravacoes locais: so na aba Gravacoes
+        // com a opcao ligada (Christian 18/12/2026).
+        if (aba != 2) suspenderGravador("saiu da aba Gravacoes");
+        else if (modoGravador && gravadorSuspenso && appEmFoco)
+            carregarGravador(true);
         DiagLog.log("Viewer nav toque -> aba " + aba);
         for (int i = 0; i < paginas.length; i++)
             if (paginas[i] != null)
@@ -3093,6 +3110,17 @@ public class ViewerActivity extends Activity {
     }
 
     private void abrirAoVivo() {
+        // Mesma regra das gravacoes (Christian 18/12/2026):
+        // tunel do Ao vivo so com a aba Ao vivo ativa (ou
+        // sua tela cheia) e app em primeiro plano. A
+        // autorizacao no navegador e a unica espera fora
+        // de foco, e ela so nasce dentro da aba.
+        if ((abaAtual != 1 && !liveFs) || !appEmFoco) {
+            DiagLog.log("Ao vivo: abertura adiada (aba="
+                    + abaAtual + ", foco=" + appEmFoco
+                    + "); tunel segue desligado.");
+            return;
+        }
         // Primeira abertura da aba: tutorial antes de
         // conectar (ordem 17/12). O botao do tutorial
         // marca como visto e abre o Ao vivo de verdade.
@@ -3175,7 +3203,10 @@ public class ViewerActivity extends Activity {
                         livePost(base + "/live/bye");
                 } catch (Exception ignored) {
                 } finally {
-                    if (VpnEngine.isStarted()) {
+                    // Troca rapida p/ Gravacoes: quem manda
+                    // no motor agora e a outra aba.
+                    if ((!modoGravador || gravadorSuspenso)
+                            && VpnEngine.isStarted()) {
                         VpnEngine.closeProxies();
                         VpnEngine.stop();
                     }
@@ -6167,18 +6198,57 @@ public class ViewerActivity extends Activity {
                 : "Ver gravações do gravador (de fora, sem Drive)");
     }
 
+    // Desliga bye+motor sem desligar a opcao: sair da
+    // aba Gravacoes ou minimizar nao mantem tunel ligado
+    // em segundo plano (ordem do Christian 18/12/2026).
+    // O Ao vivo tem regra propria e nao e tocado aqui.
+    private void suspenderGravador(String motivo) {
+        if (!modoGravador || gravadorSuspenso) return;
+        gravadorSuspenso = true;
+        gravadorGen++;
+        final String base = gravadorBase;
+        gravadorBase = "";
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    if (!base.isEmpty() && !liveAtivo)
+                        livePost(base + "/live/bye");
+                } catch (Exception ignored) {
+                } finally {
+                    if (!liveAtivo && VpnEngine.isStarted()) {
+                        VpnEngine.closeProxies();
+                        VpnEngine.stop();
+                    }
+                }
+            }
+        }, "viewer-gravador-suspender").start();
+        DiagLog.log("Viewer gravador de fora: tunel "
+                + "desligado (" + motivo + "); opcao segue "
+                + "ligada, reativa na aba Gravacoes em foco.");
+    }
+
     private void sairModoGravador(boolean recarregarPadrao) {
         if (!modoGravador && !recarregarPadrao) return;
         modoGravador = false;
+        gravadorSuspenso = false;
         gravadorGen++;
         final String base = gravadorBase;
         gravadorBase = "";
         pintarFonteGravador();
-        if (!base.isEmpty() && !liveAtivo) {
+        if (!liveAtivo) {
             new Thread(new Runnable() {
                 @Override public void run() {
-                    try { livePost(base + "/live/bye"); }
-                    catch (Exception ignored) {}
+                    try {
+                        if (!base.isEmpty())
+                            livePost(base + "/live/bye");
+                    } catch (Exception ignored) {
+                    } finally {
+                        if (!liveAtivo
+                                && VpnEngine.isStarted()) {
+                            VpnEngine.closeProxies();
+                            VpnEngine.stop();
+                        }
+                    }
                 }
             }, "viewer-gravador-bye").start();
         }
@@ -6212,6 +6282,11 @@ public class ViewerActivity extends Activity {
     // varredura /24), senao tunel privado (proxy 18767,
     // sem brigar com o 18766 do Ao vivo). Fora da UI.
     private String garantirBaseGravador() throws Exception {
+        if (!modoGravador || gravadorSuspenso
+                || abaAtual != 2 || !appEmFoco)
+            throw new Exception("o túnel só liga com a "
+                    + "opção do gravador ligada e a aba "
+                    + "Gravações aberta");
         if (liveAtivo && !liveBase.isEmpty()) return liveBase;
         if (!gravadorBase.isEmpty()) {
             String hostPorta = gravadorBase.replace(
@@ -6224,9 +6299,25 @@ public class ViewerActivity extends Activity {
                 return gravadorBase;
             gravadorBase = "";
         }
+        // Comunicacao inicial pelo Drive do usuario
+        // (18/12/2026): presence.json (conta Google dos
+        // dois) diz IP local, identidade na rede privada
+        // e se o recurso esta ligado la. Sem login/Drive:
+        // p=null e segue o caminho de sempre (rede local
+        // + lista de pares), sem fingir.
         ViewerDrive.Presenca p = null;
         try { p = ViewerDrive.lerPresenca(this); }
         catch (Exception ignored) {}
+        if (p != null)
+            DiagLog.log("Viewer gravador: presence do Drive"
+                    + " aparelho=" + p.aparelho
+                    + " versao=" + p.appVersion
+                    + " liveEnabled=" + p.liveEnabled
+                    + " gravacoesRemotas="
+                    + p.gravacoesRemotas
+                    + " vpnHost=" + p.vpnHost
+                    + " idadeMs=" + (System.currentTimeMillis()
+                            - p.updatedAtMs));
         int porta = p == null || p.livePort <= 0
                 ? 8766 : p.livePort;
         String ip = p == null ? "" : p.liveIp;
@@ -6240,6 +6331,15 @@ public class ViewerActivity extends Activity {
             gravadorBase = "http://" + achado + ":" + porta;
             return gravadorBase;
         }
+        // Presence fresca dizendo recurso desligado no
+        // gravador: erro honesto sem nem ligar o tunel.
+        if (p != null && !p.liveEnabled
+                && System.currentTimeMillis() - p.updatedAtMs
+                        < 10L * 60L * 1000L)
+            throw new Exception("o Ao vivo de fora está "
+                    + "desligado no gravador (Ajustes → Ao "
+                    + "vivo de fora); sem ele o túnel não "
+                    + "abre");
         // Fora de casa: mesmo motor/autorizacao do Ao vivo.
         if (Build.VERSION.SDK_INT < 26)
             throw new Exception("este aparelho é antigo "
@@ -6289,6 +6389,23 @@ public class ViewerActivity extends Activity {
                 return (b.online ? 1 : 0) - (a.online ? 1 : 0);
             }
         });
+        // Dica do Drive primeiro: o IP privado que o
+        // proprio gravador publicou no presence.json.
+        if (p != null && p.vpnIp != null
+                && !p.vpnIp.isEmpty()) {
+            boolean jaTem = false;
+            for (LiveParGravador q : pares)
+                if (p.vpnIp.equals(q.ip)) jaTem = true;
+            if (!jaTem) {
+                LiveParGravador dica = new LiveParGravador();
+                dica.host = p.vpnHost.isEmpty()
+                        ? "nvcat-gravador (presence)"
+                        : p.vpnHost + " (presence)";
+                dica.ip = p.vpnIp;
+                dica.online = true;
+                pares.add(0, dica);
+            }
+        }
         for (LiveParGravador par : pares) {
             VpnEngine.closeProxies();
             String rp = VpnEngine.dialProxy(18767, par.ip,
@@ -6312,9 +6429,19 @@ public class ViewerActivity extends Activity {
     }
 
     private void carregarGravador(final boolean silencioso) {
+        // Porta do tunel (Christian 18/12/2026): opcao
+        // ligada E aba Gravacoes ativa em primeiro plano.
+        // Fora disso nem comeca (auto-refresh incluso).
+        if (abaAtual != 2 || !appEmFoco) {
+            DiagLog.log("Viewer gravador de fora: carga "
+                    + "adiada (aba=" + abaAtual + ", foco="
+                    + appEmFoco + "); tunel segue desligado.");
+            return;
+        }
         if (!silencioso) invalidarPreload("recarregar gravacoes");
         final boolean jaEstava = modoGravador;
         modoGravador = true;
+        gravadorSuspenso = false;
         modoNuvem = false;
         pintarFonteGravador();
         final int gen = ++gravadorGen;
@@ -6454,10 +6581,14 @@ public class ViewerActivity extends Activity {
     private void iniciarHeartbeatGravador(final int gen) {
         new Thread(new Runnable() {
             @Override public void run() {
-                while (modoGravador && gen == gravadorGen) {
+                while (modoGravador && !gravadorSuspenso
+                        && abaAtual == 2 && appEmFoco
+                        && gen == gravadorGen) {
                     try { Thread.sleep(30000); }
                     catch (InterruptedException e) { return; }
-                    if (!modoGravador || gen != gravadorGen)
+                    if (!modoGravador || gravadorSuspenso
+                            || abaAtual != 2 || !appEmFoco
+                            || gen != gravadorGen)
                         return;
                     String base = gravadorBase;
                     if (base.isEmpty()) continue;
