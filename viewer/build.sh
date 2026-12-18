@@ -1,3 +1,4 @@
+# Build NV-CAT Viewer v0.94 OFICIAL (18/12/2026): sem correcao suave 1.04x (ruido de fita).
 # Build NV-CAT Viewer v0.93 OFICIAL (18/12/2026): REVERTE sincronia de audio ao estado aprovado v0.88; correcao fica no gravador.
 # Build NV-CAT Viewer v0.92 OFICIAL (18/12/2026): poda audio com PTS atras do video mesmo com conteudo a frente.
 # Build NV-CAT Viewer v0.91 OFICIAL (18/12/2026): latencia de audio aprende ate 1,2s (offset constante ~500ms no A06).
@@ -85,7 +86,7 @@ BT="$HOME/workspace/android-build/sdk-manual/build-tools/android-14"
 AJAR="$HOME/workspace/android-build/sdk-manual/platforms/android-34/android.jar"
 APP="$HOME/workspace/android-build/nv-cat-viewer"
 OUT="$APP/build"
-APK="$HOME/workspace/your_files/NV-CAT Viewer v0.93.apk"
+APK="$HOME/workspace/your_files/NV-CAT Viewer v0.94.apk"
 grep -E 'package=|versionCode|versionName|label=' "$APP/AndroidManifest.xml"
 VER=$(grep -o 'versionName="[^"]*"' "$APP/AndroidManifest.xml" | cut -d'"' -f2)
 VER="${VER%-teste}"

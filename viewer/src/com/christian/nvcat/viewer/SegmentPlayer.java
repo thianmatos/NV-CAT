@@ -754,7 +754,7 @@ public class SegmentPlayer {
                                     lateStreak = 0;
                                 }
                                 float wantRate = 1f;
-                                if (lateStreak >= 3) wantRate = 1.04f;
+                                if (false && lateStreak >= 3) wantRate = 1.04f; // sem acelerar: ruido de fita (18/12/2026)
                                 else if (earlyStreak >= 3) wantRate = 0.96f;
                                 else if (audioRate != 1f
                                         && Math.abs(offsetUs) > 120000)
