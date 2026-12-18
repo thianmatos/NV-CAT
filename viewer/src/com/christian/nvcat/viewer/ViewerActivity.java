@@ -167,6 +167,16 @@ public class ViewerActivity extends Activity {
                 .getPackageInfo(getPackageName(), 0).versionName; }
         catch (Exception e) { return "0.9"; }
     }
+    // Atualizacao como testemunha (18/12/2026, ordem do Christian):
+    // ao procurar atualizacao, a copia se apresenta so com versao +
+    // canal de distribuicao. Sem login, sem dado pessoal, sem
+    // localizacao, sem camera/gravacao. Copias de outro canal
+    // (kit, entrega direta) mudam so esta constante no build.
+    private static final String CANAL_DISTRIBUICAO = "github-publico";
+    private String testemunhaUserAgent() {
+        return "NV-CAT-Viewer/" + appVersion()
+                + " (canal: " + CANAL_DISTRIBUICAO + ")";
+    }
     private LinearLayout.LayoutParams matchWrap(int topMarginDp) {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -468,7 +478,7 @@ public class ViewerActivity extends Activity {
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
         DiagLog.init(this);
-        DiagLog.log("Viewer abriu v" + appVersion() + " sdk="
+        DiagLog.log("Viewer abriu v" + appVersion() + " canal=" + CANAL_DISTRIBUICAO + " sdk="
                 + Build.VERSION.SDK_INT + " modelo=" + Build.MODEL);
         final Thread.UncaughtExceptionHandler prevCrash =
                 Thread.getDefaultUncaughtExceptionHandler();
@@ -10294,7 +10304,7 @@ public class ViewerActivity extends Activity {
                     c.setConnectTimeout(8000);
                     c.setReadTimeout(8000);
                     c.setRequestProperty("Accept", "application/vnd.github+json");
-                    c.setRequestProperty("User-Agent", "NV-CAT-Viewer/" + appVersion());
+                    c.setRequestProperty("User-Agent", testemunhaUserAgent());
                     int codeHttp = c.getResponseCode();
                     if (codeHttp != 200) throw new Exception("HTTP " + codeHttp);
                     BufferedReader r = new BufferedReader(new InputStreamReader(
@@ -10614,7 +10624,7 @@ public class ViewerActivity extends Activity {
                     c.setConnectTimeout(15000);
                     c.setReadTimeout(30000);
                     c.setInstanceFollowRedirects(true);
-                    c.setRequestProperty("User-Agent", "NV-CAT-Viewer/" + appVersion());
+                    c.setRequestProperty("User-Agent", testemunhaUserAgent());
                     int codeHttp = c.getResponseCode();
                     DiagLog.log("Atualizacao: HTTP " + codeHttp);
                     if (codeHttp != 200) throw new Exception("HTTP " + codeHttp);
