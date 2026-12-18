@@ -266,9 +266,12 @@ public final class LiveServer {
         String method = parts.length > 0 ? parts[0] : "";
         String path = parts.length > 1 ? parts[1] : "/";
         int contentLength = 0;
+        String rangeHeader = "";
         String h;
         while ((h = br.readLine()) != null && !h.isEmpty()) {
             String low = h.toLowerCase(Locale.US);
+            if (low.startsWith("range:"))
+                rangeHeader = h.substring(6).trim();
             if (low.startsWith("content-length:"))
                 try {
                     contentLength = Integer.parseInt(
@@ -317,6 +320,10 @@ public final class LiveServer {
             handleQuadros(s, out, query);
         } else if ("/live/segmento".equals(path)) {
             handleSegmento(out, query);
+        } else if ("/gravacoes/indice".equals(path)) {
+            handleGravacoesIndice(out, query);
+        } else if ("/gravacoes/segmento".equals(path)) {
+            handleGravacoesSegmento(out, query, rangeHeader);
         } else {
             sendJson(out, 404, "{\"erro\":\"rota desconhecida\"}");
         }
@@ -496,6 +503,10 @@ public final class LiveServer {
         // v1.77: grade/multicam em qualidade fluida (stream
         // secundario sob demanda); Viewer antigo ignora.
         o.put("relayFluida", true);
+        // Gravacoes locais de fora (18/12/2026): Viewer
+        // antigo ignora; novo pede /gravacoes/indice.
+        o.put("gravacoesRemotas", true);
+        o.put("gravacoesVersao", 1);
         JSONArray canais = new JSONArray();
         Context ctx = appCtx;
         for (int ch = 0; ch < 10; ch++) {
@@ -986,5 +997,53 @@ public final class LiveServer {
                 + "Connection: close\r\n\r\n";
         out.write(head.getBytes(UTF8));
         out.write(raw);
+    }
+
+    // ---------- Gravacoes locais de fora (18/12/2026) ----------
+    // Pedido do Christian: cliente so com armazenamento
+    // local (microSD/pendrive) acessa as gravacoes de fora
+    // sem Google Drive, pelo MESMO tunel privado do Ao
+    // vivo. Mesmo modelo de autorizacao: so espectador com
+    // wake/heartbeat fresco (quem esta na rede privada ou
+    // na Wi-Fi da casa e acordou o gravador). Indice leve
+    // (dias/canais/segmentos, sem baixar nada) e segmento
+    // de 1 min sob demanda, servidos pelo LocalSiteServer
+    // (id opaco, so sob raiz de gravacao, sem traversal,
+    // sem config/senha de camera).
+    private static boolean espectadorFresco(String viewerId) {
+        Long visto = VIEWERS.get(viewerId);
+        return transmitting() && visto != null
+                && System.currentTimeMillis() - visto <= 90000L;
+    }
+
+    private static void handleGravacoesIndice(OutputStream out,
+                                              String query)
+            throws Exception {
+        String viewerId = queryParam(query, "viewerId");
+        if (appCtx == null || !enabled(appCtx)
+                || !espectadorFresco(viewerId)) {
+            sendJson(out, 409, "{\"erro\":\"sem transmissao/"
+                    + "espectador; peca /live/wake antes\"}");
+            return;
+        }
+        long t0 = System.currentTimeMillis();
+        String json = LocalSiteServer.manifestJsonLeve(appCtx);
+        DiagLog.log("Gravacoes de fora: indice local servido ("
+                + json.length() + " chars em "
+                + (System.currentTimeMillis() - t0) + "ms).");
+        sendJson(out, 200, json);
+    }
+
+    private static void handleGravacoesSegmento(OutputStream out,
+            String query, String rangeHeader) throws Exception {
+        String viewerId = queryParam(query, "viewerId");
+        if (appCtx == null || !enabled(appCtx)
+                || !espectadorFresco(viewerId)) {
+            sendJson(out, 409, "{\"erro\":\"sem transmissao/"
+                    + "espectador; peca /live/wake antes\"}");
+            return;
+        }
+        LocalSiteServer.servirSegmentoRemoto(appCtx, out,
+                queryParam(query, "id"), rangeHeader);
     }
 }

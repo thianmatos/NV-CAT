@@ -220,7 +220,8 @@ public class ViewerActivity extends Activity {
         // o proximo minuto, sem empilhar requisicao.
         if (cargasEmVoo > 0 || estadoSyncHome == 0) return;
         DiagLog.log("Viewer auto-refresh 1min");
-        if (ViewerSaf.temPasta(this)) carregarFamilia(true);
+        if (modoGravador) carregarGravador(true);
+        else if (ViewerSaf.temPasta(this)) carregarFamilia(true);
         else if (ViewerDrive.loggedIn(this)) carregarNuvem(true);
         else carregarLocal(true);
     }
@@ -267,6 +268,14 @@ public class ViewerActivity extends Activity {
     private long trechoInicioMs = -1;
     private int carregandoSeq;
     private boolean modoNuvem;
+    // Gravacoes do gravador de fora (18/12/2026, pedido do
+    // Christian): fonte sem Google Drive -- indice e
+    // segmentos locais (microSD/pendrive/interno) servidos
+    // pelo gravador no mesmo tunel privado do Ao vivo.
+    private volatile boolean modoGravador;
+    private volatile String gravadorBase = "";
+    private volatile int gravadorGen = 0;
+    private Button fonteGravadorBtn;
 
     // Pre-carregamento do proximo segmento: faltando <=25s de
     // relogio p/ o segmento atual acabar (acompanharPlayhead),
@@ -4486,6 +4495,7 @@ public class ViewerActivity extends Activity {
     }
 
     private String fonteAtual() {
+        if (modoGravador) return "Gravador (de fora, sem Drive)";
         if (ViewerSaf.temPasta(this)
                 || ViewerDrive.conviteDetectado(this))
             return "Pasta da família";
@@ -5390,6 +5400,23 @@ public class ViewerActivity extends Activity {
         addSpaced(tools, clipBtn);
         esquerda.addView(hscroll(tools));
 
+        // Fonte das gravacoes: nuvem/familia/local (padrao)
+        // ou direto do gravador de fora, sem Drive
+        // (18/12/2026). Mesmo design de pilula do app;
+        // fileira rola, nada corta em tela estreita.
+        LinearLayout fonteRow = row();
+        fonteGravadorBtn = pill("", SOFT_BLUE, INK);
+        fonteGravadorBtn.setOnClickListener(
+                new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (modoGravador) sairModoGravador(true);
+                else carregarGravador(false);
+            }
+        });
+        addSpaced(fonteRow, fonteGravadorBtn);
+        direita.addView(hscroll(fonteRow));
+        pintarFonteGravador();
+
         // Painel direito: canais, dia/zoom, timeline
         channelRow = row();
         direita.addView(hscroll(channelRow));
@@ -6119,7 +6146,396 @@ public class ViewerActivity extends Activity {
         }
     }
 
+
+    // ---------- Gravacoes do gravador de fora ----------
+    // 18/12/2026, pedido do Christian: quem usa so o
+    // armazenamento local (microSD/pendrive) acessa as
+    // gravacoes de fora sem Google Drive, pelo mesmo tunel
+    // privado embutido do Ao vivo. Fluxo: acha o gravador
+    // (rede local primeiro; senao motor VPN + lista de
+    // pares, igual ao Ao vivo), acorda com /live/wake,
+    // pede o indice leve /gravacoes/indice e baixa cada
+    // segmento de 1 min sob demanda p/ o cache/player de
+    // sempre. Heartbeat mantem a transmissao acordada;
+    // sair da fonte manda bye. Estado honesto: gravador
+    // desligado/sem internet = mensagem clara, lista
+    // antiga nao vira fingimento (some no erro manual).
+    private void pintarFonteGravador() {
+        if (fonteGravadorBtn == null) return;
+        fonteGravadorBtn.setText(modoGravador
+                ? "Fonte: Gravador de fora (toque p/ voltar)"
+                : "Ver gravações do gravador (de fora, sem Drive)");
+    }
+
+    private void sairModoGravador(boolean recarregarPadrao) {
+        if (!modoGravador && !recarregarPadrao) return;
+        modoGravador = false;
+        gravadorGen++;
+        final String base = gravadorBase;
+        gravadorBase = "";
+        pintarFonteGravador();
+        if (!base.isEmpty() && !liveAtivo) {
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    try { livePost(base + "/live/bye"); }
+                    catch (Exception ignored) {}
+                }
+            }, "viewer-gravador-bye").start();
+        }
+        DiagLog.log("Viewer gravador de fora: fonte desligada.");
+        if (recarregarPadrao) {
+            if (ViewerSaf.temPasta(this)) carregarFamilia(false);
+            else if (ViewerDrive.loggedIn(this))
+                carregarNuvem(false);
+            else carregarLocal(false);
+        }
+    }
+
+    private String httpGetTexto(String url, int readTimeoutMs)
+            throws Exception {
+        java.net.HttpURLConnection c =
+                (java.net.HttpURLConnection)
+                        new java.net.URL(url).openConnection();
+        c.setConnectTimeout(8000);
+        c.setReadTimeout(readTimeoutMs);
+        int code = c.getResponseCode();
+        java.io.InputStream in = code >= 400
+                ? c.getErrorStream() : c.getInputStream();
+        String body = in == null ? "" : lerTudo(in);
+        if (code < 200 || code >= 300)
+            throw new Exception("HTTP " + code + " " + body);
+        return body;
+    }
+
+    // Acha a base HTTP do gravador: reaproveita a do Ao
+    // vivo se viva, senao rede local (presence so dica +
+    // varredura /24), senao tunel privado (proxy 18767,
+    // sem brigar com o 18766 do Ao vivo). Fora da UI.
+    private String garantirBaseGravador() throws Exception {
+        if (liveAtivo && !liveBase.isEmpty()) return liveBase;
+        if (!gravadorBase.isEmpty()) {
+            String hostPorta = gravadorBase.replace(
+                    "http://", "");
+            int dois = hostPorta.lastIndexOf(':');
+            if (dois > 0 && liveHandshake(
+                    hostPorta.substring(0, dois),
+                    Integer.parseInt(
+                            hostPorta.substring(dois + 1))))
+                return gravadorBase;
+            gravadorBase = "";
+        }
+        ViewerDrive.Presenca p = null;
+        try { p = ViewerDrive.lerPresenca(this); }
+        catch (Exception ignored) {}
+        int porta = p == null || p.livePort <= 0
+                ? 8766 : p.livePort;
+        String ip = p == null ? "" : p.liveIp;
+        if (ip != null && !ip.isEmpty()
+                && liveHandshake(ip, porta)) {
+            gravadorBase = "http://" + ip + ":" + porta;
+            return gravadorBase;
+        }
+        String achado = liveDescobrirNaRede(liveGen, porta);
+        if (achado != null && !achado.isEmpty()) {
+            gravadorBase = "http://" + achado + ":" + porta;
+            return gravadorBase;
+        }
+        // Fora de casa: mesmo motor/autorizacao do Ao vivo.
+        if (Build.VERSION.SDK_INT < 26)
+            throw new Exception("este aparelho é antigo "
+                    + "demais para o túnel (precisa Android "
+                    + "8 ou mais novo)");
+        String r = VpnEngine.start(this, "nvcat-viewer");
+        DiagLog.log("Viewer gravador: motor VPN start -> " + r);
+        if (r != null && r.startsWith("erro"))
+            throw new Exception("não consegui ligar a rede "
+                    + "privada (" + r + ")");
+        long inicio = System.currentTimeMillis();
+        while (!VpnEngine.conectado()) {
+            String fatal = VpnEngine.falhaFatal();
+            if (!fatal.isEmpty()) throw new Exception(fatal);
+            String url = VpnEngine.authURL();
+            if (url != null && !url.isEmpty())
+                throw new Exception("falta autorizar a rede "
+                        + "privada neste aparelho: abra a aba "
+                        + "Ao vivo uma vez, toque em Autorizar "
+                        + "rede privada e volte aqui");
+            if (System.currentTimeMillis() - inicio > 90000L)
+                throw new Exception("a rede privada não "
+                        + "conectou a tempo; confira a "
+                        + "internet deste aparelho");
+            Thread.sleep(2000);
+        }
+        java.util.List<LiveParGravador> pares =
+                liveParesGravador();
+        long esperaFim = System.currentTimeMillis() + 30000L;
+        while (pares.isEmpty()
+                && System.currentTimeMillis() < esperaFim) {
+            Thread.sleep(2000);
+            pares = liveParesGravador();
+        }
+        if (pares.isEmpty())
+            throw new Exception("a rede privada ligou, mas "
+                    + "não enxerguei nenhum gravador nela; "
+                    + "confira se o Ao vivo de fora está "
+                    + "ativo no gravador e se os dois usam a "
+                    + "mesma conta (ou o gravador foi "
+                    + "compartilhado com esta conta)");
+        // Online primeiro; handshake decide (nunca chuta).
+        java.util.Collections.sort(pares,
+                new java.util.Comparator<LiveParGravador>() {
+            @Override public int compare(LiveParGravador a,
+                                         LiveParGravador b) {
+                return (b.online ? 1 : 0) - (a.online ? 1 : 0);
+            }
+        });
+        for (LiveParGravador par : pares) {
+            VpnEngine.closeProxies();
+            String rp = VpnEngine.dialProxy(18767, par.ip,
+                    8766);
+            DiagLog.log("Viewer gravador: dialProxy 18767 -> "
+                    + par.host + " " + par.ip + " = " + rp);
+            if (rp == null || !rp.startsWith("ok")) continue;
+            for (int i = 0; i < 15; i++) {
+                if (liveHandshake("127.0.0.1", 18767)) {
+                    gravadorBase = "http://127.0.0.1:18767";
+                    return gravadorBase;
+                }
+                Thread.sleep(2000);
+            }
+        }
+        VpnEngine.closeProxies();
+        throw new Exception("enxerguei o gravador na rede "
+                + "privada, mas ele não respondeu; ele pode "
+                + "estar desligado, sem internet ou com o "
+                + "Ao vivo de fora desligado");
+    }
+
+    private void carregarGravador(final boolean silencioso) {
+        if (!silencioso) invalidarPreload("recarregar gravacoes");
+        final boolean jaEstava = modoGravador;
+        modoGravador = true;
+        modoNuvem = false;
+        pintarFonteGravador();
+        final int gen = ++gravadorGen;
+        cargasEmVoo++;
+        final int genSync = silencioso && estadoSyncHome != 3
+                ? -1 : iniciarSincronizacaoHome();
+        if (!silencioso)
+            status.setText("Procurando o gravador (rede local "
+                    + "ou túnel privado)...");
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    String base = garantirBaseGravador();
+                    livePost(base + "/live/wake");
+                    // Indice leve: varredura no gravador pode
+                    // demorar em aparelho fraco com muitos
+                    // segmentos; timeout largo e honesto.
+                    String json = httpGetTexto(base
+                            + "/gravacoes/indice?viewerId="
+                            + java.net.URLEncoder.encode(
+                                    liveViewerId(), "UTF-8"),
+                            180000);
+                    org.json.JSONObject o =
+                            new org.json.JSONObject(json);
+                    final ViewerDrive.Indice idx =
+                            new ViewerDrive.Indice();
+                    idx.fuso = o.optString("timezone", "");
+                    org.json.JSONArray cs =
+                            o.optJSONArray("canais");
+                    if (cs != null)
+                        for (int i = 0; i < cs.length(); i++) {
+                            org.json.JSONObject c =
+                                    cs.optJSONObject(i);
+                            if (c == null) continue;
+                            ViewerDrive.Canal canal =
+                                    new ViewerDrive.Canal();
+                            canal.canal = c.optInt("canal", 1);
+                            canal.nome = c.optString("nome", "");
+                            idx.canais.add(canal);
+                        }
+                    org.json.JSONArray ss =
+                            o.optJSONArray("segmentos");
+                    if (ss != null)
+                        for (int i = 0; i < ss.length(); i++) {
+                            org.json.JSONObject s =
+                                    ss.optJSONObject(i);
+                            if (s == null) continue;
+                            ViewerDrive.Segmento seg =
+                                    new ViewerDrive.Segmento();
+                            seg.canal = s.optInt("canal", 1);
+                            seg.inicioMs = s.optLong(
+                                    "inicioEpochMs", 0);
+                            seg.fimMs = s.optLong(
+                                    "fimEpochMs",
+                                    seg.inicioMs + 60000);
+                            seg.duracaoMs = s.optLong(
+                                    "duracaoMs",
+                                    seg.fimMs - seg.inicioMs);
+                            seg.bytes = s.optLong("bytes", 0);
+                            seg.codec = s.optString("codec", "");
+                            seg.remotoId = s.optString("id", "");
+                            idx.segmentos.add(seg);
+                        }
+                    DiagLog.log("Viewer gravador de fora: indice "
+                            + idx.segmentos.size()
+                            + " segmentos, " + idx.canais.size()
+                            + " canais, base=" + base);
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            cargasEmVoo--;
+                            if (!modoGravador
+                                    || gen != gravadorGen)
+                                return;
+                            int canaisAntes = canais.size();
+                            segmentos.clear();
+                            segmentos.addAll(idx.segmentos);
+                            canais.clear();
+                            canais.addAll(idx.canais);
+                            if (canais.isEmpty()) derivarCanais();
+                            if (!silencioso)
+                                status.setText(segmentos.isEmpty()
+                                        ? "Gravador alcançado, "
+                                                + "mas 0 gravações "
+                                                + "locais nele."
+                                        : "Gravador (de fora, "
+                                                + "sem Drive): "
+                                                + segmentos.size()
+                                                + " segmento(s) "
+                                                + "locais.");
+                            presenceLabel.setText(
+                                    "Fonte: gravações locais "
+                                            + "do gravador pelo "
+                                            + "túnel privado.");
+                            if (silencioso)
+                                aplicarAtualizacaoSilenciosa(
+                                        canaisAntes);
+                            else prepararSelecao();
+                            concluirSincronizacaoHome(
+                                    genSync, true);
+                            atualizarHome();
+                        }
+                    });
+                    iniciarHeartbeatGravador(gen);
+                } catch (final Exception e) {
+                    DiagLog.log("Viewer gravador de fora falhou: "
+                            + e.getMessage());
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            cargasEmVoo--;
+                            if (!modoGravador
+                                    || gen != gravadorGen)
+                                return;
+                            concluirSincronizacaoHome(
+                                    genSync, false);
+                            if (silencioso && jaEstava) return;
+                            // Erro honesto: sem fingir lista.
+                            segmentos.clear();
+                            canais.clear();
+                            prepararSelecao();
+                            status.setText("Não consegui falar "
+                                    + "com o gravador: "
+                                    + e.getMessage()
+                                    + ". Confira se ele está "
+                                    + "ligado, com internet e "
+                                    + "com o Ao vivo de fora "
+                                    + "ativo, e toque de novo "
+                                    + "na fonte do gravador.");
+                        }
+                    });
+                }
+            }
+        }, "viewer-gravador").start();
+    }
+
+    // Mantem o gravador acordado enquanto esta fonte esta
+    // em uso (mesmo heartbeat do Ao vivo, a cada 30s).
+    private void iniciarHeartbeatGravador(final int gen) {
+        new Thread(new Runnable() {
+            @Override public void run() {
+                while (modoGravador && gen == gravadorGen) {
+                    try { Thread.sleep(30000); }
+                    catch (InterruptedException e) { return; }
+                    if (!modoGravador || gen != gravadorGen)
+                        return;
+                    String base = gravadorBase;
+                    if (base.isEmpty()) continue;
+                    try {
+                        livePost(base + "/live/heartbeat");
+                    } catch (Exception e) {
+                        DiagLog.log("Viewer gravador: heartbeat "
+                                + "falhou: "
+                                + e.getClass().getSimpleName());
+                    }
+                }
+            }
+        }, "viewer-gravador-heartbeat").start();
+    }
+
+    // Baixa UM segmento local do gravador p/ o cache (sob
+    // demanda, pelo tunel). Fora da UI thread.
+    private File baixarDoGravador(ViewerDrive.Segmento seg)
+            throws Exception {
+        String base = garantirBaseGravador();
+        livePost(base + "/live/wake");
+        File out = ViewerDrive.arquivoCache(this, seg);
+        File dir = out.getParentFile();
+        if (!dir.exists()) dir.mkdirs();
+        File part = new File(dir, out.getName() + ".part");
+        String url = base + "/gravacoes/segmento?id="
+                + java.net.URLEncoder.encode(seg.remotoId,
+                        "UTF-8")
+                + "&viewerId=" + java.net.URLEncoder.encode(
+                        liveViewerId(), "UTF-8");
+        java.net.HttpURLConnection c =
+                (java.net.HttpURLConnection)
+                        new java.net.URL(url).openConnection();
+        c.setConnectTimeout(8000);
+        c.setReadTimeout(60000);
+        int code = c.getResponseCode();
+        if (code < 200 || code >= 300)
+            throw new Exception("gravador respondeu HTTP "
+                    + code + " ao pedir o segmento");
+        java.io.InputStream in =
+                new java.io.BufferedInputStream(
+                        c.getInputStream(), 65536);
+        java.io.OutputStream fos =
+                new java.io.BufferedOutputStream(
+                        new java.io.FileOutputStream(part), 65536);
+        long total = 0;
+        try {
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = in.read(buf)) >= 0) {
+                fos.write(buf, 0, n);
+                total += n;
+            }
+        } finally {
+            try { fos.close(); } catch (Exception ignored) {}
+            try { in.close(); } catch (Exception ignored) {}
+        }
+        if (total <= 1024 || (seg.bytes > 0
+                && total != seg.bytes)) {
+            part.delete();
+            throw new Exception("segmento veio incompleto do "
+                    + "gravador (" + total + " de "
+                    + seg.bytes + " bytes); tente de novo");
+        }
+        if (out.exists()) out.delete();
+        if (!part.renameTo(out))
+            throw new Exception("não consegui guardar o "
+                    + "segmento no cache");
+        out.setLastModified(System.currentTimeMillis());
+        ViewerDrive.podarCache(dir, out);
+        DiagLog.log("Viewer gravador: segmento canal="
+                + seg.canal + " inicio=" + seg.inicioMs
+                + " baixado (" + total + " bytes).");
+        return out;
+    }
+
     private void carregarFamilia(final boolean silencioso) {
+        if (modoGravador) sairModoGravador(false);
         if (!silencioso) invalidarPreload("recarregar gravacoes");
         modoNuvem = true;
         cargasEmVoo++;
@@ -6310,6 +6726,7 @@ public class ViewerActivity extends Activity {
     }
 
     private void carregarNuvem(final boolean silencioso) {
+        if (modoGravador) sairModoGravador(false);
         if (!silencioso) invalidarPreload("recarregar gravacoes");
         modoNuvem = true;
         cargasEmVoo++;
@@ -6430,6 +6847,7 @@ public class ViewerActivity extends Activity {
     // Modo aparelho: segmentos publicados pelo NV-CAT em
     // Download/Gravacoes NV-CAT/canalNN_.../<dia>/segmentos/*.mp4
     private void carregarLocal(final boolean silencioso) {
+        if (modoGravador) sairModoGravador(false);
         if (!silencioso) invalidarPreload("recarregar gravacoes");
         modoNuvem = false;
         cargasEmVoo++;
@@ -6907,6 +7325,11 @@ public class ViewerActivity extends Activity {
         File arquivo = seg.arquivoLocal;
         if (ViewerDrive.arquivoValido(seg, arquivo))
             return arquivo;
+        // Gravador de fora: segmento sob demanda pelo tunel
+        // (cache igual ao da nuvem; player nao muda).
+        if (modoGravador && seg.remotoId != null
+                && !seg.remotoId.isEmpty())
+            return baixarDoGravador(seg);
         if (modoNuvem || arquivo == null || !arquivo.isFile()) {
             if (ViewerSaf.temPasta(this)) {
                 // Familia: arquivo da arvore primeiro; segmento

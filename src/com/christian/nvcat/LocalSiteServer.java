@@ -460,6 +460,14 @@ public final class LocalSiteServer {
     // primeiro, depois as raizes dos volumes/legado, sem
     // duplicar o mesmo segmento. So fechados (.mp4, sem .part).
     static List<Seg> scanSegments(Context ctx) {
+        return scanSegments(ctx, true);
+    }
+
+    // comCodec=false: indice leve p/ o Viewer de fora
+    // (18/12/2026) -- nao abre cabecalho de milhares de
+    // arquivos no A01 so p/ listar dias/segmentos.
+    static List<Seg> scanSegments(Context ctx,
+                                  boolean comCodec) {
         List<Seg> out = new ArrayList<Seg>();
         Set<String> seen = new HashSet<String>();
         for (PublicStorage.Entry e : PublicStorage.querySegments(ctx)) {
@@ -497,7 +505,7 @@ public final class LocalSiteServer {
             s.camName = camName(ctx, s.channel);
             s.startMs = StorageProtocol.segmentStartMs(s.file,
                     s.modifiedMs);
-            s.codec = codecOf(ctx, s);
+            s.codec = comCodec ? codecOf(ctx, s) : "";
         }
         Collections.sort(out, new Comparator<Seg>() {
             @Override public int compare(Seg a, Seg b) {
@@ -602,8 +610,21 @@ public final class LocalSiteServer {
         return sb.toString();
     }
 
+    // Indice leve das gravacoes locais p/ o Viewer pelo
+    // tunel privado (18/12/2026, pedido do Christian:
+    // microSD/pendrive como principal, sem Drive). Mesmo
+    // formato do manifest do site local, sem codec.
+    static String manifestJsonLeve(Context ctx) {
+        return manifestJson(ctx, false);
+    }
+
     private static String manifestJson(Context ctx) {
-        List<Seg> segs = scanSegments(ctx);
+        return manifestJson(ctx, true);
+    }
+
+    private static String manifestJson(Context ctx,
+                                       boolean comCodec) {
+        List<Seg> segs = scanSegments(ctx, comCodec);
         Set<Integer> channels = new HashSet<Integer>();
         SharedPreferences p = prefs(ctx);
         for (int ch = 0; ch < 10; ch++)
@@ -1068,6 +1089,97 @@ public final class LocalSiteServer {
         } catch (Exception e) {
             // Navegador fechou/seekou: normal no streaming.
             DiagLog.log("Site local: streaming interrompido ("
+                    + e.getClass().getSimpleName() + ").");
+        } finally {
+            if (in != null) {
+                try { in.close(); } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    // Serve UM segmento local pro Viewer pelo tunel privado
+    // (18/12/2026). Id opaco (hash do caminho), mesma
+    // protecao do site local: so arquivo sob raiz de
+    // gravacao conhecida e com cara de segmento -- sem
+    // path traversal, sem config/senha. Range suportado.
+    static void servirSegmentoRemoto(Context ctx,
+            OutputStream out, String id, String rangeHeader)
+            throws Exception {
+        if (id == null || !id.matches("[0-9a-f]{32}")) {
+            writeJson(out, 404,
+                    "{\"error\":\"segmento nao encontrado\"}",
+                    null, false);
+            return;
+        }
+        Seg seg = byId.get(id);
+        if (seg == null) {
+            scanSegments(ctx, false);
+            seg = byId.get(id);
+        }
+        if (seg == null || !underKnownRoot(ctx, seg.file)
+                || !isSegmentPath(seg.file)) {
+            writeJson(out, 404,
+                    "{\"error\":\"segmento nao encontrado\"}",
+                    null, false);
+            return;
+        }
+        long total = seg.size;
+        if (seg.file.isFile() && seg.file.length() > 0)
+            total = seg.file.length();
+        if (total <= 0) {
+            writeJson(out, 404,
+                    "{\"error\":\"segmento vazio\"}",
+                    null, false);
+            return;
+        }
+        long[] range = parseRange(rangeHeader, total);
+        if (range != null && range[0] < 0) {
+            List<String> extra = new ArrayList<String>();
+            extra.add("Content-Range: bytes */" + total);
+            writeJson(out, 416,
+                    "{\"error\":\"faixa invalida\"}",
+                    extra, false);
+            return;
+        }
+        long start = range == null ? 0 : range[0];
+        long end = range == null ? total - 1 : range[1];
+        long length = end - start + 1;
+        List<String> extra = new ArrayList<String>();
+        extra.add("Accept-Ranges: bytes");
+        if (range != null)
+            extra.add("Content-Range: bytes " + start + "-"
+                    + end + "/" + total);
+        writeHead(out, range == null ? 200 : 206, "video/mp4",
+                length, extra);
+        InputStream in = null;
+        try {
+            in = new BufferedInputStream(
+                    openSegmentStream(ctx, seg), 65536);
+            long toSkip = start;
+            while (toSkip > 0) {
+                long skipped = in.skip(toSkip);
+                if (skipped <= 0) {
+                    if (in.read() < 0) break;
+                    skipped = 1;
+                }
+                toSkip -= skipped;
+            }
+            byte[] buf = new byte[65536];
+            long left = length;
+            while (left > 0) {
+                int n = in.read(buf, 0,
+                        (int) Math.min(buf.length, left));
+                if (n < 0) break;
+                out.write(buf, 0, n);
+                left -= n;
+            }
+            out.flush();
+            DiagLog.log("Gravacoes de fora: segmento canal "
+                    + (seg.channel + 1) + " servido ("
+                    + length + " bytes) pelo tunel/rede local.");
+        } catch (Exception e) {
+            DiagLog.log("Gravacoes de fora: streaming "
+                    + "interrompido ("
                     + e.getClass().getSimpleName() + ").");
         } finally {
             if (in != null) {

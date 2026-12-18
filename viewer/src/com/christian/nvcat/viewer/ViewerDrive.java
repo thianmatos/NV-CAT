@@ -57,6 +57,8 @@ public class ViewerDrive {
         public int canal;
         public long inicioMs, fimMs, duracaoMs, bytes;
         public String fileId = "", codec = "", nome = "";
+        public String remotoId = ""; // gravacoes do gravador
+                                     // de fora (id opaco, sem Drive)
         public Uri uriLocal;      // modo aparelho (MediaStore)
         public File arquivoLocal; // cache baixado / arquivo direto
     }
