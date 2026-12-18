@@ -1,3 +1,4 @@
+# Build NV-CAT Viewer v0.91 OFICIAL (18/12/2026): latencia de audio aprende ate 1,2s (offset constante ~500ms no A06).
 # Build NV-CAT Viewer v0.90 OFICIAL (18/12/2026): lead de audio curto, sem loop de ressincronia.
 # Build NV-CAT Viewer v0.89 OFICIAL (18/12/2026, ordem do Christian): correcao de audio das gravacoes (poda de conteudo excedente, sem silencio inventado, ressincronia dura).
 # Build NV-CAT Viewer v0.88 OFICIAL (17/12/2026): foto ampliada p/ 1920 de largura antes da marca dagua.
@@ -82,7 +83,7 @@ BT="$HOME/workspace/android-build/sdk-manual/build-tools/android-14"
 AJAR="$HOME/workspace/android-build/sdk-manual/platforms/android-34/android.jar"
 APP="$HOME/workspace/android-build/nv-cat-viewer"
 OUT="$APP/build"
-APK="$HOME/workspace/your_files/NV-CAT Viewer v0.90.apk"
+APK="$HOME/workspace/your_files/NV-CAT Viewer v0.91.apk"
 grep -E 'package=|versionCode|versionName|label=' "$APP/AndroidManifest.xml"
 VER=$(grep -o 'versionName="[^"]*"' "$APP/AndroidManifest.xml" | cut -d'"' -f2)
 VER="${VER%-teste}"

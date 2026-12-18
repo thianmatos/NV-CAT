@@ -725,7 +725,7 @@ public class SegmentPlayer {
                                     }
                                 }
                             } catch (Exception ignored) {}
-                            if (ok && Math.abs(offsetUs) > 900000) {
+                            if (ok && Math.abs(offsetUs) > 1500000) {
                                 // Desvio absurdo: ressincronia dura
                                 // (flush + reposiciona) em vez de
                                 // ignorar/corrigir devagar.
@@ -751,7 +751,7 @@ public class SegmentPlayer {
                                 // offset residual; aproxima metade
                                 // do caminho por medicao (sem
                                 // realimentar o proprio ajuste).
-                                long candidate = Math.max(0, Math.min(520000,
+                                long candidate = Math.max(0, Math.min(1200000,
                                         epochLatencyUsedUs + offsetUs));
                                 latencyEstUs += (candidate - latencyEstUs) / 2;
                                 if (syncMeasures % 5 == 1
