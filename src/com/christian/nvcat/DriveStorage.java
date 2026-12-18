@@ -482,7 +482,14 @@ public final class DriveStorage {
             // que o manifesto: ja saiu do index (teto de 5000) ou
             // e de antes do Drive; sem essa saida a poda travaria
             // e o aparelho encheria ate parar de gravar.
-            return startMs < maisAntigoRastreado;
+            // Copia nao rastreada com mais de 48h tambem sai:
+            // sem isso, segmentos que nunca enfileiram (ex.:
+            // conversao da teimosa) travam a poda e o aparelho
+            // enche abaixo da reserva de 5 GB (18/12/2026:
+            // 2800 protegidos, 3,6 GB livres).
+            return startMs < maisAntigoRastreado
+                    || startMs < System.currentTimeMillis()
+                            - 48L * 3600 * 1000;
         }
     }
 
