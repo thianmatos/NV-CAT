@@ -1835,7 +1835,18 @@ public class ViewerActivity extends Activity {
                 c.pausadoForaTela = false;
             }
         }
-        DiagLog.log("Ao vivo: tela cheia canal " + canal);
+        // v1.05 (ordem do Christian 18/12/2026): abrir a
+        // camera respeita a orientacao atual -- vertical
+        // abre vertical com painel, horizontal abre
+        // horizontal. Sensor livre: limpa qualquer trava
+        // anterior (Girar/tela cheia) e so gira se a pessoa
+        // girar o aparelho ou tocar em Girar.
+        if (!isTv()) setRequestedOrientation(
+                ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+        DiagLog.log("Ao vivo: tela cheia canal " + canal
+                + " em " + (larguraDp() > alturaDp()
+                        ? "horizontal" : "vertical")
+                + " (orientacao atual, sem girar sozinho)");
         buildLiveFs();
         iniciarLiveTicker();
     }
@@ -2466,8 +2477,11 @@ public class ViewerActivity extends Activity {
         panel.setPadding(dp(12), dp(12), dp(12), dp(10));
         panel.setBackground(round(
                 Color.argb(120, 235, 240, 246), 28));
-        int padSize = Math.max(96, Math.min(138,
-                alturaDp() - 176));
+        // Painel inteiro cabe na altura deitada: pad
+        // encolhe em tela baixa (audio+Foto/Girar+Ocultar+
+        // respiros somam ~188dp); nada cortado.
+        int padSize = Math.max(72, Math.min(138,
+                alturaDp() - 204));
         panel.addView(livePtzPad(padSize));
         LinearLayout.LayoutParams ap = matchWrap(8);
         ap.width = ViewGroup.LayoutParams.WRAP_CONTENT;

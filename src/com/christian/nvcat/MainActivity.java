@@ -3176,10 +3176,18 @@ public class MainActivity extends Activity {
         stopLivePlayers();
         fullscreenPlayer = null;
         screen = 5;
-        fullscreenLandscape = !isTv();
+        // v1.90 (ordem do Christian 18/12/2026): abrir a camera
+        // respeita a orientacao atual -- vertical abre vertical
+        // com painel de controle, horizontal abre horizontal.
+        // Nada de girar sozinho: so gira se a pessoa girar o
+        // aparelho (sensor livre) ou tocar em Girar.
+        fullscreenLandscape = fsLandscape();
         controlPanelVisible = true;
         if (!isTv()) setRequestedOrientation(
-                ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
+                ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+        DiagLog.log("Ao vivo: abrir canal " + (ch + 1) + " em "
+                + (fullscreenLandscape ? "horizontal" : "vertical")
+                + " (orientacao atual, sem girar sozinho)");
         Onvif.ptzPrewarm(chIp(ch), chOnvifPort(ch), chUser(ch), chPass(ch));
         liveChannel = ch;
         // TV: sem painel, as setas ja sao PTZ ao abrir; OK
@@ -3790,8 +3798,11 @@ public class MainActivity extends Activity {
         panel.setGravity(Gravity.CENTER_HORIZONTAL);
         panel.setPadding(dp(12), dp(12), dp(12), dp(10));
         panel.setBackground(rounded(Color.argb(120, 235, 240, 246), 28));
+        // Painel inteiro cabe na altura deitada: pad encolhe
+        // em tela baixa (zoom+Foto/Girar+Ocultar+respiros
+        // somam ~188dp); nada cortado nem flutuando fora.
         int landscapePad = isTv() ? 150
-                : clampDp(screenHeightDp() - 176, 96, 138);
+                : clampDp(screenHeightDp() - 204, 72, 138);
         panel.addView(ptzPad(ch, landscapePad));
         LinearLayout.LayoutParams zp = matchWrap(8);
         zp.width = ViewGroup.LayoutParams.WRAP_CONTENT;
