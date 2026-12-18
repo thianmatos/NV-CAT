@@ -369,21 +369,15 @@ public final class CameraAlarm {
                         "alarm_probation_until_ch" + ch, 0);
                 boolean inProbation = probUntil > 0 && now < probUntil;
                 if (on && !alarming[ch] && inProbation) {
-                    alarming[ch] = true;
-                    silenced[ch] = false;
-                    relapse[ch] = true;
+                    // Recaida: SO a voz, sem som de alarme nem
+                    // popup (pedido dele, 18/12/2026). Se ficar
+                    // fora, o alarme normal de 10 min assume.
                     if (ed == null) ed = p.edit();
                     ed.putLong("alarm_probation_until_ch" + ch, 0);
                     DiagLog.log("[canal " + (ch + 1) + "] Alarme: camera "
                             + "caiu de novo dentro do monitoramento, "
-                            + "disparando alarme.");
-                    if (!alarmActive) {
-                        alarmActive = true;
-                        nextCycleAt = now;
-                    } else {
-                        nextCycleAt = Math.min(nextCycleAt, now);
-                    }
-                    updateNotification();
+                            + "avisando so com a voz.");
+                    speak("Câmera " + (ch + 1) + " caiu de novo.");
                 } else if (on && !alarming[ch] && now - since >= threshold) {
                     alarming[ch] = true;
                     silenced[ch] = false;
