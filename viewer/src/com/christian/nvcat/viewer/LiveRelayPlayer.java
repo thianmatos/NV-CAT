@@ -112,6 +112,8 @@ public final class LiveRelayPlayer {
     public volatile long displayDeltaLongo = 0;   // >100ms
     public volatile long displayDeltaMaxMs = 0;
     public volatile long pacingRebases = 0;
+    public volatile long ptsFabricados = 0;
+    public volatile long ptsResets = 0;
     private volatile long lastDisplayedNano = 0;
 
     public void onDisplayed() {
@@ -139,7 +141,9 @@ public final class LiveRelayPlayer {
                 + " intervaloMax=" + displayDeltaMaxMs + "ms"
                 + " ema=" + Math.round(intervalEmaMs) + "ms"
                 + " alvoEm=" + alvoMs + "ms"
-                + " rebases=" + pacingRebases;
+                + " rebases=" + pacingRebases
+                + " ptsFabricados=" + ptsFabricados
+                + " ptsResets=" + ptsResets;
     }
 
     private volatile int audioRate = 0;
@@ -356,6 +360,7 @@ public final class LiveRelayPlayer {
     private void pump() {
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
         long lastPts = 0;
+        long ptsOffset = 0;
         while (!released) {
             try {
                 long warmupMs = noIdrKnown ? 20000L : 5000L;
@@ -409,8 +414,28 @@ public final class LiveRelayPlayer {
                             && data.length <= input.remaining()) {
                         input.clear();
                         input.put(data);
-                        long pts = q.ptsUs > lastPts
-                                ? q.ptsUs : lastPts + 40000L;
+                        // v1.02: PTS que nao avanca (reset da
+                        // sessao no gravador / reordenacao) NAO
+                        // pode inventar +40ms: a EMA aprendia do
+                        // proprio invento e pinava no piso de
+                        // 40ms (campo 18/12: tela cheia canais
+                        // 1/2 ema=40 rebases=11-14, canal 3
+                        // ema=66 perfeito). Reset grande reancora
+                        // o offset e os deltas reais seguintes
+                        // voltam a mandar; tropeco pequeno avanca
+                        // na cadencia nominal atual, neutro p/ EMA.
+                        long emaUs = (long) (intervalEmaMs * 1000.0);
+                        long pts = q.ptsUs + ptsOffset;
+                        if (pts <= lastPts) {
+                            if (lastPts - pts > 1000000L) {
+                                ptsOffset = lastPts + emaUs - q.ptsUs;
+                                pts = q.ptsUs + ptsOffset;
+                                ptsResets++;
+                            } else {
+                                pts = lastPts + emaUs;
+                                ptsFabricados++;
+                            }
+                        }
                         lastPts = pts;
                         c.queueInputBuffer(inIndex, 0,
                                 data.length, pts,

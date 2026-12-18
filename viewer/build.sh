@@ -1,3 +1,4 @@
+# Build NV-CAT Viewer v1.02 OFICIAL (18/12/2026, ordem do Christian): cadencia do Ao vivo nao aprende mais de PTS inventado -- reset/reordenacao de PTS reancora offset / avanca na cadencia nominal (campo v1.01: grade e tela cheia canal 3 perfeitos ema=66, canais 1/2 ema=40 pinada no piso +40ms inventado, rebases 11-14). Contadores ptsFabricados/ptsResets no log. So Viewer; gravador/audio/Drive/tunel intactos.
 # Build NV-CAT Viewer v1.01 OFICIAL (18/12/2026, ordem do Christian): Ao vivo sleep-pacing igual SegmentPlayer (sem timestamp futuro na TextureView, que descartava quadros em silencio: ~15/s decodificados, ~5/s percebidos) + contadores exibidos/intervalos/EMA no log de 10s. So Viewer; gravador/audio/Drive/tunel intactos.
 # Build NV-CAT Viewer v1.00 (18/12/2026, ordem do Christian): botao "Preparar acesso de fora" nos Ajustes -- autoriza a rede privada mesmo no Wi-Fi de casa, estado honesto (autorizado/pares), motor desliga ao terminar/cancelar/sair da aba. Audio/Drive/Ao vivo intactos.
 # Build NV-CAT Viewer v0.95 OFICIAL (18/12/2026): audio exatamente como aprovado v0.88 (pedido dele).
@@ -89,7 +90,7 @@ BT="$HOME/workspace/android-build/sdk-manual/build-tools/android-14"
 AJAR="$HOME/workspace/android-build/sdk-manual/platforms/android-34/android.jar"
 APP="$HOME/workspace/android-build/nv-cat-viewer"
 OUT="$APP/build"
-APK="$HOME/workspace/your_files/NV-CAT Viewer v1.01.apk"
+APK="$HOME/workspace/your_files/NV-CAT Viewer v1.02.apk"
 grep -E 'package=|versionCode|versionName|label=' "$APP/AndroidManifest.xml"
 VER=$(grep -o 'versionName="[^"]*"' "$APP/AndroidManifest.xml" | cut -d'"' -f2)
 VER="${VER%-teste}"
