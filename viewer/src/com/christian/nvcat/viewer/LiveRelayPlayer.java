@@ -18,12 +18,14 @@ import java.util.concurrent.TimeUnit;
 // e sem margem de segundos. Baixa latencia manda:
 // - fila de video curta; se represar, descarta ate o
 //   proximo keyframe em vez de tocar imagem velha;
-// - saida do decoder com ritmo FLUIDO (v0.76, escolha do
-//   Christian): colchao de ~1s
-//   e render agendado pelo PTS, igual as Gravacoes -- sem
-//   isso os quadros chegam em rajadas pelo Wi-Fi e a imagem
-//   oscila mesmo com fps medio igual (campo 17/12/2026,
-//   comparacao com Yoosee estavel);
+// - saida do decoder com ritmo FLUIDO (escolha do
+//   Christian): sleep-pacing igual ao SegmentPlayer das
+//   Gravacoes (v1.01, 18/12/2026) -- segurar o quadro ate
+//   o instante-alvo da cadencia nominal e liberar na hora.
+//   Antes (v0.75-v1.00) o render era agendado ~2s no futuro
+//   via releaseOutputBuffer com timestamp: a fila rasa da
+//   TextureView descartava quadros em silencio e o olho via
+//   ~5fps com 15/s decodificados (campo 18/12/2026).
 // - audio mutado nao decodifica nem acumula; ao desmutar
 //   comeca do audio atual.
 // O caminho por segmento continua no ViewerActivity como
@@ -94,7 +96,51 @@ public final class LiveRelayPlayer {
     private long nextRenderNano = 0;
     private long lastOutPtsUs = -1;
     private double intervalEmaMs = 66.7;
-    private static final long PACING_BUFFER_MS = 2000;
+    // Colchao inicial do sleep-pacing: a fila de entrada
+    // (90 quadros) e o colchao de verdade; 700ms de espera
+    // no primeiro quadro enche ~10 quadros p/ absorver
+    // rajada sem o descarte silencioso do timestamp futuro.
+    private static final long PACING_BUFFER_MS = 700;
+    private static final long PACING_REBASE_LATE_MS = 250;
+    // Prova de campo (v1.01): quadros realmente EXIBIDOS
+    // (onSurfaceTextureUpdated), intervalos entre exibicoes
+    // e rebases -- o log de 10s compara decodificados x
+    // exibidos. Antes ninguem media a ponta da tela.
+    public volatile long framesDisplayed = 0;
+    public volatile long displayDeltaCurto = 0;   // <33ms
+    public volatile long displayDeltaNormal = 0;  // 33-100ms
+    public volatile long displayDeltaLongo = 0;   // >100ms
+    public volatile long displayDeltaMaxMs = 0;
+    public volatile long pacingRebases = 0;
+    private volatile long lastDisplayedNano = 0;
+
+    public void onDisplayed() {
+        long now = System.nanoTime();
+        long prev = lastDisplayedNano;
+        lastDisplayedNano = now;
+        framesDisplayed++;
+        if (prev > 0) {
+            long deltaMs = (now - prev) / 1000000L;
+            if (deltaMs < 33) displayDeltaCurto++;
+            else if (deltaMs > 100) displayDeltaLongo++;
+            else displayDeltaNormal++;
+            if (deltaMs > displayDeltaMaxMs)
+                displayDeltaMaxMs = deltaMs;
+        }
+    }
+
+    public String pacingStats() {
+        long alvoMs = nextRenderNano == 0 ? -1
+                : (nextRenderNano - System.nanoTime()) / 1000000L;
+        return "exibidos=" + framesDisplayed
+                + " intervalos<33/33-100/>100ms="
+                + displayDeltaCurto + "/" + displayDeltaNormal
+                + "/" + displayDeltaLongo
+                + " intervaloMax=" + displayDeltaMaxMs + "ms"
+                + " ema=" + Math.round(intervalEmaMs) + "ms"
+                + " alvoEm=" + alvoMs + "ms"
+                + " rebases=" + pacingRebases;
+    }
 
     private volatile int audioRate = 0;
     private volatile int audioChannels = 0;
@@ -402,9 +448,14 @@ public final class LiveRelayPlayer {
             synchronized (this) {
                 if (gen != codecGeneration || c != codec) return;
             }
-            // Agenda na cadencia nominal + colchao de 1s:
-            // rajada e PTS torto viram compasso; se atrasar
-            // ou adiantar demais, rebaseia (sem acumular).
+            // Sleep-pacing na cadencia nominal (v1.01, igual
+            // SegmentPlayer): segura o quadro decodificado
+            // ate o instante-alvo e libera NA HORA. Sem
+            // releaseOutputBuffer com timestamp futuro (a
+            // TextureView descartava em silencio). Atraso
+            // >250ms rebaseia sem rajada de recuperacao; alvo
+            // longe demais no futuro (EMA derivou) reancora
+            // no colchao inicial.
             long nowNano = System.nanoTime();
             long ptsUs = info.presentationTimeUs;
             if (lastOutPtsUs > 0 && ptsUs > lastOutPtsUs) {
@@ -416,15 +467,38 @@ public final class LiveRelayPlayer {
                         Math.min(100, intervalEmaMs));
             }
             lastOutPtsUs = ptsUs;
-            if (nextRenderNano == 0
-                    || nextRenderNano < nowNano - 3000L * 1000000L
-                    || nextRenderNano > nowNano + 4500L * 1000000L) {
+            if (nextRenderNano == 0) {
+                nextRenderNano = nowNano
+                        + PACING_BUFFER_MS * 1000000L;
+            } else if (nextRenderNano
+                    < nowNano - PACING_REBASE_LATE_MS * 1000000L) {
+                pacingRebases++;
+                nextRenderNano = nowNano;
+            } else if (nextRenderNano
+                    > nowNano + 1500L * 1000000L) {
+                pacingRebases++;
                 nextRenderNano = nowNano
                         + PACING_BUFFER_MS * 1000000L;
             }
             long targetNano = nextRenderNano;
-            nextRenderNano += (long) (intervalEmaMs * 1000000.0);
-            c.releaseOutputBuffer(outIndex, targetNano);
+            nextRenderNano = targetNano
+                    + (long) (intervalEmaMs * 1000000.0);
+            // parkNanos acorda perto do alvo (Thread.sleep
+            // estoura ms sob carga e cai no vsync seguinte);
+            // trechos curtos p/ release responder na hora.
+            while (!released) {
+                long waitMs = (targetNano - System.nanoTime())
+                        / 1000000L;
+                if (waitMs <= 1) break;
+                java.util.concurrent.locks.LockSupport
+                        .parkNanos(Math.min(waitMs - 1, 30)
+                                * 1000000L);
+                if (Thread.interrupted()) break;
+            }
+            synchronized (this) {
+                if (gen != codecGeneration || c != codec) return;
+            }
+            c.releaseOutputBuffer(outIndex, true);
             framesOut++;
             lastDecodedAt = System.currentTimeMillis();
             if (framesOut == 1) {
@@ -591,6 +665,8 @@ public final class LiveRelayPlayer {
 
     private synchronized void releaseVideoCodec() {
         codecGeneration++;
+        nextRenderNano = 0;
+        lastOutPtsUs = -1;
         MediaCodec c = codec;
         codec = null;
         codecFeedStartAt = 0;

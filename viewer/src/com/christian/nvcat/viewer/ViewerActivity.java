@@ -1610,7 +1610,10 @@ public class ViewerActivity extends Activity {
                     return true;
                 }
                 @Override public void onSurfaceTextureUpdated(
-                        android.graphics.SurfaceTexture st) {}
+                        android.graphics.SurfaceTexture st) {
+                    LiveRelayPlayer p = cel.relayPlayer;
+                    if (p != null) p.onDisplayed();
+                }
             });
             frame.addView(cel.gridTexture,
                     new FrameLayout.LayoutParams(
@@ -1875,7 +1878,11 @@ public class ViewerActivity extends Activity {
                 return true;
             }
             @Override public void onSurfaceTextureUpdated(
-                    android.graphics.SurfaceTexture st) {}
+                    android.graphics.SurfaceTexture st) {
+                LiveCelula c = liveCelula(liveCanal);
+                if (c != null && c.relayPlayer != null)
+                    c.relayPlayer.onDisplayed();
+            }
         });
         // Zapear: arrastar p/ esquerda/direita troca de
         // camera (toque simples nao alterna painel, igual
@@ -3997,7 +4004,8 @@ public class ViewerActivity extends Activity {
                                 + novo.lastArrivalAgeMs
                                 + "ms audio=" + novo.audioIn
                                 + " qualidade="
-                                + cel.qualidadeRecebida + ".");
+                                + cel.qualidadeRecebida
+                                + " " + novo.pacingStats() + ".");
                     }
                 }
                 try { in.close(); } catch (Exception ignored) {}
