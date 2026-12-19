@@ -1054,6 +1054,7 @@ public class ViewerActivity extends Activity {
     private boolean galeriaTelaCheia;
     private FrameLayout galeriaOverlay;
     private SegmentPlayer galeriaPlayer;
+    private TextureView galeriaTexture;
     private long galeriaResumeMs;
     private boolean galeriaResumePausado;
     private boolean galeriaEnded;
@@ -9089,7 +9090,15 @@ public class ViewerActivity extends Activity {
     private void pararGaleriaPlayer(boolean salvarPosicao) {
         galeriaGen++;
         if (galeriaPlayer != null) {
-            if (salvarPosicao) {
+            if (salvarPosicao && galeriaEnded) {
+                // Trecho terminou: retomar do inicio, nunca da
+                // posicao final. Antes, "Tocar de novo" zerava o
+                // resume, mas reconstruir a tela chamava parar(true)
+                // e sobrescrevia com o fim -- o player novo nascia
+                // no fim e completava na hora (bug 19/12, tablet).
+                galeriaResumeMs = 0;
+                galeriaResumePausado = false;
+            } else if (salvarPosicao) {
                 galeriaResumeMs = Math.max(0,
                         galeriaPlayer.positionMs());
                 galeriaResumePausado = galeriaPlayer.isPaused();
@@ -9452,9 +9461,13 @@ public class ViewerActivity extends Activity {
         });
         back10.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                if (galeriaPlayer != null && !galeriaEnded)
-                    galeriaPlayer.seekToMs(Math.max(0,
-                            galeriaPlayer.positionMs() - 10000));
+                if (galeriaPlayer == null) return;
+                long alvo = Math.max(0,
+                        galeriaPlayer.positionMs() - 10000);
+                if (galeriaEnded)
+                    reiniciarTrechoGaleria(alvo, telaCheia);
+                else
+                    galeriaPlayer.seekToMs(alvo);
             }
         });
         fwd10.setOnClickListener(new View.OnClickListener() {
@@ -9462,6 +9475,16 @@ public class ViewerActivity extends Activity {
                 if (galeriaPlayer != null && !galeriaEnded)
                     galeriaPlayer.seekToMs(
                             galeriaPlayer.positionMs() + 10000);
+            }
+        });
+        // Arrastar a barra nao pode virar rolagem da pagina.
+        seek.setOnTouchListener(new View.OnTouchListener() {
+            @Override public boolean onTouch(View v,
+                    MotionEvent e) {
+                if (v.getParent() != null)
+                    v.getParent()
+                            .requestDisallowInterceptTouchEvent(true);
+                return false;
             }
         });
         seek.setOnSeekBarChangeListener(
@@ -9480,11 +9503,19 @@ public class ViewerActivity extends Activity {
             }
             @Override public void onStopTrackingTouch(SeekBar sb) {
                 scrubbing[0] = false;
-                if (galeriaPlayer != null && !galeriaEnded) {
+                if (galeriaPlayer != null) {
                     long dur = Math.max(1,
                             galeriaPlayer.durationMs());
-                    galeriaPlayer.seekToMs(
+                    long alvo = Math.min(dur - 250,
                             sb.getProgress() * dur / 1000);
+                    // Depois do fim o player ja encerrou: arrastar
+                    // a barra recria o trecho no ponto escolhido
+                    // (antes a guarda !galeriaEnded ignorava o
+                    // arrasto em silencio, bug 19/12).
+                    if (galeriaEnded)
+                        reiniciarTrechoGaleria(alvo, telaCheia);
+                    else
+                        galeriaPlayer.seekToMs(alvo);
                 }
             }
         });
@@ -9494,14 +9525,28 @@ public class ViewerActivity extends Activity {
     // Play/pause do trecho: botao E toque no video (detalhe).
     // Tela cheia e so pelo botao do canto -- gestos separados
     // pra nao confundir (pedido do Christian, 15/12).
+    // Recria o trecho (detalhe ou tela cheia) tocando a partir
+    // de resumeMs. Usado por "Tocar de novo", barra apos o fim
+    // e -10s apos o fim.
+    private void reiniciarTrechoGaleria(long resumeMs,
+            boolean telaCheia) {
+        // Para o player encerrado SEM salvar a posicao final,
+        // senao reconstruir a tela sobrescreve o alvo.
+        pararGaleriaPlayer(false);
+        galeriaEnded = false;
+        galeriaResumeMs = Math.max(0, resumeMs);
+        galeriaResumePausado = false;
+        DiagLog.log("Galeria trecho: reiniciar em "
+                + (galeriaResumeMs / 1000) + "s telaCheia="
+                + telaCheia);
+        if (telaCheia) adicionarOverlayGaleria();
+        else mostrarDetalheGaleria();
+    }
+
     private void alternarPlayPauseGaleria(Button playPause,
             boolean telaCheia) {
         if (galeriaEnded) {
-            galeriaEnded = false;
-            galeriaResumeMs = 0;
-            galeriaResumePausado = false;
-            if (telaCheia) adicionarOverlayGaleria();
-            else mostrarDetalheGaleria();
+            reiniciarTrechoGaleria(0, telaCheia);
             return;
         }
         if (galeriaPlayer == null) return;
@@ -9568,10 +9613,12 @@ public class ViewerActivity extends Activity {
                 texture.setTransform(m);
             }
         };
+        galeriaTexture = texture;
         texture.setSurfaceTextureListener(
                 new TextureView.SurfaceTextureListener() {
             @Override public void onSurfaceTextureAvailable(
                     SurfaceTexture st, int w, int h) {
+                if (texture != galeriaTexture) return;
                 pararGaleriaPlayer(false);
                 File f = item.filePath != null
                         && !item.filePath.isEmpty()
@@ -9644,7 +9691,10 @@ public class ViewerActivity extends Activity {
             }
             @Override public boolean onSurfaceTextureDestroyed(
                     SurfaceTexture st) {
-                pararGaleriaPlayer(true);
+                // Superficie antiga (tela reconstruida no replay/
+                // busca) nao pode matar o player novo.
+                if (texture == galeriaTexture)
+                    pararGaleriaPlayer(true);
                 return true;
             }
             @Override public void onSurfaceTextureUpdated(
@@ -9660,13 +9710,9 @@ public class ViewerActivity extends Activity {
         if (!galeriaTelaCheia) pararGaleriaPlayer(true);
         galeriaBox.removeAllViews();
         LinearLayout box = galeriaBox;
-        LinearLayout head = row();
-        headBox = head;
-        ImageView icon = new ImageView(this);
-        icon.setImageResource(R.drawable.ic_galeria);
-        head.addView(icon, new LinearLayout.LayoutParams(dp(40), dp(40)));
-        head.addView(text("  Galeria NV-CAT", 22, INK, true));
-        box.addView(head);
+        // Sem icone antigo nem segundo titulo "Galeria NV-CAT"
+        // aqui: o cabecalho do app ja diz NV-CAT Galeria
+        // (ordem do Christian, 19/12).
         box.addView(text(item.video ? "Trecho exportado"
                 : "Foto da câmera", 13, MUTED, false));
         Button back = pill("Voltar à galeria", CARD, INK);
@@ -9756,8 +9802,8 @@ public class ViewerActivity extends Activity {
                     (Button) ((Object[]) controls.getTag())[0];
             texture.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
-                    if (!galeriaEnded)
-                        alternarPlayPauseGaleria(ppBtn, false);
+                    // Apos o fim, tocar no video tambem repete.
+                    alternarPlayPauseGaleria(ppBtn, false);
                 }
             });
             // Em tela cheia o player mora no overlay; aqui so

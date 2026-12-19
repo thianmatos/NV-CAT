@@ -1,3 +1,4 @@
+# Build NV-CAT Viewer v1.09 OFICIAL (19/12/2026, ordem do Christian apos teste aprovado): galeria -- Tocar de novo, arrastar a barra e -10s apos o fim do trecho funcionam; sem icone antigo nem segundo titulo Galeria NV-CAT no detalhe. Gravador v1.93 sem mudanca.
 # Build NV-CAT Viewer v1.07 OFICIAL (18/12/2026, ordem do Christian): verificacao automatica periodica 1x/dia + apresentacao de procedencia; manual pelo logo continua.
 # Build NV-CAT Viewer v1.05 OFICIAL (18/12/2026, ordem do Christian "lancar como oficial"): Ao vivo abre respeitando a orientacao atual (vertical abre vertical com painel, sem girar sozinho; sensor livre limpa trava anterior, Girar manual) + painel horizontal encolhe o pad em tela baixa p/ nada cortar. Painel nunca some sozinho, grade/PTZ/audio/Drive/tunel intactos.
 # Build NV-CAT Viewer v1.03 OFICIAL (18/12/2026, ordem do Christian): atualizacao como testemunha -- versao + canal (github-publico) no User-Agent da procura/download e no log; sem login/dado pessoal. Audio/Drive/Ao vivo/tunel intactos.
@@ -93,7 +94,7 @@ BT="$HOME/workspace/android-build/sdk-manual/build-tools/android-14"
 AJAR="$HOME/workspace/android-build/sdk-manual/platforms/android-34/android.jar"
 APP="$HOME/workspace/android-build/nv-cat-viewer"
 OUT="$APP/build"
-APK="$HOME/workspace/your_files/NV-CAT Viewer v1.08.apk"
+APK="$HOME/workspace/your_files/NV-CAT Viewer v1.09.apk"
 grep -E 'package=|versionCode|versionName|label=' "$APP/AndroidManifest.xml"
 VER=$(grep -o 'versionName="[^"]*"' "$APP/AndroidManifest.xml" | cut -d'"' -f2)
 VER="${VER%-teste}"
