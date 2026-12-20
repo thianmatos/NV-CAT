@@ -652,14 +652,52 @@ public class Fmp4 {
         // dur=86s/143s/217s para ~63s de parede). Essas cameras
         // gravam a ~15fps (66ms/amostra); media fora de
         // [40ms, 85ms] nao e o tempo real do segmento.
+        // Duracao real do audio pela contagem de amostras AAC
+        // (1024 amostras por quadro), sem confiar no PTS.
+        public long audioDurationUs() {
+            if (audioRate <= 0 || audioSamples.isEmpty()) return 0;
+            return audioSamples.size() * 1024L * 1000000L / audioRate;
+        }
+        // Segmento a ~10fps (98ms/amostra) com video casando com
+        // o audio NAO esta quebrado: e a camera entregando menos
+        // quadros (campo 20/12/2026, canais 2 e 3: 660 amostras
+        // em 65s de parede e 65s de audio). Recomprimir pra 15fps
+        // nominais espremia o video pra 43s e o audio atrasava
+        // sem parar. Coerente = media plausivel (30-150ms) e
+        // video x audio dentro de max(4s, 15%).
+        public boolean timingCoerenteComAudio() {
+            long aud = audioDurationUs();
+            if (aud <= 0 || samples.isEmpty()) return false;
+            long porAmostra = durationUs / samples.size();
+            if (porAmostra < 30000L || porAmostra > 150000L)
+                return false;
+            long tol = Math.max(4000000L, aud * 15 / 100);
+            return Math.abs(durationUs - aud) <= tol;
+        }
         public boolean brokenTiming() {
+            if (timingCoerenteComAudio()) return false;
             return playable() && samples.size() > 90
                     && (durationUs < samples.size() * 40000L
                         || durationUs > samples.size() * 85000L);
         }
         public long nominalDurUs() { return 66666L; }
+        // Alvo do reparo em memoria: com audio plausivel, espalha
+        // o video pela duracao real do audio (completa o v1.20,
+        // que so tinha corrigido o reparo do gravador). Audio
+        // inflado demais (media fora de 30-150ms/amostra) nao
+        // estica o video: cai no nominal de 15fps, como antes.
+        // Sem audio, comportamento antigo intacto.
+        public long targetNominalDurUs() {
+            long aud = audioDurationUs();
+            if (aud > 0 && !samples.isEmpty()) {
+                long porAmostra = aud / samples.size();
+                if (porAmostra >= 30000L && porAmostra <= 150000L)
+                    return porAmostra;
+            }
+            return nominalDurUs();
+        }
         public long correctedDurationUs() {
-            return brokenTiming() ? samples.size() * nominalDurUs()
+            return brokenTiming() ? samples.size() * targetNominalDurUs()
                     : durationUs;
         }
         public String detail() {
@@ -774,7 +812,7 @@ public class Fmp4 {
     // estar na pasta publica, sem escrita direta).
     public static boolean fixBrokenTiming(Info info) {
         if (info == null || !info.brokenTiming()) return false;
-        long nominal = info.nominalDurUs();
+        long nominal = info.targetNominalDurUs();
         for (int i = 0; i < info.samples.size(); i++)
             info.samples.get(i).ptsUs = i * nominal;
         info.durationUs = info.samples.size() * nominal;

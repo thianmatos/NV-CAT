@@ -266,6 +266,88 @@ public class MainActivity extends Activity {
     // (HMAC) + app + versao + canal, na checagem de atualizacao.
     private static final String AVISO_DISTRIBUICAO =
             "Controle de distribuição\n\nPra saber a procedência das cópias do NV-CAT e evitar distribuição irregular, ao procurar atualização o aplicativo envia só o nome do aplicativo, a versão, o canal de onde a cópia veio e um código embaralhado do aparelho.\n\nEsse código não é o MAC, não é nome, não é e-mail e não é localização. Ele serve só pra reconhecer que é o mesmo aparelho procurando de novo, ou um aparelho novo usando uma cópia compartilhada.\n\nNenhuma imagem, gravação, câmera ou senha sai do seu aparelho por esse controle. A procura de atualização é automática uma vez por dia, e é nela que essa apresentação acontece.";
+    // Aviso aprovado pelo Christian (19/12/2026) pra proxima
+    // atualizacao: um card so, claro/escuro na paleta do app,
+    // simbolo exato dele, riscos em negrito, botao Entendi.
+    private static final String AVISO_OFICIAL_TITULO =
+            "Baixe só o oficial";
+    private static final String AVISO_OFICIAL =
+            "Baixe o NV-CAT sempre da página oficial no GitHub.\n\n"
+            + "Baixar de fora pode significar instalar uma "
+            + "**cópia alterada**. Ela pode **coletar seus dados**, "
+            + "**copiar suas gravações**, **assistir suas câmeras "
+            + "ao vivo**, **pegar as senhas das câmeras**, "
+            + "**apagar gravações** e **usar seu aparelho para "
+            + "outras coisas** sem você perceber.\n\n"
+            + "**Se alguém te mandou o APK por fora, apague e "
+            + "baixe do oficial.**";
+    private android.text.SpannableString avisoOficialTexto() {
+        String raw = AVISO_OFICIAL;
+        StringBuilder limpo = new StringBuilder();
+        java.util.List<int[]> negritos = new java.util.ArrayList<int[]>();
+        int i = 0;
+        while (i < raw.length()) {
+            if (raw.startsWith("**", i)) {
+                int fim = raw.indexOf("**", i + 2);
+                if (fim > i) {
+                    int ini = limpo.length();
+                    limpo.append(raw.substring(i + 2, fim));
+                    negritos.add(new int[]{ini, limpo.length()});
+                    i = fim + 2;
+                    continue;
+                }
+            }
+            limpo.append(raw.charAt(i++));
+        }
+        android.text.SpannableString sp =
+                new android.text.SpannableString(limpo.toString());
+        for (int[] n : negritos)
+            sp.setSpan(new android.text.style.StyleSpan(
+                    android.graphics.Typeface.BOLD), n[0], n[1],
+                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        return sp;
+    }
+    private void mostrarAvisoOficial() {
+        final android.app.Dialog dlg = new android.app.Dialog(this);
+        dlg.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
+        LinearLayout cardV = new LinearLayout(this);
+        cardV.setOrientation(LinearLayout.VERTICAL);
+        cardV.setBackground(rounded(card(), 28));
+        cardV.setPadding(dp(22), dp(20), dp(22), dp(20));
+        ImageView img = new ImageView(this);
+        img.setImageResource(R.drawable.aviso_baixe_oficial);
+        img.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(dp(110), dp(110));
+        ilp.gravity = android.view.Gravity.CENTER_HORIZONTAL;
+        cardV.addView(img, ilp);
+        TextView titulo = text(AVISO_OFICIAL_TITULO, 21, fg(), true);
+        titulo.setGravity(android.view.Gravity.CENTER);
+        titulo.setPadding(0, dp(10), 0, dp(8));
+        cardV.addView(titulo);
+        TextView corpo = text("", 15, muted(), false);
+        corpo.setText(avisoOficialTexto());
+        corpo.setLineSpacing(0, 1.3f);
+        cardV.addView(corpo);
+        Button entendi = pillButton("Entendi", fg(), card());
+        LinearLayout.LayoutParams blp = matchWrap(16);
+        cardV.addView(entendi, blp);
+        entendi.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { dlg.dismiss(); }
+        });
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(cardV);
+        dlg.setContentView(scroll);
+        if (dlg.getWindow() != null) {
+            dlg.getWindow().setBackgroundDrawable(
+                    new android.graphics.drawable.ColorDrawable(
+                            android.graphics.Color.TRANSPARENT));
+            int w = Math.min(dp(520),
+                    (int) (getResources().getDisplayMetrics().widthPixels * 0.92f));
+            dlg.getWindow().setLayout(w,
+                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
+        dlg.show();
+    }
     private String chaveLocalDispositivo() {
         try {
             String[] ifs = {"wlan0", "eth0"};
@@ -1095,7 +1177,11 @@ public class MainActivity extends Activity {
                     showOnboarding(0, 0);
                 else {
                     showScreen(0);
-                    if (!prefs().getBoolean("aviso_distribuicao_visto", false)) {
+                    if (!prefs().getBoolean("aviso_oficial_visto", false)) {
+                        prefs().edit().putBoolean(
+                                "aviso_oficial_visto", true).apply();
+                        mostrarAvisoOficial();
+                    } else if (!prefs().getBoolean("aviso_distribuicao_visto", false)) {
                         prefs().edit().putBoolean(
                                 "aviso_distribuicao_visto", true).apply();
                         new android.app.AlertDialog.Builder(MainActivity.this)
@@ -9631,6 +9717,21 @@ public class MainActivity extends Activity {
         content.addView(distribuicao, matchWrap(14));
         distribuicao.addView(text("Controle de distribuição", 17, fg(), true));
         distribuicao.addView(text(AVISO_DISTRIBUICAO, 14, muted(), false));
+        LinearLayout oficial = cardBox(card());
+        content.addView(oficial, matchWrap(14));
+        ImageView oficialImg = new ImageView(this);
+        oficialImg.setImageResource(R.drawable.aviso_baixe_oficial);
+        oficialImg.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        LinearLayout.LayoutParams oilp = new LinearLayout.LayoutParams(dp(90), dp(90));
+        oilp.gravity = android.view.Gravity.CENTER_HORIZONTAL;
+        oficial.addView(oficialImg, oilp);
+        TextView oficialTitulo = text(AVISO_OFICIAL_TITULO, 17, fg(), true);
+        oficialTitulo.setGravity(android.view.Gravity.CENTER);
+        oficial.addView(oficialTitulo);
+        TextView oficialCorpo = text("", 14, muted(), false);
+        oficialCorpo.setText(avisoOficialTexto());
+        oficialCorpo.setLineSpacing(0, 1.3f);
+        oficial.addView(oficialCorpo);
     }
 
 

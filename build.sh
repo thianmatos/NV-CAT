@@ -1,3 +1,4 @@
+# Build NV-CAT gravador v1.94 OFICIAL (20/12/2026, ordem do Christian): timing coerente com audio nao e quebrado (camera ~10fps nao recomprime p/ 43s) + aviso Baixe so o oficial. Audio/Ao vivo/Drive/alarme intactos.
 # Build NV-CAT gravador v1.93 OFICIAL (18/12/2026, ordem do Christian): ofuscacao R8 (so renomeia) + verificacao de assinatura oficial (copia reassinada avisa e nao se apresenta como oficial). Resto intacto.
 # Build NV-CAT gravador v1.92 OFICIAL (18/12/2026, ordem do Christian): verificacao automatica periodica de atualizacao 1x/dia (alarme inexato, so com internet, falha silenciosa, notificacao sem forcar) com apresentacao de procedencia na mesma checagem; manual pelo logo continua. Gravacao/Ao vivo/tunel/Drive/alarme/audio intactos.
 # Build NV-CAT gravador v1.90 OFICIAL (18/12/2026, ordem do Christian "lancar como oficial"): Ao vivo abre respeitando a orientacao atual (vertical abre vertical com painel, sem girar sozinho; sensor livre, Girar continua manual) + painel horizontal encolhe o pad em tela baixa p/ nada cortar. Grade/PTZ/audio/Drive/tunel/alarme intactos.
@@ -75,10 +76,10 @@ BT="$HOME/workspace/android-build/sdk-manual/build-tools/android-14"
 AJAR="$HOME/workspace/android-build/sdk-manual/platforms/android-34/android.jar"
 APP="$HOME/workspace/android-build/nv-cat"
 OUT="$APP/build"
-APK="$HOME/workspace/your_files/NV-CAT v1.93.apk"
+APK="$HOME/workspace/your_files/NV-CAT v1.94.apk"
 # Falha alto se o manifesto oficial nao for o da v1.76.
-for esperado in 'package="com.christian.nvcat"' 'android:versionCode="193"' \
-    'android:versionName="1.93"' 'android:label="NV-CAT"' \
+for esperado in 'package="com.christian.nvcat"' 'android:versionCode="194"' \
+    'android:versionName="1.94"' 'android:label="NV-CAT"' \
     'android:minSdkVersion="23"' 'android:targetSdkVersion="34"' \
     'android.permission.FOREGROUND_SERVICE_SPECIAL_USE' \
     'android:foregroundServiceType="specialUse"' \
