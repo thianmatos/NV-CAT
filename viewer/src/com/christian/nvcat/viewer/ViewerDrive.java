@@ -25,6 +25,8 @@ import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Comparator;
 import java.util.List;
 
@@ -447,6 +449,33 @@ public class ViewerDrive {
         return files.getJSONObject(0).optString("id", "");
     }
 
+    // Cache de ID por pasta|nome (21/12/2026, sincronizacao
+    // lenta): cada lerJsonNome fazia busca + download; numa
+    // sincronizacao sao manifesto + dias + presenca, buscas
+    // repetidas na mesma pasta. ID de arquivo reescrito no
+    // Drive nao muda; se o download pelo ID cacheado falhar
+    // (apagado/recriado), invalida e busca de novo uma vez.
+    private static final Map<String, String> ID_CACHE =
+            new HashMap<String, String>();
+
+    private static String lerDaPasta(String token, String pastaId,
+                                     String nome) throws Exception {
+        String chave = pastaId + "|" + nome;
+        String id;
+        synchronized (ID_CACHE) { id = ID_CACHE.get(chave); }
+        if (id != null && !id.isEmpty()) {
+            String txt = downloadText(token, id);
+            if (txt != null) return txt;
+            synchronized (ID_CACHE) { ID_CACHE.remove(chave); }
+        }
+        id = acharArquivo(token, pastaId, nome);
+        if (id.isEmpty()) return null;
+        String txt = downloadText(token, id);
+        if (txt != null)
+            synchronized (ID_CACHE) { ID_CACHE.put(chave, id); }
+        return txt;
+    }
+
     private static String lerJsonNome(Context ctx, String nome)
             throws Exception {
         String token = accessToken(ctx);
@@ -454,11 +483,8 @@ public class ViewerDrive {
         // 1) Casa propria (pasta criada pelo gravador nesta conta).
         String pasta = pastaNvCat(token);
         if (!pasta.isEmpty()) {
-            String id = acharArquivo(token, pasta, nome);
-            if (!id.isEmpty()) {
-                String txt = downloadText(token, id);
-                if (txt != null) return txt;
-            }
+            String txt = lerDaPasta(token, pasta, nome);
+            if (txt != null) return txt;
         }
         // 2) Convite: IDs diretos do codigo.
         Convite cv = conviteSalvo(ctx);
@@ -482,27 +508,21 @@ public class ViewerDrive {
                 }
             }
             if (!cv.pastaId.isEmpty()) {
-                String id = acharArquivo(token, cv.pastaId, nome);
-                if (!id.isEmpty()) {
-                    String txt = downloadText(token, id);
-                    if (txt != null) {
-                        registrarConviteDetectado(ctx, cv.pastaId);
-                        return txt;
-                    }
+                String txt = lerDaPasta(token, cv.pastaId, nome);
+                if (txt != null) {
+                    registrarConviteDetectado(ctx, cv.pastaId);
+                    return txt;
                 }
             }
         }
         // 3) Convite sem codigo: procurar pasta compartilhada.
         for (String compartilhada : pastasCompartilhadas(token)) {
-            String id = acharArquivo(token, compartilhada, nome);
-            if (!id.isEmpty()) {
-                String txt = downloadText(token, id);
-                DiagLog.log("Viewer compartilhada " + nome + ": "
-                        + (txt == null ? "falhou" : "ok"));
-                if (txt != null) {
-                    registrarConviteDetectado(ctx, compartilhada);
-                    return txt;
-                }
+            String txt = lerDaPasta(token, compartilhada, nome);
+            DiagLog.log("Viewer compartilhada " + nome + ": "
+                    + (txt == null ? "falhou" : "ok"));
+            if (txt != null) {
+                registrarConviteDetectado(ctx, compartilhada);
+                return txt;
             }
         }
         return null;
@@ -602,8 +622,20 @@ public class ViewerDrive {
     }
 
     // Pastas NV-CAT compartilhadas com esta conta (convites).
+    // Cache curto por token (21/12/2026): a busca sharedWithMe
+    // se repetia a cada arquivo da sincronizacao (manifesto,
+    // cada dia, presenca). 10 min, igual a pasta propria;
+    // trocar de conta troca o token e nao reaproveita.
+    private static String compartilhadasCacheToken;
+    private static List<String> compartilhadasCache;
+    private static long compartilhadasCacheEm;
     private static List<String> pastasCompartilhadas(String token)
             throws Exception {
+        long agora = System.currentTimeMillis();
+        if (token != null && token.equals(compartilhadasCacheToken)
+                && compartilhadasCache != null
+                && agora - compartilhadasCacheEm < 600_000)
+            return compartilhadasCache;
         List<String> out = new ArrayList<String>();
         String q = "sharedWithMe=true and name='NV-CAT' and mimeType="
                 + "'application/vnd.google-apps.folder' and trashed=false";
@@ -615,6 +647,11 @@ public class ViewerDrive {
                 + (files == null ? "sem resposta" : files.length()));
         if (files != null) for (int i = 0; i < files.length(); i++)
             out.add(files.getJSONObject(i).optString("id", ""));
+        if (files != null) {
+            compartilhadasCacheToken = token;
+            compartilhadasCache = out;
+            compartilhadasCacheEm = agora;
+        }
         return out;
     }
 

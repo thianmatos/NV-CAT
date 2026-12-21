@@ -48,6 +48,29 @@ import java.util.regex.Pattern;
 public class ViewerSaf {
 
     private static final String PREF_TREE = "saf_tree_uri";
+    // Caminho de sincronizacao aprendido (21/12/2026, campo:
+    // sync de ~19s -- provedor SAF falhava Cello error 11 em
+    // manifesto/dias/index, segundos por arquivo, e so depois
+    // a API compartilhada entregava tudo). Se a API ja provou
+    // que entrega o indice completo nesta pasta, ela vai
+    // primeiro e as leituras JSON do SAF sao puladas (a
+    // varredura dos .mp4 continua, p/ uriLocal). Se a API
+    // falhar, volta pro SAF na mesma sincronizacao e reaprende.
+    // Vale 24h por pasta; depois retesta uma vez.
+    private static final String PREF_CAMINHO = "sync_caminho";
+    private static final String PREF_CAMINHO_EM = "sync_caminho_em";
+    private static final String PREF_CAMINHO_TREE =
+            "sync_caminho_tree";
+
+    private static void gravarCaminho(Context ctx, Uri tree,
+                                      String caminho) {
+        prefs(ctx).edit()
+                .putString(PREF_CAMINHO, caminho)
+                .putLong(PREF_CAMINHO_EM,
+                        System.currentTimeMillis())
+                .putString(PREF_CAMINHO_TREE, tree.toString())
+                .apply();
+    }
     private static final Pattern CANAL_PAT =
             Pattern.compile("canal0*(\\d+)");
     private static final int MAX_ENTRADAS = 30000;
@@ -252,6 +275,7 @@ public class ViewerSaf {
     // Le a casa da familia pela pasta escolhida. Null se nao ha
     // pasta guardada; indice vazio se a pasta nao tem gravacoes.
     public static Resultado lerCasa(Context ctx) throws Exception {
+        long tInicio = System.currentTimeMillis();
         Uri tree = pastaSalva(ctx);
         if (tree == null) return null;
         // Cutuca o provedor antes de varrer: alguns
@@ -274,6 +298,49 @@ public class ViewerSaf {
                     null, flags);
         } catch (Exception ignored) {}
         List<Entrada> arquivos = varrer(ctx, tree);
+        long tVarredura = System.currentTimeMillis();
+        // API primeiro quando ela ja provou nesta pasta, ou
+        // quando o convite ja foi detectado pela API (prova
+        // de campo de que a pasta compartilhada le pela API).
+        // Convidado so-SAF (sem login/sem acesso API) mantem
+        // o caminho SAF primeiro, sem espera nova.
+        String caminho = prefs(ctx).getString(PREF_CAMINHO, "");
+        long caminhoEm = prefs(ctx).getLong(PREF_CAMINHO_EM, 0);
+        boolean caminhoFresco = tree.toString().equals(
+                prefs(ctx).getString(PREF_CAMINHO_TREE, ""))
+                && tVarredura - caminhoEm < 86_400_000L;
+        boolean apiPrimeiro = ViewerDrive.loggedIn(ctx)
+                && ((caminhoFresco && "api".equals(caminho))
+                        || (!caminhoFresco
+                                && ViewerDrive.conviteDetectado(ctx)));
+        ViewerDrive.Indice viaApi = null;
+        boolean pularSafJson = false;
+        long apiMs = -1;
+        if (apiPrimeiro) {
+            long tApi = System.currentTimeMillis();
+            try {
+                viaApi = ViewerDrive.lerIndice(ctx);
+            } catch (Exception ex) {
+                DiagLog.log("Viewer SAF index via API "
+                        + "(primeiro): " + ex);
+            }
+            apiMs = System.currentTimeMillis() - tApi;
+            if (viaApi != null && !viaApi.segmentos.isEmpty()) {
+                pularSafJson = true;
+                gravarCaminho(ctx, tree, "api");
+                DiagLog.log("Viewer sync: API primeiro entregou "
+                        + viaApi.segmentos.size() + " segmento(s) em "
+                        + apiMs + "ms; pulando JSON do SAF.");
+            } else {
+                viaApi = null;
+                gravarCaminho(ctx, tree, "saf");
+                DiagLog.log("Viewer sync: API primeiro nao "
+                        + "entregou (" + apiMs + "ms); voltando "
+                        + "pro SAF nesta sincronizacao.");
+            }
+        }
+        boolean safJsonFalhou = false;
+        long tInicioSafJson = System.currentTimeMillis();
         Resultado r = new Resultado();
         r.indice = new ViewerDrive.Indice();
 
@@ -299,7 +366,7 @@ public class ViewerSaf {
         // Index.json e API continuam complementando depois.
         java.util.Set<String> diasManifesto = null;
         ViewerDrive.Indice doManifesto = null;
-        if (manifestoE != null) {
+        if (!pularSafJson && manifestoE != null) {
             try {
                 String txt = lerTexto(ctx,
                         docUri(tree, manifestoE.docId));
@@ -343,6 +410,7 @@ public class ViewerSaf {
                     }
                 }
             } catch (Exception ex) {
+                safJsonFalhou = true;
                 DiagLog.log("Viewer indexDias: SAF manifesto "
                         + "ilegivel: " + ex);
                 diasManifesto = null;
@@ -351,7 +419,7 @@ public class ViewerSaf {
         // Parseia os dias (cache estatico por nome+tamanho).
         ViewerDrive.Indice dosDias = new ViewerDrive.Indice();
         int diasHit = 0, diasMiss = 0, diasFalha = 0;
-        synchronized (CACHE_DIAS) {
+        if (!pularSafJson) synchronized (CACHE_DIAS) {
             for (Map.Entry<String, Entrada> en
                     : diasE.entrySet()) {
                 if (diasManifesto != null
@@ -405,7 +473,8 @@ public class ViewerSaf {
                 }
             }
         }
-        if (!diasE.isEmpty() || manifestoE != null)
+        if (diasFalha > 0) safJsonFalhou = true;
+        if (!pularSafJson && (!diasE.isEmpty() || manifestoE != null))
             DiagLog.log("Viewer indexDias: SAF dias na pasta="
                     + diasE.size() + " manifesto="
                     + (diasManifesto == null ? "ausente"
@@ -414,7 +483,7 @@ public class ViewerSaf {
                     + " cache hit=" + diasHit + " miss=" + diasMiss
                     + " falha=" + diasFalha + ".");
         ViewerDrive.Indice doIndex = null;
-        if (indexE != null) {
+        if (!pularSafJson && indexE != null) {
             try {
                 String txt = lerTexto(ctx, docUri(tree, indexE.docId));
                 if (txt != null) {
@@ -422,9 +491,11 @@ public class ViewerSaf {
                     r.achouIndex = true;
                 }
             } catch (Exception ex) {
+                safJsonFalhou = true;
                 DiagLog.log("Viewer SAF index.json: " + ex);
             }
         }
+        long tSafJson = System.currentTimeMillis();
         if (presenceE != null) {
             try {
                 String txt = lerTexto(ctx,
@@ -446,6 +517,11 @@ public class ViewerSaf {
         if (r.indice.fuso.isEmpty() && doManifesto != null)
             r.indice.fuso = doManifesto.fuso;
         if (r.indice.fuso.isEmpty()) r.indice.fuso = dosDias.fuso;
+        if (viaApi != null) {
+            if (r.indice.canais.isEmpty())
+                r.indice.canais.addAll(viaApi.canais);
+            if (r.indice.fuso.isEmpty()) r.indice.fuso = viaApi.fuso;
+        }
         // Duracoes reais do index, casadas por canal+inicio.
         Map<String, ViewerDrive.Segmento> porChave =
                 new HashMap<String, ViewerDrive.Segmento>();
@@ -456,6 +532,12 @@ public class ViewerSaf {
             if (!porChave.containsKey(
                     s.canal + "@" + (s.inicioMs / 1000)))
                 porChave.put(s.canal + "@" + (s.inicioMs / 1000), s);
+        if (viaApi != null)
+            for (ViewerDrive.Segmento s : viaApi.segmentos)
+                if (!porChave.containsKey(
+                        s.canal + "@" + (s.inicioMs / 1000)))
+                    porChave.put(s.canal + "@"
+                            + (s.inicioMs / 1000), s);
 
         SimpleDateFormat fmt = new SimpleDateFormat(
                 "yyyy-MM-dd_HH-mm-ss", Locale.US);
@@ -491,6 +573,8 @@ public class ViewerSaf {
                 s.duracaoMs = ref.duracaoMs;
                 s.codec = ref.codec;
                 if (s.bytes <= 0) s.bytes = ref.bytes;
+                if (s.fileId == null || s.fileId.isEmpty())
+                    s.fileId = ref.fileId;
             }
             r.indice.segmentos.add(s);
         }
@@ -547,7 +631,11 @@ public class ViewerSaf {
         // API pode trazer o index fresco e a timeline anda;
         // tocar no segmento revarre a arvore antes do fileId.
         try {
-            ViewerDrive.Indice viaApi = ViewerDrive.lerIndice(ctx);
+            if (viaApi == null) {
+                long tApi = System.currentTimeMillis();
+                viaApi = ViewerDrive.lerIndice(ctx);
+                apiMs = System.currentTimeMillis() - tApi;
+            }
             if (viaApi != null) {
                 int novos = 0; long apiRecente = 0;
                 for (ViewerDrive.Segmento sg : viaApi.segmentos) {
@@ -582,6 +670,22 @@ public class ViewerSaf {
                         return Long.compare(a.inicioMs, b.inicioMs);
                     }
                 });
+        // Aprende o caminho p/ proxima sincronizacao: SAF
+        // JSON falhou e API entregou = API primeiro; SAF
+        // inteiro ok = SAF primeiro (retesta em 24h).
+        if (!pularSafJson && ViewerDrive.loggedIn(ctx)) {
+            if (safJsonFalhou && viaApi != null
+                    && !viaApi.segmentos.isEmpty())
+                gravarCaminho(ctx, tree, "api");
+            else if (!safJsonFalhou)
+                gravarCaminho(ctx, tree, "saf");
+        }
+        DiagLog.log("Viewer sync tempos: varredura="
+                + (tVarredura - tInicio) + "ms safJson="
+                + (pularSafJson ? "pulado"
+                        : (tSafJson - tInicioSafJson) + "ms")
+                + " api=" + apiMs + "ms total="
+                + (System.currentTimeMillis() - tInicio) + "ms.");
         DiagLog.log("Viewer SAF casa: index=" + r.achouIndex
                 + " indexSegmentos=" + r.indexSegmentos
                 + " entradas=" + r.entradas + " arquivos="
