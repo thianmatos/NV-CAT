@@ -2257,7 +2257,10 @@ public final class DriveStorage {
                     lastPresenceAt = now;
                     lastPresenceSignature = signature;
                     presenceForce = false;
-                    DiagLog.log("Presenca: presence.json atualizado ("
+                    DiagLog.log("Presenca: presence.json atualizado bateria="
+                            + BatteryState.read(ctx).pct + "%/"
+                            + (BatteryState.read(ctx).plugged
+                                    ? "tomada" : "fora") + " ("
                             + (serverOn ? "online " + url
                                     : presenceNeedsPassword
                                             ? "offline, falta senha"

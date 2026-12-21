@@ -7363,6 +7363,39 @@ public class ViewerActivity extends Activity {
                 try {
                     final ViewerSaf.Resultado r =
                             ViewerSaf.lerCasa(ViewerActivity.this);
+                    // Campo 21/12/2026: provedor SAF (Drive)
+                    // serviu presence.json velho em cache, sem
+                    // os campos novos de bateria, mesmo com o
+                    // gravador v1.95 republicando. Le tambem
+                    // direto pela API e fica com a presenca
+                    // mais nova (ou a que tem bateria).
+                    if (r != null && ViewerDrive.loggedIn(
+                            ViewerActivity.this)) {
+                        try {
+                            ViewerDrive.Presenca api =
+                                    ViewerDrive.lerPresenca(
+                                            ViewerActivity.this);
+                            if (api != null && (r.presenca == null
+                                    || api.updatedAtMs
+                                            > r.presenca.updatedAtMs
+                                    || (api.bateriaPct >= 0
+                                            && r.presenca.bateriaPct
+                                                    < 0))) {
+                                DiagLog.log("Viewer presenca: "
+                                        + "API mais nova que SAF"
+                                        + " bateriaPct="
+                                        + api.bateriaPct
+                                        + " idadeMs="
+                                        + (System.currentTimeMillis()
+                                                - api.updatedAtMs)
+                                        + ".");
+                                r.presenca = api;
+                            }
+                        } catch (Exception e) {
+                            DiagLog.log("Viewer presenca API: "
+                                    + e.getClass().getSimpleName());
+                        }
+                    }
                     ui.post(new Runnable() {
                         @Override public void run() {
                             cargasEmVoo--;
