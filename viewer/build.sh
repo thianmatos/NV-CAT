@@ -1,3 +1,4 @@
+# Build NV-CAT Viewer v1.12 OFICIAL (21/12/2026, ordem do Christian): bateria do gravador em pilula visivel acima do card Ultimas Gravacoes (icone de linha, sem emoji), fora dos chips com rolagem do Resumo. Gravador v1.95 sem mudanca. Resto intacto.
 # Build NV-CAT Viewer v1.11 OFICIAL (21/12/2026, ordem do Christian): bateria do gravador % + na tomada/fora na Home, via presence (fora de casa) e /live/status, com idade quando velha. Resto intacto.
 # Build NV-CAT Viewer v1.10 OFICIAL (20/12/2026, ordem do Christian): reparo em memoria espalha video pela duracao real do audio (completa v1.20; canal 10fps nao vira 43s) + aviso Baixe so o oficial.
 # Build NV-CAT Viewer v1.09 OFICIAL (19/12/2026, ordem do Christian apos teste aprovado): galeria -- Tocar de novo, arrastar a barra e -10s apos o fim do trecho funcionam; sem icone antigo nem segundo titulo Galeria NV-CAT no detalhe. Gravador v1.93 sem mudanca.
@@ -96,7 +97,7 @@ BT="$HOME/workspace/android-build/sdk-manual/build-tools/android-14"
 AJAR="$HOME/workspace/android-build/sdk-manual/platforms/android-34/android.jar"
 APP="$HOME/workspace/android-build/nv-cat-viewer"
 OUT="$APP/build"
-APK="$HOME/workspace/your_files/NV-CAT Viewer v1.11.apk"
+APK="$HOME/workspace/your_files/NV-CAT Viewer v1.12.apk"
 grep -E 'package=|versionCode|versionName|label=' "$APP/AndroidManifest.xml"
 VER=$(grep -o 'versionName="[^"]*"' "$APP/AndroidManifest.xml" | cut -d'"' -f2)
 VER="${VER%-teste}"

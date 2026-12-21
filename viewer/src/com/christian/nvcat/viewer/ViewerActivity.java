@@ -475,6 +475,8 @@ public class ViewerActivity extends Activity {
     private TextView homeSiteLocalText;
     private Button homeSiteLocalBtn;
     private LinearLayout homeResumoBox;
+    private ImageView homeBateriaIcon;
+    private TextView homeBateriaText;
     private LinearLayout homeInviteBox;
     private ImageView homeInviteIcon;
     private TextView homeInviteTitle, homeInviteSub;
@@ -4627,6 +4629,24 @@ public class ViewerActivity extends Activity {
         login.setMinHeight(dp(56));
         main.addView(login, matchWrap(0));
 
+        // Bateria do gravador (Christian 21/12/2026): pilula
+        // visivel ACIMA do card Ultimas Gravacoes, sem
+        // rolagem horizontal e sem emoji -- icone de linha
+        // no estilo dos demais icones do app.
+        LinearLayout bateriaRow = row();
+        bateriaRow.setBackground(round(CARD, 999));
+        bateriaRow.setPadding(dp(14), dp(8), dp(14), dp(8));
+        homeBateriaIcon = homeIcon(R.drawable.ic_battery, 24);
+        bateriaRow.addView(homeBateriaIcon);
+        homeBateriaText = text(textoBateriaGravador(), 14,
+                INK, true);
+        homeBateriaText.setPadding(dp(10), 0, 0, 0);
+        bateriaRow.addView(homeBateriaText,
+                new LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        bateriaRow.setContentDescription(textoBateriaGravador());
+        page.addView(bateriaRow, matchWrap(14));
+
         // Ultimas gravacoes. Durante a sincronizacao o card
         // mostra SO o indicador centralizado (pedido do
         // Christian, 15/12): sem miniatura, titulo ou botao.
@@ -5099,6 +5119,25 @@ public class ViewerActivity extends Activity {
             }
             homeStatusSub.setText(fonteAtual());
         }
+        if (homeBateriaText != null) {
+            String batTxt = textoBateriaGravador();
+            homeBateriaText.setText(batTxt);
+            homeBateriaIcon.setImageResource(
+                    bateriaGravadorPct >= 0
+                            && bateriaGravadorTomada
+                            ? R.drawable.ic_battery_charging
+                            : R.drawable.ic_battery);
+            homeBateriaIcon.setColorFilter(
+                    bateriaGravadorPct < 0 ? MUTED
+                    : bateriaGravadorPct <= 15
+                            ? Color.rgb(198, 40, 40)
+                    : bateriaGravadorPct <= 30
+                            ? Color.rgb(245, 166, 35)
+                            : GREEN_OK);
+            if (homeBateriaText.getParent() instanceof View)
+                ((View) homeBateriaText.getParent())
+                        .setContentDescription(batTxt);
+        }
         homeArmazenamentoLabel.setText(fonteAtual());
         homeSiteLocalText.setText(presenca.isEmpty()
                 ? "Site local: sem informação do gravador."
@@ -5115,7 +5154,6 @@ public class ViewerActivity extends Activity {
                 ? "Google conectado" : "Google desconectado");
         chipList.add(siteAtivo ? "Site local ativo"
                 : "Site local desligado");
-        chipList.add(textoBateriaGravador());
         String[] chips = chipList.toArray(new String[0]);
         for (String c : chips) {
             TextView chip = text(c, 13, INK, false);
