@@ -414,6 +414,11 @@ public class ViewerActivity extends Activity {
         return lp;
     }
     private TextView status, clockLabel, presenceLabel;
+    // Bateria do gravador (21/12/2026): % + tomada, com
+    // instante da leitura p/ estado honesto quando velha.
+    private volatile int bateriaGravadorPct = -1;
+    private volatile boolean bateriaGravadorTomada;
+    private volatile long bateriaGravadorEmMs;
     // Home em cards (referencia do Christian, 15/12): campos
     // vivos atualizados por atualizarHome() a cada carga.
     private View homeStatusDot;
@@ -3553,6 +3558,15 @@ public class ViewerActivity extends Activity {
                     st.optBoolean("relayQuadros", false);
             boolean relayFluida =
                     st.optBoolean("relayFluida", false);
+            int batPct = st.optInt("bateriaPct", -1);
+            if (batPct >= 0) {
+                bateriaGravadorPct = batPct;
+                bateriaGravadorTomada =
+                        st.optBoolean("bateriaTomada", false);
+                bateriaGravadorEmMs = st.optLong(
+                        "bateriaAtualizadaEpochMs",
+                        System.currentTimeMillis());
+            }
             for (int i = 0; i < canais.length(); i++) {
                 org.json.JSONObject c = canais.getJSONObject(i);
                 int canal = c.optInt("canal", i + 1);
@@ -5092,14 +5106,17 @@ public class ViewerActivity extends Activity {
         homeSiteLocalBtn.setVisibility(siteAtivo
                 ? View.GONE : View.VISIBLE);
         homeResumoBox.removeAllViews();
-        String[] chips = {
-                nf.format(segmentos.size()) + " segmentos",
-                canais.size() + (canais.size() == 1
-                        ? " canal" : " canais"),
-                ViewerDrive.loggedIn(this)
-                        ? "Google conectado" : "Google desconectado",
-                siteAtivo ? "Site local ativo"
-                        : "Site local desligado"};
+        java.util.List<String> chipList =
+                new java.util.ArrayList<String>();
+        chipList.add(nf.format(segmentos.size()) + " segmentos");
+        chipList.add(canais.size() + (canais.size() == 1
+                ? " canal" : " canais"));
+        chipList.add(ViewerDrive.loggedIn(this)
+                ? "Google conectado" : "Google desconectado");
+        chipList.add(siteAtivo ? "Site local ativo"
+                : "Site local desligado");
+        chipList.add(textoBateriaGravador());
+        String[] chips = chipList.toArray(new String[0]);
         for (String c : chips) {
             TextView chip = text(c, 13, INK, false);
             chip.setSingleLine(true);
@@ -7573,7 +7590,30 @@ public class ViewerActivity extends Activity {
         }, "viewer-nuvem").start();
     }
 
+    private String textoBateriaGravador() {
+        if (bateriaGravadorPct < 0)
+            return "Bateria do gravador: sem informação";
+        String base = "Gravador " + bateriaGravadorPct + "% · "
+                + (bateriaGravadorTomada
+                        ? "na tomada" : "fora da tomada");
+        long idade = System.currentTimeMillis()
+                - bateriaGravadorEmMs;
+        if (bateriaGravadorEmMs > 0 && idade > 20L * 60L * 1000L) {
+            long min = idade / 60000L;
+            base += min < 120
+                    ? " (há " + min + " min)"
+                    : " (há " + (min / 60) + " h)";
+        }
+        return base;
+    }
+
     private void mostrarPresenca(ViewerDrive.Presenca p) {
+        if (p != null && p.bateriaPct >= 0) {
+            bateriaGravadorPct = p.bateriaPct;
+            bateriaGravadorTomada = p.bateriaTomada;
+            bateriaGravadorEmMs = p.bateriaAtualizadaMs > 0
+                    ? p.bateriaAtualizadaMs : p.updatedAtMs;
+        }
         if (p == null) {
             presenceLabel.setText("");
             atualizarHome();

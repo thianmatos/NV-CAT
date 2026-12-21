@@ -2221,7 +2221,9 @@ public final class DriveStorage {
                     + "|" + LocalSiteServer.ip(ctx)
                     + "|vpn=" + LiveVpn.vpnOnline() + "/"
                     + LiveVpn.vpnIp()
-                    + "|liveEnabled=" + LiveServer.enabled(ctx);
+                    + "|liveEnabled=" + LiveServer.enabled(ctx)
+                    + "|bat=" + BatteryState.read(ctx).pct + "/"
+                    + BatteryState.read(ctx).plugged;
             boolean wantPresence =
                     (!LiveServer.enabled(ctx)
                             && (!signature.equals(
@@ -2482,6 +2484,13 @@ public final class DriveStorage {
         o.put("liveViewers", LiveServer.viewersFresh());
         o.put("livePort", LiveServer.PORT);
         o.put("liveIp", LocalSiteServer.ip(ctx));
+        // Bateria do gravador de fora (21/12/2026): presence
+        // republica quando % ou tomada muda (assinatura).
+        BatteryState.Info bat = BatteryState.read(ctx);
+        o.put("bateriaPct", bat.pct);
+        o.put("bateriaTomada", bat.plugged);
+        o.put("bateriaCarregando", bat.charging);
+        o.put("bateriaAtualizadaEpochMs", bat.atMs);
         // Fase 2: endereco na rede privada p/ o Viewer achar
         // o gravador de fora de casa. So existe com o motor
         // ligado e conectado; ao desligar, some do presence.

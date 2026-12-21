@@ -92,6 +92,11 @@ public class ViewerDrive {
         // privada e se ele serve gravacoes locais.
         public String vpnHost = "", appVersion = "";
         public boolean gravacoesRemotas;
+        // Bateria do gravador (21/12/2026): % + tomada,
+        // via presence (fora de casa) e /live/status.
+        public int bateriaPct = -1;
+        public boolean bateriaTomada, bateriaCarregando;
+        public long bateriaAtualizadaMs;
         public final List<Canal> canais = new ArrayList<Canal>();
     }
 
@@ -946,6 +951,12 @@ public class ViewerDrive {
         p.appVersion = o.optString("appVersion", "");
         p.gravacoesRemotas = o.optBoolean(
                 "gravacoesRemotas", false);
+        p.bateriaPct = o.optInt("bateriaPct", -1);
+        p.bateriaTomada = o.optBoolean("bateriaTomada", false);
+        p.bateriaCarregando = o.optBoolean(
+                "bateriaCarregando", false);
+        p.bateriaAtualizadaMs = o.optLong(
+                "bateriaAtualizadaEpochMs", p.updatedAtMs);
         JSONArray canais = o.optJSONArray("channels");
         if (canais == null) canais = o.optJSONArray("canais");
         if (canais != null) for (int i = 0; i < canais.length(); i++) {

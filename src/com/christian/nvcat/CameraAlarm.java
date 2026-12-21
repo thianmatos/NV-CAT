@@ -56,6 +56,10 @@ public final class CameraAlarm {
     private static final boolean[] relapse = new boolean[CamRecorder.MAX_CHANNELS];
     private static final long PROBATION_MS = 600_000L;
     private static boolean alarmActive;
+    // Wi-Fi desconectado (21/12/2026): unico aviso de rede
+    // com alarme; os demais sao so voz (NetworkAlerts).
+    private static boolean wifiAlarming;
+    private static boolean wifiSilenced;
     private static long nextCycleAt;
     private static int cycleCount;
     private static Ringtone ringtone;
@@ -101,6 +105,7 @@ public final class CameraAlarm {
         initTts();
         registerOffReceiver();
         handler.post(tick);
+        NetworkAlerts.start(app);
         DiagLog.log("Alarme de camera: monitorando (limite "
                 + (thresholdMs(app) / 1000) + "s, repeticao "
                 + (repeatMs(app) / 1000) + "s, ligado=" + enabled(app) + ").");
@@ -108,6 +113,7 @@ public final class CameraAlarm {
 
     public static synchronized void stop() {
         running = false;
+        NetworkAlerts.stop();
         if (handler != null) handler.removeCallbacks(tick);
         stopEngine();
         if (offReceiver != null && app != null) {
@@ -403,9 +409,52 @@ public final class CameraAlarm {
     }
 
     private static boolean anyAlarming() {
+        if (wifiAlarming && !wifiSilenced) return true;
         for (int i = 0; i < alarming.length; i++)
             if (alarming[i] && !silenced[i]) return true;
         return false;
+    }
+
+    // Voz dos avisos de rede (sem alarme, exceto Wi-Fi).
+    public static synchronized void speakNetwork(String msg) {
+        if (app == null) return;
+        if (handler == null) handler = new Handler(Looper.getMainLooper());
+        initTts();
+        speak(msg);
+        handler.postDelayed(new Runnable() {
+            @Override public void run() {
+                if (!alarmActive) { restoreVolume(); restoreDnd(); }
+            }
+        }, 6000);
+    }
+
+    public static synchronized void networkAlarm(boolean on) {
+        if (on) {
+            wifiAlarming = true;
+            wifiSilenced = false;
+            if (!alarmActive) {
+                alarmActive = true;
+                nextCycleAt = System.currentTimeMillis();
+            }
+            updateNotification();
+            if (handler != null && running) {
+                // ciclo imediato sem esperar o tick de 10s
+                handler.post(new Runnable() {
+                    @Override public void run() {
+                        if (alarmActive && anyAlarming()) {
+                            nextCycleAt = System.currentTimeMillis()
+                                    + repeatMs(app);
+                            alarmCycle();
+                        }
+                    }
+                });
+            }
+        } else {
+            wifiAlarming = false;
+            wifiSilenced = false;
+            if (!anyAlarming()) stopEngine();
+            else updateNotification();
+        }
     }
 
     public static synchronized int cycleCount() { return cycleCount; }
@@ -459,6 +508,7 @@ public final class CameraAlarm {
         boolean was = isAlarmActive();
         for (int i = 0; i < alarming.length; i++)
             if (alarming[i]) silenced[i] = true;
+        if (wifiAlarming) wifiSilenced = true;
         stopEngine();
         cancelNotification();
         if (was) DiagLog.log("Alarme de camera: desligado manualmente.");
@@ -491,6 +541,8 @@ public final class CameraAlarm {
         handler.postDelayed(new Runnable() {
             @Override public void run() {
                 if (!alarmActive || !anyAlarming()) return;
+                if (wifiAlarming && !wifiSilenced)
+                    speak("Wi-Fi desconectado. Câmeras fora do ar.");
                 for (int ch = 0; ch < alarming.length; ch++) {
                     if (alarming[ch] && !silenced[ch])
                         speak(relapse[ch]
@@ -636,6 +688,7 @@ public final class CameraAlarm {
             nm.createNotificationChannel(c);
         }
         StringBuilder sb = new StringBuilder();
+        if (wifiAlarming && !wifiSilenced) sb.append("Wi-Fi");
         for (int ch = 0; ch < alarming.length; ch++) {
             if (alarming[ch] && !silenced[ch]) {
                 if (sb.length() > 0) sb.append(", ");

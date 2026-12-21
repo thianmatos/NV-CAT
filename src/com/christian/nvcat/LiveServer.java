@@ -506,6 +506,15 @@ public final class LiveServer {
         // Gravacoes locais de fora (18/12/2026): Viewer
         // antigo ignora; novo pede /gravacoes/indice.
         o.put("gravacoesRemotas", true);
+        // Bateria do gravador (21/12/2026): Viewer acompanha
+        // % + na tomada/fora, local e pelo tunel.
+        if (appCtx != null) {
+            BatteryState.Info bat = BatteryState.read(appCtx);
+            o.put("bateriaPct", bat.pct);
+            o.put("bateriaTomada", bat.plugged);
+            o.put("bateriaCarregando", bat.charging);
+            o.put("bateriaAtualizadaEpochMs", bat.atMs);
+        }
         o.put("gravacoesVersao", 1);
         JSONArray canais = new JSONArray();
         Context ctx = appCtx;
