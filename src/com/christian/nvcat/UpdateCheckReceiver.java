@@ -199,12 +199,19 @@ public class UpdateCheckReceiver extends BroadcastReceiver {
             NotificationManager nm = (NotificationManager)
                     ctx.getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm == null) return;
-            String canalId = "nvcat_atualizacao";
+            // Canal v2 IMPORTANCE_HIGH (22/12/2026, pedido do
+            // Christian): aviso de versao nova flutua na tela
+            // (heads-up), nao so na cortina. Importancia de
+            // canal existente e imutavel, por isso id novo; o
+            // antigo e apagado. Sem fullScreenIntent.
+            String canalId = "nvcat_atualizacao_v2";
             if (Build.VERSION.SDK_INT >= 26
                     && nm.getNotificationChannel(canalId) == null) {
                 nm.createNotificationChannel(new NotificationChannel(
                         canalId, "Atualização NV-CAT",
-                        NotificationManager.IMPORTANCE_DEFAULT));
+                        NotificationManager.IMPORTANCE_HIGH));
+                try { nm.deleteNotificationChannel("nvcat_atualizacao"); }
+                catch (Exception ignored) {}
             }
             Intent abrir = new Intent(ctx, MainActivity.class);
             abrir.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK
@@ -221,7 +228,12 @@ public class UpdateCheckReceiver extends BroadcastReceiver {
                     .setContentTitle(ROTULO + " v" + ver + " disponível")
                     .setContentText("Toque para abrir e atualizar quando quiser.")
                     .setContentIntent(pi)
-                    .setAutoCancel(true);
+                    .setAutoCancel(true)
+                    // Android < 8: prioridade alta faz flutuar;
+                    // nos novos manda o canal. Texto visivel na
+                    // tela bloqueada.
+                    .setPriority(android.app.Notification.PRIORITY_HIGH)
+                    .setVisibility(android.app.Notification.VISIBILITY_PUBLIC);
             nm.notify(18773, b.build());
             prefs.edit().putString("update_notified_version", ver).apply();
         } catch (Exception ignored) {}

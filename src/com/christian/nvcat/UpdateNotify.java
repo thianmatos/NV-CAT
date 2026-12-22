@@ -41,7 +41,14 @@ final class UpdateNotify {
     // Mesmo canal da notificacao de versao nova do
     // UpdateCheckReceiver; id proprio, sucesso e falha se
     // substituem (nunca os dois juntos).
-    private static final String CHANNEL_ID = "nvcat_atualizacao";
+    // v2 (22/12/2026, pedido do Christian): IMPORTANCE_HIGH
+    // para o aviso flutuar na tela (heads-up), nao so ficar
+    // na cortina. Importancia de canal ja criado e imutavel
+    // no Android, por isso id novo versionado; o canal antigo
+    // (IMPORTANCE_DEFAULT) e apagado ao postar. Sem
+    // fullScreenIntent: heads-up basta, nao e alarme.
+    private static final String CHANNEL_ID = "nvcat_atualizacao_v2";
+    private static final String CHANNEL_ID_ANTIGO = "nvcat_atualizacao";
     private static final int NOTIF_ID = 18774;
     private static final long FAILURE_DEDUP_MS = 15000;
 
@@ -256,9 +263,13 @@ final class UpdateNotify {
                 && nm.getNotificationChannel(CHANNEL_ID) == null) {
             NotificationChannel channel = new NotificationChannel(
                     CHANNEL_ID, "Atualização NV-CAT",
-                    NotificationManager.IMPORTANCE_DEFAULT);
+                    NotificationManager.IMPORTANCE_HIGH);
             channel.setDescription("Avisos de atualização do " + ROTULO);
             nm.createNotificationChannel(channel);
+            // Canal antigo (importancia padrao, so cortina):
+            // apaga para nao duplicar nos Ajustes.
+            try { nm.deleteNotificationChannel(CHANNEL_ID_ANTIGO); }
+            catch (Exception ignored) {}
         }
         Intent open = new Intent(ctx, MainActivity.class);
         open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
@@ -276,7 +287,12 @@ final class UpdateNotify {
                 .setStyle(new Notification.BigTextStyle().bigText(text))
                 .setContentIntent(pending)
                 .setAutoCancel(true)
-                .setCategory(Notification.CATEGORY_STATUS)
+                // Android < 8 nao tem canal: prioridade alta e
+                // o que faz flutuar. Nos novos quem manda e a
+                // importancia do canal. Visibilidade publica:
+                // o texto do aviso aparece na tela bloqueada.
+                .setPriority(Notification.PRIORITY_HIGH)
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
                 .build();
         nm.notify(NOTIF_ID, n);
     }
