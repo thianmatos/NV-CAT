@@ -13,6 +13,7 @@
 -keep class com.christian.nvcat.LiveVpnService { public <init>(); }
 -keep class com.christian.nvcat.BootReceiver { public <init>(); }
 -keep class com.christian.nvcat.UpdateCheckReceiver { public <init>(); }
+-keep class com.christian.nvcat.UpdateInstallReceiver { public <init>(); }
 -keep class com.christian.nvcat.UpdateFileProvider { public <init>(); }
 
 # JNI do motor VPN: nome da classe e dos metodos nativos sao

@@ -11,6 +11,7 @@
 -keep class com.christian.nvcat.viewer.ViewerActivity { public <init>(); }
 -keep class com.christian.nvcat.viewer.VpnMotorService { public <init>(); }
 -keep class com.christian.nvcat.viewer.UpdateCheckReceiver { public <init>(); }
+-keep class com.christian.nvcat.viewer.UpdateInstallReceiver { public <init>(); }
 -keep class com.christian.nvcat.viewer.UpdateFileProvider { public <init>(); }
 
 # JNI do motor VPN: nome da classe e dos metodos nativos sao

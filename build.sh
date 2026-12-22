@@ -1,3 +1,4 @@
+# Build NV-CAT gravador v2.00 OFICIAL (22/12/2026): UpdateInstallReceiver publico em arquivo proprio + keep no ProGuard (antes nao-publico e renomeado pelo R8: Android nao instanciava, instalador nunca aparecia e o app crashava em loop). Resto intacto.
 # Build NV-CAT gravador v1.95 OFICIAL (21/12/2026, ordem do Christian): avisos de rede por voz (sem internet/instavel/restabelecida/estavel so voz; Wi-Fi desconectado voz+alarme apos 3 min) + bateria %/tomada no presence e /live/status. Gravacao/Drive/Ao vivo/alarme de camera intactos.
 # Build NV-CAT gravador v1.94 OFICIAL (20/12/2026, ordem do Christian): timing coerente com audio nao e quebrado (camera ~10fps nao recomprime p/ 43s) + aviso Baixe so o oficial. Audio/Ao vivo/Drive/alarme intactos.
 # Build NV-CAT gravador v1.93 OFICIAL (18/12/2026, ordem do Christian): ofuscacao R8 (so renomeia) + verificacao de assinatura oficial (copia reassinada avisa e nao se apresenta como oficial). Resto intacto.
@@ -77,10 +78,10 @@ BT="$HOME/workspace/android-build/sdk-manual/build-tools/android-14"
 AJAR="$HOME/workspace/android-build/sdk-manual/platforms/android-34/android.jar"
 APP="$HOME/workspace/android-build/nv-cat"
 OUT="$APP/build"
-APK="$HOME/workspace/your_files/NV-CAT v1.99.apk"
+APK="$HOME/workspace/your_files/NV-CAT v2.00.apk"
 # Falha alto se o manifesto oficial nao for o da v1.76.
-for esperado in 'package="com.christian.nvcat"' 'android:versionCode="199"' \
-    'android:versionName="1.99"' 'android:label="NV-CAT"' \
+for esperado in 'package="com.christian.nvcat"' 'android:versionCode="200"' \
+    'android:versionName="2.00"' 'android:label="NV-CAT"' \
     'android:minSdkVersion="23"' 'android:targetSdkVersion="34"' \
     'android.permission.FOREGROUND_SERVICE_SPECIAL_USE' \
     'android:foregroundServiceType="specialUse"' \
