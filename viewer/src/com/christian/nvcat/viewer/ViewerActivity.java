@@ -714,6 +714,7 @@ public class ViewerActivity extends Activity {
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
         DiagLog.init(this);
+        cleanupUpdateCache(); // anti-loop: nada de atualizacao acumula
         DiagLog.log("Viewer abriu v" + appVersion() + " canal=" + CANAL_DISTRIBUICAO + " sdk="
                 + Build.VERSION.SDK_INT + " modelo=" + Build.MODEL);
         final Thread.UncaughtExceptionHandler prevCrash =
@@ -11022,10 +11023,43 @@ public class ViewerActivity extends Activity {
     // que travava silencioso no Android novo): progresso em %,
     // arquivo no cache e instalador via provedor proprio.
 
+    // Travas anti-loop do download (22/12/2026): um por vez,
+    // teto rigido de tamanho, .part so vira APK apos conferir,
+    // falha apaga parcial e NAO abre navegador (redisparava
+    // download fora do app).
+    private static final java.util.concurrent.atomic.AtomicBoolean
+            updateDownloading = new java.util.concurrent.atomic.AtomicBoolean(false);
+    private static final long UPDATE_MAX_BYTES = 64L * 1024 * 1024;
+
+    /** Limpeza na abertura: apaga .part e arquivos velhos em
+     *  cache/updates (menos o pendente valido) e abandona
+     *  sessoes velhas do instalador. Nada acumula. */
+    private void cleanupUpdateCache() {
+        try {
+            UpdateInstaller.abandonOwnSessions(this);
+            if (updateDownloading.get()) return;
+            java.io.File valid = pendingDownloadedApk();
+            java.io.File dir = new java.io.File(getCacheDir(), "updates");
+            java.io.File[] files = dir.listFiles();
+            if (files == null) return;
+            for (java.io.File x : files) {
+                if (valid != null && x.getAbsolutePath()
+                        .equals(valid.getAbsolutePath())) continue;
+                try { if (x.delete()) DiagLog.log(
+                        "Atualizacao: limpeza apagou " + x.getName()); }
+                catch (Exception ignored) {}
+            }
+        } catch (Exception ignored) {}
+    }
+
     private void startUpdateDownload(final String url, String assetName,
                                      final String version) {
         final String name = (assetName == null || assetName.isEmpty())
                 ? "NV-CAT.Viewer.v" + version + ".apk" : assetName;
+        if (!updateDownloading.compareAndSet(false, true)) {
+            toast("O download da atualização já está em andamento.");
+            return;
+        }
         pendingUpdateName = name;
         pendingUpdateUrl = url;
         DiagLog.log("Atualizacao: download no app iniciado arquivo=" + name);
@@ -11062,10 +11096,14 @@ public class ViewerActivity extends Activity {
         new Thread(new Runnable() {
             @Override public void run() {
                 java.io.File out = null;
+                java.io.File part = null;
                 try {
                     java.io.File dir = new java.io.File(getCacheDir(), "updates");
                     if (!dir.exists()) dir.mkdirs();
                     out = new java.io.File(dir, name);
+                    part = new java.io.File(dir, name + ".part");
+                    try { if (part.exists()) part.delete(); }
+                    catch (Exception ignored) {}
                     HttpURLConnection c = (HttpURLConnection)
                             new URL(url).openConnection();
                     c.setConnectTimeout(15000);
@@ -11076,15 +11114,20 @@ public class ViewerActivity extends Activity {
                     DiagLog.log("Atualizacao: HTTP " + codeHttp);
                     if (codeHttp != 200) throw new Exception("HTTP " + codeHttp);
                     long total = c.getContentLength();
+                    if (total > UPDATE_MAX_BYTES)
+                        throw new Exception("tamanho oficial grande demais: " + total);
+                    final long cap = total > 0 ? total : UPDATE_MAX_BYTES;
                     java.io.InputStream in = c.getInputStream();
                     java.io.FileOutputStream fos =
-                            new java.io.FileOutputStream(out);
+                            new java.io.FileOutputStream(part);
                     byte[] buf = new byte[65536];
                     long done = 0;
                     int n, lastPct = -1;
                     while ((n = in.read(buf)) > 0) {
-                        fos.write(buf, 0, n);
                         done += n;
+                        if (done > cap)
+                            throw new Exception("download passou do tamanho esperado");
+                        fos.write(buf, 0, n);
                         final int p = total > 0
                                 ? (int) (done * 100 / total) : -1;
                         final long doneNow = done;
@@ -11105,7 +11148,12 @@ public class ViewerActivity extends Activity {
                     fos.close(); in.close();
                     if (total > 0 && done != total)
                         throw new Exception("tamanho " + done + "/" + total);
+                    try { if (out.exists()) out.delete(); }
+                    catch (Exception ignored) {}
+                    if (!part.renameTo(out))
+                        throw new Exception("não foi possível guardar o arquivo baixado");
                     DiagLog.log("Atualizacao: download concluido bytes=" + done);
+                    updateDownloading.set(false);
                     pendingUpdateFile = out;
                     // Persiste o pendente: se nao instalar agora, o
                     // toque no logo oferece instalar o ja baixado.
@@ -11130,14 +11178,14 @@ public class ViewerActivity extends Activity {
                     });
                 } catch (final Exception e) {
                     DiagLog.log("Atualizacao: download falhou: " + e);
+                    updateDownloading.set(false);
+                    try { if (part != null && part.exists()) part.delete(); }
+                    catch (Exception ignored) {}
                     ui.post(new Runnable() {
                         @Override public void run() {
                             dialog.dismiss();
-                            toast("Não foi possível baixar. Abrindo no navegador…");
-                            try {
-                                startActivity(new Intent(Intent.ACTION_VIEW,
-                                        Uri.parse(url)));
-                            } catch (Exception ignored) {}
+                            toast("Não foi possível baixar a atualização ("
+                                    + e.getMessage() + "). Tente de novo depois.");
                         }
                     });
                 }
