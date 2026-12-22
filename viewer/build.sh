@@ -91,15 +91,16 @@
 # Build NV-CAT Viewer Teste v0.57: aba Ao vivo prototipo fase 1 (17/12/2026) -- Sincronizando com NV-CAT NVR, pedido Drive (readonly recusa, registrado) + direto rede local via presence.json, segmento aberto em crescimento followGrow, heartbeat/bye, fallback quase ao vivo. Pacote oficial mantido p/ OAuth (rotulo Teste nao afeta login), instala por cima.
 # Build NV-CAT Viewer v0.56: pacote proprio, instala
 # ao lado do NV-CAT. Mesma assinatura (servidor-tablet.keystore).
+# Build NV-CAT Viewer v1.19 OFICIAL (22/12/2026): notificacao "Atualizacao concluida" / "Atualizacao mal sucedida" ao fim da atualizacao pelo app, igual ao gravador v2.01. Resto intacto.
 export LANG=C.UTF-8 LC_ALL=C.UTF-8
 set -e
 export JAVA_HOME="$HOME/workspace/android-build/tools/jdk-17.0.21.1+2"
 export PATH="$JAVA_HOME/bin:$PATH"
 BT="$HOME/workspace/android-build/sdk-manual/build-tools/android-14"
 AJAR="$HOME/workspace/android-build/sdk-manual/platforms/android-34/android.jar"
-APP="$HOME/workspace/android-build/nv-cat-viewer"
+APP="$(cd "$(dirname "$0")" && pwd)"
 OUT="$APP/build"
-APK="$HOME/workspace/your_files/NV-CAT Viewer v1.18.apk"
+APK="$HOME/workspace/your_files/NV-CAT Viewer v1.19.apk"
 grep -E 'package=|versionCode|versionName|label=' "$APP/AndroidManifest.xml"
 VER=$(grep -o 'versionName="[^"]*"' "$APP/AndroidManifest.xml" | cut -d'"' -f2)
 VER="${VER%-teste}"

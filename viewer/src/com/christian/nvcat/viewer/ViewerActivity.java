@@ -714,6 +714,9 @@ public class ViewerActivity extends Activity {
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
         DiagLog.init(this);
+        // Primeira abertura apos atualizar: avisa "Atualizacao
+        // concluida" se os outros caminhos nao avisaram.
+        UpdateNotify.checkOnLaunch(this);
         cleanupUpdateCache(); // anti-loop: nada de atualizacao acumula
         DiagLog.log("Viewer abriu v" + appVersion() + " canal=" + CANAL_DISTRIBUICAO + " sdk="
                 + Build.VERSION.SDK_INT + " modelo=" + Build.MODEL);
@@ -11062,6 +11065,7 @@ public class ViewerActivity extends Activity {
         }
         pendingUpdateName = name;
         pendingUpdateUrl = url;
+        UpdateNotify.markDownloadStarting(this, version);
         DiagLog.log("Atualizacao: download no app iniciado arquivo=" + name);
         final Dialog dialog = new Dialog(this);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
@@ -11178,6 +11182,7 @@ public class ViewerActivity extends Activity {
                     });
                 } catch (final Exception e) {
                     DiagLog.log("Atualizacao: download falhou: " + e);
+                    UpdateNotify.notifyFailure(ViewerActivity.this, false);
                     updateDownloading.set(false);
                     try { if (part != null && part.exists()) part.delete(); }
                     catch (Exception ignored) {}

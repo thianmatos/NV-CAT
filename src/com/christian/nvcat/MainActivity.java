@@ -939,6 +939,9 @@ public class MainActivity extends Activity {
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
         DiagLog.init(this);
+        // Primeira abertura apos atualizar: avisa "Atualizacao
+        // concluida" se os outros caminhos nao avisaram.
+        UpdateNotify.checkOnLaunch(this);
         cleanupUpdateCache(); // anti-loop: nada de atualizacao acumula
         MemProfile.init(this);
         logMotivoFechamentoAnterior();
@@ -1024,6 +1027,10 @@ public class MainActivity extends Activity {
     @Override public void onRequestPermissionsResult(int code, String[] perms, int[] res) {
         DiagLog.log("Resultado permissoes: " + Arrays.toString(perms)
                 + " " + Arrays.toString(res));
+        for (int i = 0; i < perms.length; i++)
+            if ("android.permission.POST_NOTIFICATIONS".equals(perms[i]))
+                UpdateNotify.onNotificationPermissionResult(this,
+                        res[i] == PackageManager.PERMISSION_GRANTED);
     }
 
     @Override protected void onDestroy() {
@@ -2623,6 +2630,7 @@ public class MainActivity extends Activity {
         }
         pendingUpdateName = name;
         pendingUpdateUrl = url;
+        UpdateNotify.markDownloadStarting(this, version);
         DiagLog.log("Atualizacao: download no app iniciado arquivo=" + name);
         final Dialog dialog = new Dialog(this);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
@@ -2736,6 +2744,7 @@ public class MainActivity extends Activity {
                     });
                 } catch (final Exception e) {
                     DiagLog.log("Atualizacao: download falhou: " + e);
+                    UpdateNotify.notifyFailure(MainActivity.this, false);
                     updateDownloading.set(false);
                     try { if (part != null && part.exists()) part.delete(); }
                     catch (Exception ignored) {}

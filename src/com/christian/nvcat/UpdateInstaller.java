@@ -71,6 +71,10 @@ public final class UpdateInstaller {
             return;
         }
         prefs(app).edit().putLong(PREF_LAST_ATTEMPT, now).apply();
+        // Marca a tentativa (e a versao alvo) antes de instalar:
+        // e o que permite avisar concluida/mal sucedida uma vez
+        // so, mesmo se o processo morrer na troca do pacote.
+        UpdateNotify.markInstallStarting(app, apk);
         new Thread(new Runnable() {
             @Override public void run() {
                 PackageInstaller.Session session = null;
@@ -119,9 +123,16 @@ public final class UpdateInstaller {
     }
 
     static void fail(Context ctx, String msg) {
+        fail(ctx, msg, false);
+    }
+
+    static void fail(Context ctx, String msg, boolean cancelled) {
         try {
             prefs(ctx).edit().putString("update_install_error", msg).apply();
         } catch (Exception ignored) {}
+        // Aviso persistente alem do toast: o app pode estar
+        // fechado quando a instalacao falha ou e cancelada.
+        UpdateNotify.notifyFailure(ctx, cancelled);
         toast(ctx.getApplicationContext(), msg);
     }
 }

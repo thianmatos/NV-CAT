@@ -69,6 +69,11 @@ public class UpdateCheckReceiver extends BroadcastReceiver {
 
     @Override public void onReceive(final Context ctx, Intent intent) {
         DiagLog.init(ctx);
+        // Versao nova terminou de instalar por cima: avisa
+        // "Atualizacao concluida" uma vez, mesmo sem abrir o app.
+        if (intent != null && Intent.ACTION_MY_PACKAGE_REPLACED
+                .equals(intent.getAction()))
+            UpdateNotify.onPackageReplaced(ctx);
         agendar(ctx);
         final PendingResult pendente = goAsync();
         new Thread(new Runnable() {
