@@ -1080,6 +1080,7 @@ public class MainActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         CameraAlarm.appForeground = true;
+        refreshUpdateBanner();
         // Site local: garante o estado pedido nos Ajustes.
         LocalSiteServer.sync(this);
         // Voltou da tela de permissao de instalacao com download
@@ -2028,8 +2029,7 @@ public class MainActivity extends Activity {
                 && compareVersions(ver, appVersion()) > 0;
         updateBanner.setVisibility(mostrar ? View.VISIBLE : View.GONE);
         if (mostrar) updateBannerText.setText(baixada
-                ? "Atualização baixada (v" + ver
-                        + ") — toque para instalar"
+                ? "Instalar atualização v" + ver + " (já baixada)"
                 : "Atualização disponível: v" + ver
                         + " — toque para atualizar");
     }
@@ -2222,7 +2222,7 @@ public class MainActivity extends Activity {
         sub.setTextColor(Color.rgb(55, 65, 81));
         sub.setGravity(Gravity.CENTER);
         card.addView(sub, matchWrap(10));
-        final Button install = pillButton("Instalar agora",
+        final Button install = pillButton("Instalar atualização",
                 Color.rgb(17, 17, 17), Color.WHITE);
         install.setTextSize(isTv() ? 17 : 15);
         card.addView(install, new LinearLayout.LayoutParams(
@@ -2721,31 +2721,10 @@ public class MainActivity extends Activity {
     }
 
     private void launchUpdateInstaller() {
-        try {
-            if (pendingUpdateFile == null || !pendingUpdateFile.exists()) {
-                DiagLog.log("Atualizacao: instalador sem arquivo");
-                return;
-            }
-            Uri uri = new Uri.Builder().scheme("content")
-                    .authority(getPackageName() + ".updatefiles")
-                    .appendPath(pendingUpdateFile.getName()).build();
-            Intent i = new Intent(Intent.ACTION_VIEW);
-            i.setDataAndType(uri, "application/vnd.android.package-archive");
-            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
-                    | Intent.FLAG_ACTIVITY_NEW_TASK);
-            DiagLog.log("Atualizacao: abrindo instalador " + uri);
-            startActivity(i);
-            // Mantem o pendente: se cancelar o instalador, o logo
-            // oferece instalar de novo sem baixar outra vez.
-        } catch (Exception e) {
-            DiagLog.log("Atualizacao: instalador falhou: " + e
-                    + "; fallback navegador");
-            toast("Não foi possível abrir o instalador. Abrindo no navegador…");
-            try {
-                startActivity(new Intent(Intent.ACTION_VIEW,
-                        Uri.parse(pendingUpdateUrl)));
-            } catch (Exception ignored) {}
-        }
+        java.io.File f = pendingDownloadedApk();
+        if (f == null) { refreshUpdateBanner(); return; }
+        refreshUpdateBanner();
+        UpdateInstaller.install(this, f);
     }
 
     private void header(LinearLayout content, String title, String subtitle) {
