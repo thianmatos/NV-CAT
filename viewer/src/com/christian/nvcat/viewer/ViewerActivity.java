@@ -832,12 +832,13 @@ public class ViewerActivity extends Activity {
                         ViewGroup.LayoutParams.WRAP_CONTENT);
         centroLp.gravity = Gravity.CENTER;
         root.addView(centro, centroLp);
-        TextView credits = text("By @thianmatos", 14, MUTED, false);
-        FrameLayout.LayoutParams cp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
+        ImageView credits = new ImageView(this);
+        credits.setImageResource(dark ? R.drawable.logo_thianmatos_escuro : R.drawable.logo_thianmatos_claro);
+        credits.setAdjustViewBounds(true);
+        FrameLayout.LayoutParams cp = new FrameLayout.LayoutParams(dp(92),
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         cp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
-        cp.bottomMargin = dp(48);
+        cp.bottomMargin = dp(28);
         root.addView(credits, cp);
         setContentView(root);
         if (MemProfile.low()) {
