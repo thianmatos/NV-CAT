@@ -777,7 +777,7 @@ public class CamRecorder {
                     ip, url, user, pass, variants);
             rtsp = dr.rtsp;
             f.socket = rtsp.socket;
-            url = dr.uri;
+            url = normalizeSetupBase(dr.uri, ip);
             rtsp.base = url;
             String resp = dr.resp;
             String sdp = resp.substring(resp.indexOf("\n\n") + 2);
@@ -818,19 +818,30 @@ public class CamRecorder {
                     }
                 }
             }
-            String trackUrl;
-            if (control == null || control.equals("*"))
-                trackUrl = url;
-            else if (control.startsWith("rtsp://"))
-                trackUrl = control;
-            else
-                trackUrl = url + (url.endsWith("/") ? "" : "/")
-                        + control;
+            String trackUrl = trackUrlFor(url, control, ip);
+            DiagLog.log(tag + "SETUP secundario em "
+                    + sanitizeUrl(trackUrl) + " (control="
+                    + (control == null ? "-" : control) + ").");
             // Digest refeito por metodo/uri, como na principal.
             fluidaDigest(rtsp, user, pass, "SETUP", trackUrl);
             String setup = rtsp.request("SETUP", trackUrl,
                     "Transport: RTP/AVP/TCP;unicast;"
                             + "interleaved=0-1\r\n");
+            if (setup.contains("400")) {
+                invalidateDescribePref(ctx, ch);
+                String absTrack = trackUrlFor(
+                        "rtsp://" + ip + ":554" + pathSub, control, ip);
+                if (!absTrack.equals(trackUrl)) {
+                    trackUrl = absTrack;
+                    url = normalizeSetupBase(
+                            "rtsp://" + ip + ":554" + pathSub, ip);
+                    rtsp.base = url;
+                    fluidaDigest(rtsp, user, pass, "SETUP", trackUrl);
+                    setup = rtsp.request("SETUP", trackUrl,
+                            "Transport: RTP/AVP/TCP;unicast;"
+                                    + "interleaved=0-1\r\n");
+                }
+            }
             if (!setup.contains("200"))
                 throw new Exception("SETUP secundario recusado: "
                         + setup.split("\n")[0]);
@@ -841,6 +852,7 @@ public class CamRecorder {
             if (!play.contains("200"))
                 throw new Exception("PLAY secundario recusado: "
                         + play.split("\n")[0]);
+            learnDescribePref(ctx, ch, dr, url);
             rtsp.playing = true;
             try { rtsp.socket.setSoTimeout(8000); }
             catch (Exception ignored) {}
@@ -2615,10 +2627,67 @@ public class CamRecorder {
     }
 
     static class DescribeResult {
-        Rtsp rtsp; String resp; String uri; String label;
+        Rtsp rtsp; String resp; String uri; String label; int kind; int style;
         DescribeResult(Rtsp rtsp, String resp, String uri, String label) {
-            this.rtsp = rtsp; this.resp = resp; this.uri = uri; this.label = label;
+            this(rtsp, resp, uri, label, -1, -1);
         }
+        DescribeResult(Rtsp rtsp, String resp, String uri, String label, int kind, int style) {
+            this.rtsp = rtsp; this.resp = resp; this.uri = uri; this.label = label;
+            this.kind = kind; this.style = style;
+        }
+    }
+
+    // v2.03: a forma que o DESCRIBE aceita NAO pode virar base do
+    // SETUP/PLAY sem normalizar. Campo 22/12/2026 camera 1: DESCRIBE
+    // somente "/onvif1" aceito, preferencia aprendida, SETUP montado
+    // sobre a forma curta recusado 400 para sempre (Yoosee normal,
+    // reiniciar camera nao apaga preferencia do gravador).
+    static String normalizeSetupBase(String uri, String ip) {
+        if (uri == null || uri.trim().isEmpty())
+            return "rtsp://" + ip + ":554/onvif1";
+        String u = uri.trim();
+        if (u.startsWith("/")) return "rtsp://" + ip + ":554" + u;
+        if (u.startsWith("rtsp:/") && !u.startsWith("rtsp://")) {
+            String rest = u.substring(6);
+            while (rest.startsWith("/")) rest = rest.substring(1);
+            int slash = rest.indexOf('/');
+            String host = slash < 0 ? rest : rest.substring(0, slash);
+            String path = slash < 0 ? "/onvif1" : rest.substring(slash);
+            if (host.isEmpty()) host = ip;
+            return "rtsp://" + host + ":554" + path;
+        }
+        return absoluteNoUserinfoUri(u, ip);
+    }
+
+    static String trackUrlFor(String base, String control, String ip) {
+        String b = normalizeSetupBase(base, ip);
+        if (control == null || control.equals("*")) return b;
+        String c = control.trim();
+        if (c.startsWith("rtsp://")) return absoluteNoUserinfoUri(c, ip);
+        if (c.startsWith("/")) return "rtsp://" + ip + ":554" + c;
+        return b + (b.endsWith("/") ? "" : "/") + c;
+    }
+
+    // So aprende a forma depois de SETUP+PLAY aceitos. Se o DESCRIBE
+    // foi na forma curta, aprende a forma absoluta equivalente.
+    static void learnDescribePref(Context ctx, int channel, DescribeResult dr, String setupBase) {
+        if (ctx == null || dr == null) return;
+        int kind = dr.kind;
+        if (kind == 1) kind = 7;
+        else if (kind == 5) kind = 8;
+        else if (kind == 2) kind = setupBase != null && setupBase.contains("/onvif2") ? 8 : 7;
+        else if (kind == 6) kind = 8;
+        if (kind < 0) return;
+        ctx.getSharedPreferences("nvcat", Context.MODE_PRIVATE).edit()
+                .putInt("cam_ch" + channel + "_describe_kind", kind)
+                .putInt("cam_ch" + channel + "_describe_style", dr.style).apply();
+    }
+
+    static void invalidateDescribePref(Context ctx, int channel) {
+        if (ctx == null) return;
+        ctx.getSharedPreferences("nvcat", Context.MODE_PRIVATE).edit()
+                .remove("cam_ch" + channel + "_describe_kind")
+                .remove("cam_ch" + channel + "_describe_style").apply();
     }
 
     static String sanitizeUrl(String url) {
@@ -2745,7 +2814,7 @@ public class CamRecorder {
             addVariant(out, 8, "rtsp://" + host + ":554" + path2,
                     "absoluta com porta e sem usuário (/onvif2)");
         }
-        if (prefKind >= 0) {
+        if (prefKind >= 0 && prefKind != 1 && prefKind != 5 && prefKind != 2 && prefKind != 6) {
             java.util.List<Variant> first = new java.util.ArrayList<>();
             java.util.List<Variant> rest = new java.util.ArrayList<>();
             for (Variant v : out) (v.kind == prefKind ? first : rest).add(v);
@@ -2912,10 +2981,9 @@ public class CamRecorder {
                             + sanitizeUrl(v.uri) + " RTSP/1.0");
                     String resp = describeWithStyle(rtsp, v.uri, user, pass, style);
                     if (resp.contains("200")) {
-                        ctx.getSharedPreferences("nvcat", Context.MODE_PRIVATE).edit()
-                                .putInt("cam_ch" + session.channel + "_describe_kind", v.kind)
-                                .putInt("cam_ch" + session.channel + "_describe_style", style).apply();
-                        return new DescribeResult(rtsp, resp, v.uri, vlabel);
+                        // v2.03: nao aprende aqui; DESCRIBE aceito nao
+                        // prova SETUP/PLAY. Aprende apos PLAY.
+                        return new DescribeResult(rtsp, resp, v.uri, vlabel, v.kind, style);
                     }
                     lastResp = resp;
                     log(session, "DESCRIBE recusado (" + vlabel + "): " + sanitizeResp(resp));
@@ -3429,7 +3497,7 @@ public class CamRecorder {
         AudioPipe audioPipeF = null;
         try {
         String resp = dr.resp;
-        url = dr.uri; // a forma aceita passa a ser usada no SETUP/PLAY
+        url = normalizeSetupBase(dr.uri, ip); // v2.03: SETUP/PLAY sempre absolutos
         rtsp.base = url;
         log(session, "DESCRIBE aceito com: " + dr.label);
         // Prova de senha OK (DESCRIBE 200): se ainda nao ha MAC registrado,
@@ -3545,16 +3613,14 @@ public class CamRecorder {
                 }
             }
         }
-        String trackUrl;
-        if (control == null || control.equals("*")) trackUrl = url;
-        else if (control.startsWith("rtsp://")) trackUrl = control;
-        else trackUrl = url + (url.endsWith("/") ? "" : "/") + control;
+        String trackUrl = trackUrlFor(url, control, ip);
+        log(session, "SETUP em " + sanitizeUrl(trackUrl)
+                + " (control=" + (control == null ? "-" : control)
+                + ", DESCRIBE " + sanitizeUrl(dr.uri) + ").");
 
         String audioTrackUrl = null;
         if (audioControl != null && !audioControl.equals("*")) {
-            audioTrackUrl = audioControl.startsWith("rtsp://")
-                    ? audioControl
-                    : url + (url.endsWith("/") ? "" : "/") + audioControl;
+            audioTrackUrl = trackUrlFor(url, audioControl, ip);
         } else if (audioCodec != AudioPipe.CODEC_NONE) {
             audioTrackUrl = url;
         }
@@ -3662,8 +3728,37 @@ public class CamRecorder {
                     log(session, "Transporte TV: TCP interleaved (sem perda UDP).");
                 } else {
                     log(session, "SETUP TCP recusado (" + setup.split("\n")[0]
-                            + "); fallback UDP com jitter buffer.");
-                    setup = null;
+                            + ") em " + sanitizeUrl(trackUrl) + ".");
+                    if (setup.contains("400")) {
+                        invalidateDescribePref(ctx, session.channel);
+                        String absBase = "rtsp://" + ip + ":554" + path;
+                        String absTrack = trackUrlFor(absBase, control, ip);
+                        if (!absTrack.equals(trackUrl)) {
+                            trackUrl = absTrack;
+                            url = normalizeSetupBase(absBase, ip);
+                            rtsp.base = url;
+                            session.activeRtspUrl = url;
+                            if (rtsp.authHeader.startsWith("Digest")) {
+                                String realm2 = grab(rtsp.authHeader, "realm=\"", "\"");
+                                String nonce2 = grab(rtsp.authHeader, "nonce=\"", "\"");
+                                String ha12 = md5(user + ":" + realm2 + ":" + pass);
+                                String ha22 = md5("SETUP:" + trackUrl);
+                                String response2 = md5(ha12 + ":" + nonce2 + ":" + ha22);
+                                rtsp.authHeader = "Digest username=\"" + user + "\", realm=\"" + realm2
+                                        + "\", nonce=\"" + nonce2 + "\", uri=\"" + trackUrl
+                                        + "\", response=\"" + response2 + "\"";
+                            }
+                            log(session, "SETUP 400: preferencia invalidada, "
+                                    + "tentando forma absoluta " + sanitizeUrl(trackUrl) + ".");
+                            setup = rtsp.request("SETUP", trackUrl,
+                                    "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n");
+                            if (setup.contains("200")) {
+                                useTcp = true;
+                                rtsp.interleaved = true;
+                            } else setup = null;
+                        } else setup = null;
+                    } else setup = null;
+                    if (!useTcp) log(session, "fallback UDP com jitter buffer.");
                 }
             } catch (Exception e) {
                 log(session, "SETUP TCP falhou (" + e.getMessage()
@@ -3674,7 +3769,11 @@ public class CamRecorder {
         if (!useTcp) {
             setup = rtsp.request("SETUP", trackUrl,
                     "Transport: RTP/AVP/UDP;unicast;client_port=" + clientPort + "-" + (clientPort + 1) + "\r\n");
-            if (!setup.contains("200")) throw new Exception("SETUP recusado: " + setup.split("\n")[0]);
+            if (!setup.contains("200")) {
+                if (setup.contains("400")) invalidateDescribePref(ctx, session.channel);
+                throw new Exception("SETUP recusado: " + setup.split("\n")[0]
+                        + " em " + sanitizeUrl(trackUrl));
+            }
             if (tvBox) log(session, "Transporte TV: UDP (fallback).");
         }
         // v0.85: SETUP da trilha de audio (interleaved 2-3). Falha
@@ -3726,6 +3825,7 @@ public class CamRecorder {
         }
         String play = rtsp.request("PLAY", url, "Range: npt=0.000-\r\n");
         if (!play.contains("200")) throw new Exception("PLAY recusado: " + play.split("\n")[0]);
+        learnDescribePref(ctx, session.channel, dr, url);
         rtsp.playing = true; // v0.90: sessao viva p/ PTZ na sessao
         // Keepalive/TEARDOWN nao podem prender o loop por 10s.
         try { rtsp.socket.setSoTimeout(useTcp ? 8000 : 2500); } catch (Exception ignored) {}

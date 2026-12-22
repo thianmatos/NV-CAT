@@ -1,3 +1,4 @@
+# Build NV-CAT gravador v2.03 OFICIAL (22/12/2026, ordem do Christian): correcao RTSP camera 1 -- SETUP/PLAY normalizados para forma absoluta rtsp://ip:554/caminho, preferencia DESCRIBE so aprendida apos SETUP+PLAY, SETUP 400 invalida preferencia e tenta forma absoluta, log SETUP sanitizado+control. Resto intacto.
 # Build NV-CAT gravador v2.02 OFICIAL (22/12/2026, pedido do Christian): notificacoes de atualizacao (versao nova disponivel + concluida/mal sucedida) em canal novo nvcat_atualizacao_v2 IMPORTANCE_HIGH, flutuando na tela (heads-up) e nao so na cortina; canal antigo apagado, sem fullScreenIntent. Receiver publico + ProGuard keep e travas anti-loop preservados. Gravacao/Drive/Ao vivo/alarme/audio intactos.
 # Build NV-CAT gravador v2.01 OFICIAL (22/12/2026): notificacao "Atualizacao concluida" / "Atualizacao mal sucedida" ao fim da atualizacao pelo app (pedido do Christian; instalador interno nao mostra Concluir/Abrir). Marca pendente antes de instalar, aviso unico via STATUS_SUCCESS/MY_PACKAGE_REPLACED/primeira abertura, falha/cancelamento/download sem aviso de concluida. Gravacao/Drive/Ao vivo/alarme/audio intactos.
 # Build NV-CAT gravador v2.00 OFICIAL (22/12/2026): UpdateInstallReceiver publico em arquivo proprio + keep no ProGuard (antes nao-publico e renomeado pelo R8: Android nao instanciava, instalador nunca aparecia e o app crashava em loop). Resto intacto.
@@ -80,10 +81,10 @@ BT="$HOME/workspace/android-build/sdk-manual/build-tools/android-14"
 AJAR="$HOME/workspace/android-build/sdk-manual/platforms/android-34/android.jar"
 APP="$(cd "$(dirname "$0")" && pwd)"
 OUT="$APP/build"
-APK="$HOME/workspace/your_files/NV-CAT v2.02.apk"
+APK="$HOME/workspace/your_files/NV-CAT v2.03.apk"
 # Falha alto se o manifesto oficial nao for o da v1.76.
-for esperado in 'package="com.christian.nvcat"' 'android:versionCode="202"' \
-    'android:versionName="2.02"' 'android:label="NV-CAT"' \
+for esperado in 'package="com.christian.nvcat"' 'android:versionCode="203"' \
+    'android:versionName="2.03"' 'android:label="NV-CAT"' \
     'android:minSdkVersion="23"' 'android:targetSdkVersion="34"' \
     'android.permission.FOREGROUND_SERVICE_SPECIAL_USE' \
     'android:foregroundServiceType="specialUse"' \
