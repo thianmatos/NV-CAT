@@ -5,14 +5,18 @@ import android.content.Context;
 
 // Perfil de memoria p/ TV boxes e celulares com pouca RAM.
 // Faixas concretas (tetos aplicados em grade/filas/jitter):
+//  Grade ao vivo: max 10 decoders em TODAS as faixas
+//  (ordem do Christian, v1.30); so a celula visivel toca
+//  (ticker de visibilidade no ViewerActivity), entao o
+//  teto nao liga decoder fora da tela.
 //  BAIXA  (isLowRamDevice, RAM total <=1,5 GB ou memoryClass
-//          <=96 MB): grade max 4 decoders substream, fila de
-//          quadros 24/decoder, jitter UDP 32 pacotes/150 ms,
-//          sem animacao/sombra, splash sem animacao.
-//  MEDIA  (RAM <=2,5 GB ou memoryClass <=160 MB): grade max 6,
-//          fila 45, jitter 64 pacotes/250 ms.
-//  ALTA   (resto, incl. celular): grade max 10, fila 90,
-//          jitter 96 pacotes/300 ms (comportamento anterior).
+//          <=96 MB): fila de quadros 24/decoder, jitter UDP
+//          32 pacotes/150 ms, sem animacao/sombra, splash
+//          sem animacao.
+//  MEDIA  (RAM <=2,5 GB ou memoryClass <=160 MB): fila 45,
+//          jitter 64 pacotes/250 ms.
+//  ALTA   (resto, incl. celular): fila 90, jitter 96
+//          pacotes/300 ms (comportamento anterior).
 public final class MemProfile {
     public static final int LOW = 0, MID = 1, HIGH = 2;
     private static int tier = HIGH;
@@ -59,7 +63,7 @@ public final class MemProfile {
     }
     public static String describe() { return describe; }
     public static int gridDecoders() {
-        return tier == LOW ? 4 : tier == MID ? 6 : 10;
+        return 10;
     }
     public static int frameQueue() {
         return tier == LOW ? 24 : tier == MID ? 45 : 90;

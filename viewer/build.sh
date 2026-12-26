@@ -1,3 +1,4 @@
+# Build NV-CAT Viewer v1.30 OFICIAL (25/12/2026, ordem do Christian): reaplica o facelift v1.29 (paleta preto/branco/cinza Vexa/Nexo, mascote/nome claro/escuro, icones desenhados, marca dagua branca) sobre a fonte v1.21, sem rotulo teste, + grade ao vivo ate 10 decoders em todas as faixas (so celula visivel toca). Publicar so apos verificacao, na ordem dele.
 # Build NV-CAT Viewer v1.21 OFICIAL (22/12/2026): publicado junto com gravador v2.03 (correcao RTSP camera 1); Viewer sem mudanca funcional alem da versao.
 # Build NV-CAT Viewer v1.18 OFICIAL (22/12/2026): UpdateInstallReceiver publico em arquivo proprio + keep no ProGuard (mesmo defeito do gravador). Resto intacto.
 # Build NV-CAT Viewer v1.14 OFICIAL (21/12/2026, ordem do Christian): sincronizacao nao espera o caminho que falha -- aprende API x SAF por pasta (24h), API primeiro pula JSON do SAF (varredura .mp4 continua), cache de pastas compartilhadas e IDs de arquivo no Drive, tempos da sync no registro. Gravador v1.96 sem mudanca.
@@ -102,7 +103,7 @@ BT="$HOME/workspace/android-build/sdk-manual/build-tools/android-14"
 AJAR="$HOME/workspace/android-build/sdk-manual/platforms/android-34/android.jar"
 APP="$(cd "$(dirname "$0")" && pwd)"
 OUT="$APP/build"
-APK="$HOME/workspace/your_files/NV-CAT Viewer v1.21.apk"
+APK="$HOME/workspace/your_files/NV-CAT Viewer v1.30.apk"
 grep -E 'package=|versionCode|versionName|label=' "$APP/AndroidManifest.xml"
 VER=$(grep -o 'versionName="[^"]*"' "$APP/AndroidManifest.xml" | cut -d'"' -f2)
 VER="${VER%-teste}"

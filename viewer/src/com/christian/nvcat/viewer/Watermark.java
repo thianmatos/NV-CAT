@@ -66,7 +66,7 @@ public final class Watermark {
         Bitmap logo = null;
         try {
             // Alta resolucao (v0.60): decodifica o PNG fonte
-            // (547x833) SEM escala de densidade -- o drawable/
+            // (624x646) SEM escala de densidade -- o drawable/
             // e tratado como mdpi e o decodeResource comum
             // ampliaria o bitmap no aparelho, borrando a marca.
             // Assim a reducao ate o tamanho final e feita pelo
@@ -77,11 +77,11 @@ public final class Watermark {
             logo = BitmapFactory.decodeResource(ctx.getResources(),
                     R.drawable.logo_marca, opt);
         } catch (Exception ignored) {}
-        float logoW = unit * 0.73f;
+        float logoW = unit * 624f / 646f;
         float x = w - margin - logoW;
         float y = h - margin - unit;
         Paint p = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
-        p.setAlpha(235);
+        p.setAlpha(178);
         p.setShadowLayer(3f, 1f, 1f, Color.argb(160, 0, 0, 0));
         if (logo != null) {
             c.drawBitmap(logo, null, new RectF(x, y, x + logoW, y + unit), p);

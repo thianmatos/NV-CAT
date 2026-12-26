@@ -2,8 +2,8 @@
     android:width="48dp" android:height="48dp"
     android:viewportWidth="48" android:viewportHeight="48">
     <path android:pathData="M24,24 m-17,0 a17,17 0 1,0 34,0 a17,17 0 1,0 -34,0"
-        android:fillColor="#8FA6BC"/>
+        android:fillColor="#FFFFFF"/>
     <path android:pathData="M20,16.5 L33,24 L20,31.5 Z"
-        android:fillColor="#EAF1F8" android:strokeColor="#EAF1F8"
+        android:fillColor="#111111" android:strokeColor="#111111"
         android:strokeWidth="2" android:strokeLineJoin="round"/>
 </vector>
